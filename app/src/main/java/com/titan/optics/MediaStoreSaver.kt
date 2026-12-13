@@ -1,0 +1,111 @@
+package com.titan.optics
+
+import android.content.ContentResolver
+import android.content.ContentUris
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import androidx.core.os.bundleOf
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Saves photos and videos through MediaStore (scoped storage).
+ * Files are created as pending and only published once fully written.
+ */
+class MediaStoreSaver(context: Context) {
+
+    private val resolver: ContentResolver = context.contentResolver
+
+    private fun stamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+    fun savePhoto(bytes: ByteArray): Uri? {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "TitanOptics_${stamp()}.jpg")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/TitanOptics")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        return try {
+            val stream = resolver.openOutputStream(uri) ?: throw IOException("no output stream")
+            stream.use { it.write(bytes) }
+            publish(uri)
+            uri
+        } catch (e: IOException) {
+            resolver.delete(uri, null, null)
+            null
+        }
+    }
+
+    /** Creates a pending video entry and returns it with a writable descriptor, or null. */
+    fun createPendingVideo(): Pair<Uri, ParcelFileDescriptor>? {
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, "TitanOptics_${stamp()}.mp4")
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/TitanOptics")
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        val pfd = try {
+            resolver.openFileDescriptor(uri, "rw")
+        } catch (e: IOException) {
+            null
+        }
+        if (pfd == null) {
+            resolver.delete(uri, null, null)
+            return null
+        }
+        return Pair(uri, pfd)
+    }
+
+    /** Publishes a finished recording, or deletes it when recording failed. */
+    fun finishVideo(uri: Uri, ok: Boolean) {
+        if (ok) publish(uri) else resolver.delete(uri, null, null)
+    }
+
+    fun discardVideo(uri: Uri, pfd: ParcelFileDescriptor) {
+        try {
+            pfd.close()
+        } catch (e: IOException) {
+        }
+        resolver.delete(uri, null, null)
+    }
+
+    private fun publish(uri: Uri) {
+        resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+    }
+
+    /** Most recent photo or video created by any app, used for the thumbnail. */
+    fun latestUri(): Uri? {
+        val files = MediaStore.Files.getContentUri("external")
+        val args = bundleOf(
+            ContentResolver.QUERY_ARG_SQL_SELECTION to "media_type=? OR media_type=?",
+            ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS to arrayOf(
+                MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
+                MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString()
+            ),
+            ContentResolver.QUERY_ARG_SORT_COLUMNS to arrayOf(MediaStore.Files.FileColumns.DATE_ADDED),
+            ContentResolver.QUERY_ARG_SORT_DIRECTION to ContentResolver.QUERY_SORT_DIRECTION_DESCENDING,
+            ContentResolver.QUERY_ARG_LIMIT to 1
+        )
+        val projection = arrayOf(MediaStore.Files.FileColumns._ID, MediaStore.Files.FileColumns.MEDIA_TYPE)
+        resolver.query(files, projection, args, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val id = cursor.getLong(0)
+                val type = cursor.getInt(1)
+                val base = if (type == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO) {
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                } else {
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                }
+                return ContentUris.withAppendedId(base, id)
+            }
+        }
+        return null
+    }
+}

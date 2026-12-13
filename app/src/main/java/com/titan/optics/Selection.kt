@@ -1,0 +1,84 @@
+package com.titan.optics
+
+import kotlin.math.abs
+import kotlin.math.floor
+import kotlin.math.roundToInt
+
+/**
+ * Pure selection rules: which sizes, zoom levels and frame rates are offered.
+ * Nothing here touches Android, so it runs in plain JVM unit tests.
+ */
+object Selection {
+    private const val RATIO_4_3 = 4.0 / 3.0
+    private const val RATIO_16_9 = 16.0 / 9.0
+
+    fun isRatio(d: Dim, r: Double): Boolean = abs(d.ratio - r) < 0.02
+
+    fun photoRatio(ratio169: Boolean): Double = if (ratio169) RATIO_16_9 else RATIO_4_3
+
+    /** Up to four distinct megapixel options for the chosen aspect ratio, largest first. */
+    fun photoOptions(sizes: List<Dim>, ratio169: Boolean): List<Dim> {
+        val matching = sizes.filter { isRatio(it, photoRatio(ratio169)) }.ifEmpty { sizes }
+        return matching.sortedByDescending { it.area }.distinctBy { it.megapixels }.take(4)
+    }
+
+    /** 16:9 video sizes of at least 720p, largest first. */
+    fun videoOptions(sizes: List<Dim>): List<Dim> {
+        val wide = sizes.filter { isRatio(it, RATIO_16_9) }.ifEmpty { sizes }
+        return wide.filter { it.h >= 720 }.sortedByDescending { it.area }.distinct()
+    }
+
+    /** Index of 2560x1440 when offered; otherwise the largest option not wider than 2560. */
+    fun defaultVideoIndex(options: List<Dim>): Int {
+        if (options.isEmpty()) return 0
+        val exact = options.indexOfFirst { it.w == 2560 && it.h == 1440 }
+        if (exact >= 0) return exact
+        val below = options.indexOfFirst { it.w <= 2560 }
+        return if (below >= 0) below else options.lastIndex
+    }
+
+    /** Preview buffer: matching ratio, at most 1920 wide, as large as possible. */
+    fun previewSize(sizes: List<Dim>, ratio: Double): Dim? =
+        sizes.filter { isRatio(it, ratio) && it.w <= 1920 }.maxByOrNull { it.area }
+            ?: sizes.filter { isRatio(it, ratio) }.minByOrNull { it.area }
+
+    /** Zoom pill entries: the ultra-wide minimum when the camera has one, then 1x, 2x, 3x, 5x, 10x within range. */
+    fun zoomLevels(min: Float, max: Float): List<Float> {
+        val out = mutableListOf<Float>()
+        if (min < 0.95f) out += roundTenth(min)
+        for (v in listOf(1f, 2f, 3f, 5f, 10f)) {
+            if (v >= min - 0.001f && v <= max + 0.001f) out += v
+        }
+        return out.distinct()
+    }
+
+    private fun roundTenth(v: Float): Float = (v * 10f).roundToInt() / 10f
+
+    /** Frame rates offered: only those the camera exposes as a fixed range, so the choice is honoured exactly. */
+    fun fpsOptions(ranges: List<Pair<Int, Int>>): List<Int> =
+        listOf(24, 30, 60).filter { fps -> ranges.any { it.first == fps && it.second == fps } }
+
+    /** AE target range for a requested frame rate: exact fixed range, else any range containing it. */
+    fun targetRange(fps: Int, ranges: List<Pair<Int, Int>>): Pair<Int, Int> =
+        ranges.firstOrNull { it.first == fps && it.second == fps }
+            ?: ranges.firstOrNull { it.first <= fps && fps <= it.second }
+            ?: Pair(fps, fps)
+
+    /** Rough H.264/HEVC bitrate budget: about 0.12 bits per pixel per frame, clamped. */
+    fun bitrate(d: Dim, fps: Int): Int {
+        val bits = d.area * fps * 0.12
+        return bits.toLong().coerceIn(8_000_000L, 60_000_000L).toInt()
+    }
+
+    fun videoLabel(d: Dim): String = when {
+        d.h >= 2160 -> "4K"
+        d.h >= 1440 -> "2K"
+        d.h >= 1080 -> "1080p"
+        else -> "${d.h}p"
+    }
+
+    fun zoomLabel(v: Float, selected: Boolean): String {
+        val base = if (v == floor(v)) v.toInt().toString() else String.format(java.util.Locale.US, "%.1f", v)
+        return if (selected) "$base\u00D7" else base
+    }
+}
