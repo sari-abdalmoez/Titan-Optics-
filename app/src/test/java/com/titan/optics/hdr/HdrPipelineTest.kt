@@ -92,19 +92,32 @@ class HdrPipelineTest {
     @Test
     fun movingObjectIsRejectedOnlyWhenGhostRejectionIsOn() {
         val truth = scene()
+
+        // Ensure all three exposure brackets contain a measurable signal.
+        for (y in 40 until 70) for (x in 60 until 90) {
+            val i = (y * w + x) * 3
+            truth[i] = 0.3f
+            truth[i + 1] = 0.3f
+            truth[i + 2] = 0.3f
+        }
+
         val expo = floatArrayOf(1f, 0.125f, 1f / 64f)
         val rnd = Random(7)
         val f0 = capture(truth, expo[0], rnd)
         val f1 = capture(truth, expo[1], rnd)
         val f2 = capture(truth, expo[2], rnd)
+
         // A bright moving object appears only in the longest exposure.
-        // This makes the ghost contribution measurable when rejection is disabled.
         for (y in 40 until 70) for (x in 60 until 90) {
             val i = (y * w + x) * 3
-            f0[i] = 0.8f; f0[i + 1] = 0.8f; f0[i + 2] = 0.8f
+            f0[i] = 0.96f
+            f0[i + 1] = 0.96f
+            f0[i + 2] = 0.96f
         }
+
         val withRej = HdrFusion.fuse(listOf(f0, f1, f2), expo, w, h, ghost = true)
         val noRej = HdrFusion.fuse(listOf(f0, f1, f2), expo, w, h, ghost = false)
+
         var errRej = 0.0
         var errNo = 0.0
         var n = 0
@@ -115,6 +128,7 @@ class HdrPipelineTest {
             errNo += abs(lumaOf(noRej.radiance, p) - t).toDouble() / t
             n++
         }
+
         assertTrue("object region accurate with rejection", errRej / n < 0.06)
         assertTrue("rejection is necessary", errNo / n > 0.20)
         assertTrue("rejection fired", withRej.rejectedGhost > 0)
