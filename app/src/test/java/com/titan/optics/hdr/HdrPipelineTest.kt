@@ -97,10 +97,11 @@ class HdrPipelineTest {
         val f0 = capture(truth, expo[0], rnd)
         val f1 = capture(truth, expo[1], rnd)
         val f2 = capture(truth, expo[2], rnd)
-        // A bright object appears only in the middle exposure.
+        // A bright moving object appears only in the longest exposure.
+        // This makes the ghost contribution measurable when rejection is disabled.
         for (y in 40 until 70) for (x in 60 until 90) {
             val i = (y * w + x) * 3
-            f1[i] = 0.8f; f1[i + 1] = 0.8f; f1[i + 2] = 0.8f
+            f0[i] = 0.8f; f0[i + 1] = 0.8f; f0[i + 2] = 0.8f
         }
         val withRej = HdrFusion.fuse(listOf(f0, f1, f2), expo, w, h, ghost = true)
         val noRej = HdrFusion.fuse(listOf(f0, f1, f2), expo, w, h, ghost = false)
