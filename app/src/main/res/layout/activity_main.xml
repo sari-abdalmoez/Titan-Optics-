@@ -76,7 +76,7 @@
                 android:id="@+id/settings_btn"
                 android:layout_width="40dp"
                 android:layout_height="40dp"
-                android:background="?attr/selectableItemBackgroundBorderless"
+                android:background="?android:attr/selectableItemBackgroundBorderless"
                 android:contentDescription="Settings"
                 android:src="@drawable/ic_settings" />
         </LinearLayout>
@@ -209,7 +209,7 @@
                     android:layout_alignParentStart="true"
                     android:layout_centerVertical="true"
                     android:layout_marginStart="32dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
                     android:contentDescription="Pause recording"
                     android:src="@drawable/ic_pause"
                     android:visibility="gone" />
@@ -228,7 +228,7 @@
                     android:layout_alignParentEnd="true"
                     android:layout_centerVertical="true"
                     android:layout_marginEnd="32dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
                     android:contentDescription="Switch camera"
                     android:src="@drawable/ic_flip" />
             </RelativeLayout>
