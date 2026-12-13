@@ -26,6 +26,10 @@ class Prefs(context: Context) {
         get() = sp.getInt("fps", 30)
         set(value) { sp.edit().putInt("fps", value).apply() }
 
+    var hdr: Boolean
+        get() = sp.getBoolean("hdr", false)
+        set(value) { sp.edit().putBoolean("hdr", value).apply() }
+
     var hevc: Boolean
         get() = sp.getBoolean("hevc", false)
         set(value) { sp.edit().putBoolean("hevc", value).apply() }

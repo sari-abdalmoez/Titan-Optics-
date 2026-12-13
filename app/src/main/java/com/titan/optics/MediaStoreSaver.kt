@@ -3,6 +3,8 @@ package com.titan.optics
 import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.ContentValues
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -19,6 +21,7 @@ import java.util.Locale
  */
 class MediaStoreSaver(context: Context) {
 
+    private val appContext: Context = context.applicationContext
     private val resolver: ContentResolver = context.contentResolver
 
     private fun stamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -78,6 +81,35 @@ class MediaStoreSaver(context: Context) {
 
     private fun publish(uri: Uri) {
         resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+    }
+
+    /**
+     * Reads the stored pixel size of a saved photo. Uses the file header only, so it is cheap.
+     * The size is the raw sensor-oriented size; EXIF rotation is not applied.
+     */
+    fun probeImage(uri: Uri): Dim? = try {
+        resolver.openInputStream(uri)?.use { input ->
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeStream(input, null, opts)
+            if (opts.outWidth > 0 && opts.outHeight > 0) Dim(opts.outWidth, opts.outHeight) else null
+        }
+    } catch (e: IOException) {
+        null
+    }
+
+    /** Reads the encoded pixel size of a saved video from its container metadata. */
+    fun probeVideo(uri: Uri): Dim? {
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(appContext, uri)
+            val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
+            val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
+            if (w != null && h != null && w > 0 && h > 0) Dim(w, h) else null
+        } catch (e: RuntimeException) {
+            null
+        } finally {
+            r.release()
+        }
     }
 
     /** Most recent photo or video created by any app, used for the thumbnail. */

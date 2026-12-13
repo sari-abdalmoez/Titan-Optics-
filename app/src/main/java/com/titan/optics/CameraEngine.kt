@@ -11,6 +11,7 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
@@ -35,9 +36,12 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
     interface Listener {
         fun onCameraError(message: String)
-        fun onPhotoSaved(uri: Uri?)
+        /** [actual] is the size read back from the saved file, or null if it could not be read. */
+        fun onPhotoSaved(uri: Uri?, actual: Dim?)
         fun onRecordingStarted()
-        fun onRecordingStopped(uri: Uri?, saved: Boolean)
+        fun onRecordingStopped(uri: Uri?, saved: Boolean, actual: Dim?)
+        fun onHdrProgress(done: Int, total: Int)
+        fun onHdrDone(uri: Uri?, error: String?)
     }
 
     private val manager = app.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -60,6 +64,16 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var recording = false
     private var lastCrop: Rect? = null
     private var afRegion: MeteringRectangle? = null
+
+    // HDR burst state. Only touched on the camera thread.
+    private var hdrActive = false
+    private var hdrExpected = 0
+    private var hdrRefIndex = 0
+    private var hdrSuppress = 0
+    private var hdrSuppressUntil = 0L   // frames of a cancelled burst are dropped only inside this window
+    private var hdrToken = 0L
+    private val hdrImages = ArrayList<ByteArray>()
+    private val hdrMeta = ArrayList<Pair<Long, Int>>()   // measured exposure time (ns), ISO per frame
 
     /** Opens [cam] on [surface] with the given settings. */
     fun start(cam: CamInfo, surface: Surface, settings: CaptureSettings) {
@@ -89,6 +103,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     /** Stops recording (saving what exists) and closes the camera. */
     fun stop(onStopped: () -> Unit = {}) {
         bg.post {
+            if (hdrActive) abortHdr("HDR interrupted")
             if (recording) finishRecording(restart = false)
             closeCamera()
             surface = null
@@ -326,7 +341,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         val existing = imageReader
         if (existing != null && readerSize == size) return existing
         existing?.close()
-        val reader = ImageReader.newInstance(size.w, size.h, ImageFormat.JPEG, 2)
+        val reader = ImageReader.newInstance(size.w, size.h, ImageFormat.JPEG, 8)
         reader.setOnImageAvailableListener({ r -> onPhotoImage(r) }, bg)
         imageReader = reader
         readerSize = size
@@ -334,14 +349,30 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     }
 
     private fun onPhotoImage(reader: ImageReader) {
-        val image: Image = reader.acquireLatestImage() ?: return
+        val image: Image = (if (hdrActive || hdrDraining()) reader.acquireNextImage() else reader.acquireLatestImage())
+            ?: return
         val bytes = try {
             val buffer = image.planes[0].buffer
             ByteArray(buffer.remaining()).also { buffer.get(it) }
         } finally {
             image.close()
         }
-        io.execute { listener.onPhotoSaved(media.savePhoto(bytes)) }
+        if (hdrDraining()) {
+            // Frame from a cancelled HDR burst: drop it instead of saving it as a normal photo.
+            hdrSuppress--
+            return
+        }
+        hdrSuppress = 0
+        if (hdrActive) {
+            hdrImages.add(bytes)
+            finishHdrIfReady()
+            return
+        }
+        io.execute {
+            val uri = media.savePhoto(bytes)
+            val actual = uri?.let { media.probeImage(it) }
+            listener.onPhotoSaved(uri, actual)
+        }
     }
 
     fun capturePhoto() {
@@ -506,7 +537,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
         io.execute {
             if (uri != null) media.finishVideo(uri, ok)
-            listener.onRecordingStopped(if (ok) uri else null, ok)
+            val actual = if (ok && uri != null) media.probeVideo(uri) else null
+            listener.onRecordingStopped(if (ok) uri else null, ok, actual)
         }
         if (restart) restartSession()
     }
@@ -536,4 +568,126 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             }
         }
     }
+
+    /**
+     * Captures a bracket: one JPEG per exposure-compensation step, in one burst. Auto exposure stays on so the
+     * device applies the compensation; the measured exposure of each frame is recorded from its capture result
+     * and used for the merge, so the bracket never relies on the requested values alone.
+     */
+    fun captureHdr(evSteps: IntArray, referenceIndex: Int) {
+        bg.post {
+            val cam = device
+            val inf = info
+            val s = session
+            if (cam == null || inf == null || s == null) {
+                listener.onHdrDone(null, "Camera is not ready")
+                return@post
+            }
+            if (cfg.mode != Mode.PHOTO || recording || hdrActive || hdrDraining()) {
+                listener.onHdrDone(null, "HDR is not available right now")
+                return@post
+            }
+            if (evSteps.size < 2) {
+                listener.onHdrDone(null, "HDR needs at least two frames")
+                return@post
+            }
+            hdrActive = true
+            hdrExpected = evSteps.size
+            hdrRefIndex = referenceIndex
+            hdrImages.clear()
+            hdrMeta.clear()
+            val token = ++hdrToken
+            try {
+                val requests = evSteps.map { ev ->
+                    val b = buildRequest(cam, inf, CameraDevice.TEMPLATE_STILL_CAPTURE, still = true)
+                    b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+                    b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, ev.coerceIn(inf.evMin, inf.evMax))
+                    b.set(CaptureRequest.JPEG_ORIENTATION, inf.sensorOrientation)
+                    b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+                    b.setTag(HDR_TAG)
+                    b.build()
+                }
+                s.captureBurst(requests, hdrCallback, bg)
+            } catch (e: CameraAccessException) {
+                abortHdr("HDR capture failed (reason ${e.reason})")
+                return@post
+            }
+            // A stalled camera must not leave the shutter locked.
+            bg.postDelayed({
+                if (hdrActive && hdrToken == token) abortHdr("HDR capture timed out")
+            }, HDR_TIMEOUT_MS)
+        }
+    }
+
+    private fun hdrDraining(): Boolean = hdrSuppress > 0 && nowMs() < hdrSuppressUntil
+
+    private fun nowMs(): Long = System.nanoTime() / 1_000_000L
+
+    /** Cancels a running bracket. Frames still in flight are dropped, not saved. */
+    fun cancelHdr() {
+        bg.post {
+            if (!hdrActive) return@post
+            abortHdr("HDR cancelled")
+        }
+    }
+
+    private fun abortHdr(reason: String?) {
+        if (!hdrActive) return
+        hdrActive = false
+        hdrToken++
+        hdrSuppress = maxOf(0, hdrExpected - hdrImages.size)
+        hdrSuppressUntil = nowMs() + 2000L
+        hdrImages.clear()
+        hdrMeta.clear()
+        try {
+            session?.abortCaptures()
+        } catch (e: IllegalStateException) {
+            // Session already closed.
+        }
+        listener.onHdrDone(null, reason)
+    }
+
+    private fun finishHdrIfReady() {
+        if (hdrImages.size < hdrExpected || hdrMeta.size < hdrExpected) return
+        hdrActive = false
+        hdrToken++
+        val images = ArrayList(hdrImages)
+        val meta = ArrayList(hdrMeta)
+        hdrImages.clear()
+        hdrMeta.clear()
+        val ref = hdrRefIndex
+        io.execute {
+            try {
+                // Exposure time times ISO is proportional to the light each frame recorded.
+                val exposures = FloatArray(meta.size) { i -> (meta[i].first.toDouble() * meta[i].second).toFloat() }
+                val bytes = com.titan.optics.hdr.HdrPipeline.process(images, exposures, ref)
+                val uri = media.savePhoto(bytes)
+                listener.onHdrDone(uri, if (uri == null) "HDR photo could not be saved" else null)
+            } catch (e: com.titan.optics.hdr.HdrException) {
+                listener.onHdrDone(null, e.message)
+            } catch (e: OutOfMemoryError) {
+                listener.onHdrDone(null, "Not enough memory for HDR on this device")
+            }
+        }
+    }
+
+    /** Records each HDR frame's measured exposure. Callbacks arrive in request order. */
+    private val hdrCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            result.get(CaptureResult.SCALER_CROP_REGION)?.let { lastCrop = Rect(it) }
+            if (request.tag != HDR_TAG || !hdrActive) return
+            val time = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+            hdrMeta.add(Pair(time, iso))
+            listener.onHdrProgress(hdrMeta.size, hdrExpected)
+            finishHdrIfReady()
+        }
+
+        override fun onCaptureFailed(s: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+            if (request.tag == HDR_TAG) abortHdr("A bracket frame failed")
+        }
+    }
 }
+
+private val HDR_TAG = Any()
+private const val HDR_TIMEOUT_MS = 15_000L

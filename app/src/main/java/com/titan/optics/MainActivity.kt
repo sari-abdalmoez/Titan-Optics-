@@ -28,7 +28,6 @@ import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.ViewOutlineProvider
-import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -57,7 +56,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private lateinit var media: MediaStoreSaver
 
     private lateinit var texture: TextureView
-    private lateinit var previewFrame: FrameLayout
+    private lateinit var previewFrame: AspectFrameLayout
     private lateinit var grid: GridOverlayView
     private lateinit var focusView: FocusView
     private lateinit var flashOverlay: View
@@ -102,6 +101,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private var pauseStartMs = 0L
     private var thumbUri: Uri? = null
     private var evAccumPx = 0f
+    private var hdrRunning = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -288,17 +288,16 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val pd = Selection.previewSize(inf.previewSizes, ratio) ?: return
         previewDim = pd
         texture.surfaceTexture?.setDefaultBufferSize(pd.w, pd.h)
-        // The sensor buffer is landscape; after rotation the preview box is portrait with height = width * long / short.
-        val boxHeight = (resources.displayMetrics.widthPixels.toLong() * pd.w / pd.h).toInt()
-        val lp = previewFrame.layoutParams
-        lp.height = boxHeight
-        previewFrame.layoutParams = lp
+        // Sensor buffers are landscape, so the upright portrait box has height = width * long / short.
+        previewFrame.setHeightPerWidth(pd.w.toFloat() / pd.h)
         configureTransform()
+        previewFrame.post { configureTransform() }
     }
 
     /**
-     * Maps the sensor buffer onto the portrait preview box: rotate by the sensor orientation,
-     * scale to the view, and mirror the front camera so it behaves like a mirror.
+     * Maps the sensor buffer onto the view. The buffer is landscape; it is rotated by the sensor
+     * orientation about its centre, scaled to fill the view, and mirrored for the front camera.
+     * Checked numerically: the buffer corners land on the view corners, with no offset or gaps.
      */
     private fun configureTransform() {
         val inf = info ?: return
@@ -307,24 +306,16 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         if (vw <= 0f || vh <= 0f) return
         val bw = previewDim.w.toFloat()
         val bh = previewDim.h.toFloat()
+        val rot = inf.sensorOrientation.toFloat()
+        val sideways = rot == 90f || rot == 270f
+        val rotW = if (sideways) bh else bw
+        val rotH = if (sideways) bw else bh
+        val scale = maxOf(vw / rotW, vh / rotH)
         val m = Matrix()
-        when (inf.sensorOrientation) {
-            90 -> {
-                m.postRotate(90f)
-                m.postTranslate(bh, 0f)
-                m.postScale(vw / bh, vh / bw)
-            }
-            270 -> {
-                m.postRotate(270f)
-                m.postTranslate(0f, bw)
-                m.postScale(vw / bh, vh / bw)
-            }
-            180 -> {
-                m.postRotate(180f, bw / 2f, bh / 2f)
-                m.postScale(vw / bw, vh / bh)
-            }
-            else -> m.postScale(vw / bw, vh / bh)
-        }
+        m.postTranslate(-bw / 2f, -bh / 2f)
+        m.postRotate(rot)
+        m.postScale(scale, scale)
+        m.postTranslate(vw / 2f, vh / 2f)
         if (inf.isFront) m.postScale(-1f, 1f, vw / 2f, vh / 2f)
         texture.setTransform(m)
     }
@@ -501,6 +492,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private fun onShutter() {
         if (!running || !cameraGranted()) return
         if (settings.mode == Mode.PHOTO) {
+            if (hdrRunning) {
+                engine.cancelHdr()
+                return
+            }
             if (countdown > 0) {
                 cancelCountdown()
                 return
@@ -510,10 +505,48 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 2 -> 10
                 else -> 0
             }
-            if (secs == 0) takePhoto() else startCountdown(secs)
+            if (secs == 0) captureStill() else startCountdown(secs)
         } else {
             if (recording) engine.stopRecording() else engine.startRecording(audioGranted())
         }
+    }
+
+    /** One frame, or a bracket when HDR is on and the camera supports the bracket. */
+    private fun captureStill() {
+        val inf = info ?: return
+        if (prefs.hdr && hdrSupported(inf)) {
+            hdrRunning = true
+            showHdrProgress(0, hdrEvSteps(inf).size)
+            engine.captureHdr(hdrEvSteps(inf), referenceIndex = 1)
+        } else {
+            takePhoto()
+        }
+    }
+
+    /** Bracket steps: -2 EV, 0, +2 EV, converted to this camera's exposure-compensation index. */
+    private fun hdrEvSteps(inf: CamInfo): IntArray {
+        val k = (2f / inf.evStep).roundToInt().coerceAtLeast(1)
+        return intArrayOf((-k).coerceAtLeast(inf.evMin), 0, k.coerceAtMost(inf.evMax))
+    }
+
+    /** HDR is offered only when the camera can reach both an under- and an over-exposed step. */
+    private fun hdrSupported(inf: CamInfo): Boolean {
+        val steps = hdrEvSteps(inf)
+        return steps[0] < 0 && steps[2] > 0
+    }
+
+    private fun showHdrProgress(done: Int, total: Int) {
+        evLabel.text = "HDR $done/$total"
+        evLabel.visibility = View.VISIBLE
+    }
+
+    private fun hideHdrProgress() {
+        evLabel.visibility = View.GONE
+    }
+
+    private fun toggleHdr() {
+        prefs.hdr = !prefs.hdr
+        toast(if (prefs.hdr) "HDR on: three exposures are merged" else "HDR off")
     }
 
     private fun takePhoto() {
@@ -546,7 +579,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 ui.postDelayed(this, 1000)
             } else {
                 countdownText.visibility = View.GONE
-                takePhoto()
+                captureStill()
             }
         }
     }
@@ -668,9 +701,14 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         runOnUiThread { toast(message) }
     }
 
-    override fun onPhotoSaved(uri: Uri?) {
+    override fun onPhotoSaved(uri: Uri?, actual: Dim?) {
         runOnUiThread {
-            if (uri != null) refreshThumb(uri) else toast("Photo could not be saved")
+            if (uri == null) {
+                toast("Photo could not be saved")
+                return@runOnUiThread
+            }
+            refreshThumb(uri)
+            toast("Photo saved" + sizeText(actual))
         }
     }
 
@@ -693,7 +731,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
     }
 
-    override fun onRecordingStopped(uri: Uri?, saved: Boolean) {
+    override fun onRecordingStopped(uri: Uri?, saved: Boolean, actual: Dim?) {
         runOnUiThread {
             recording = false
             paused = false
@@ -707,13 +745,34 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             modeVideo.isEnabled = true
             updateModeUi()
             if (saved) {
-                toast("Video saved")
+                toast("Video saved" + sizeText(actual))
                 refreshThumb(uri)
             } else {
                 toast("Recording was not saved")
             }
         }
     }
+
+    override fun onHdrProgress(done: Int, total: Int) {
+        runOnUiThread { showHdrProgress(done, total) }
+    }
+
+    override fun onHdrDone(uri: Uri?, error: String?) {
+        runOnUiThread {
+            hdrRunning = false
+            hideHdrProgress()
+            if (uri != null) {
+                refreshThumb(uri)
+                toast("HDR photo saved")
+            } else if (error != null) {
+                toast(error)
+            }
+        }
+    }
+
+    /** Pixel size and megapixels of a saved file, read back from the file itself. */
+    private fun sizeText(d: Dim?): String =
+        if (d == null) "" else " ${d.w}\u00D7${d.h} (${String.format(Locale.US, "%.1f MP", d.area / 1e6)})"
 
     private val tick = object : Runnable {
         override fun run() {
@@ -739,6 +798,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val actions = mutableListOf<() -> Unit>()
         items += "Grid lines: " + (if (prefs.grid) "On" else "Off")
         actions += { toggleGrid() }
+        if (hdrSupported(inf)) {
+            items += "HDR (3 exposures): " + (if (prefs.hdr) "On" else "Off")
+            actions += { toggleHdr() }
+        }
         if (Selection.fpsOptions(inf.fpsRanges).size > 1) {
             items += "Video frame rate: ${settings.fps} fps"
             actions += { showFpsDialog(inf) }

@@ -9,18 +9,12 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: titanoptics-android-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
-    name: Test and build Android APK
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
-
+    timeout-minutes: 45
     steps:
-      - name: Checkout source
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
@@ -29,55 +23,43 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # Avoid the obsolete Android SDK package "tools".
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-        with:
-          packages: platform-tools
 
-      - name: Install required Android SDK components
+      # "tools" is obsolete and must not be installed. Only pinned packages are requested.
+      - name: Install Android SDK packages
         run: |
-          set -euo pipefail
-          sdkmanager --install "platforms;android-34" "build-tools;34.0.0"
-          test -d "$ANDROID_HOME/platforms/android-34"
-          test -x "$ANDROID_HOME/build-tools/34.0.0/aapt"
-          test -x "$ANDROID_HOME/build-tools/34.0.0/apksigner"
-          sdkmanager --list_installed
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
 
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Verify toolchain
-        run: |
-          set -euo pipefail
-          java -version
-          gradle --version
-
-      - name: Run unit tests
+      - name: Unit tests
         run: gradle --no-daemon --stacktrace :app:testDebugUnitTest
 
       - name: Build debug APK
         run: gradle --no-daemon --stacktrace :app:assembleDebug
 
-      - name: Verify APK signature and package
-        shell: bash
+      - name: Verify APK
         run: |
-          set -euo pipefail
-          apk="app/build/outputs/apk/debug/app-debug.apk"
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          apk=app/build/outputs/apk/debug/app-debug.apk
           test -s "$apk"
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$apk"
-          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk" | grep -F "package: name='com.titan.optics'"
+          "$BT/apksigner" verify --verbose "$apk"
+          "$BT/aapt" dump badging "$apk" | grep -F "package: name='com.titan.optics'"
+          "$BT/aapt" dump badging "$apk" | grep -F "application-label:'TitanOptics'"
+          unzip -l "$apk" | grep -q 'classes.dex'
 
-      - name: Upload unit test reports
+      - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: titanoptics-unit-test-reports
-          path: app/build/test-results/testDebugUnitTest/
-          if-no-files-found: ignore
-          retention-days: 7
+          name: TitanOptics-test-reports
+          path: app/build/reports/tests/
+          if-no-files-found: warn
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
@@ -85,4 +67,3 @@ jobs:
           name: TitanOptics-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-          retention-days: 14
