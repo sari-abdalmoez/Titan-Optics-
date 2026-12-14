@@ -34,14 +34,33 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("eis", false)
         set(value) { sp.edit().putBoolean("eis", value).apply() }
 
-    /** Result of a real record-and-read-back test of a video size on one camera; null = never tested. */
+    /**
+     * Result of a real record-and-read-back test of a video size on one camera. Keys are versioned (vprobe3):
+     * results stored by earlier builds, which did not record why a size failed, are ignored and re-tested.
+     * null = never tested.
+     */
     fun videoProbe(cameraId: String, w: Int, h: Int): Boolean? {
-        val v = sp.getInt("vprobe2_${cameraId}_${w}x$h", -1)
+        val v = sp.getInt("vprobe3_${cameraId}_${w}x$h", -1)
         return if (v < 0) null else v == 1
     }
 
-    fun setVideoProbe(cameraId: String, w: Int, h: Int, ok: Boolean) {
-        sp.edit().putInt("vprobe2_${cameraId}_${w}x$h", if (ok) 1 else 0).apply()
+    fun videoProbeReason(cameraId: String, w: Int, h: Int): String? =
+        sp.getString("vprobereason3_${cameraId}_${w}x$h", null)
+
+    fun setVideoProbe(cameraId: String, w: Int, h: Int, ok: Boolean, reason: String) {
+        sp.edit()
+            .putInt("vprobe3_${cameraId}_${w}x$h", if (ok) 1 else 0)
+            .putString("vprobereason3_${cameraId}_${w}x$h", reason)
+            .apply()
+    }
+
+    fun clearVideoProbes(cameraId: String) {
+        val keys = sp.all.keys.filter {
+            it.startsWith("vprobe3_${cameraId}_") || it.startsWith("vprobereason3_${cameraId}_")
+        }
+        val edit = sp.edit()
+        keys.forEach { edit.remove(it) }
+        edit.apply()
     }
 
     var hdr: Boolean

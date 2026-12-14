@@ -4,7 +4,7 @@ import android.graphics.Rect
 import android.hardware.camera2.CameraMetadata
 import android.util.Range
 
-enum class Mode { PHOTO, VIDEO }
+enum class Mode { PHOTO, VIDEO, PRO }
 
 enum class FlashMode(val label: String) {
     OFF("OFF"), AUTO("AUTO"), ON("ON"), TORCH("TORCH")
@@ -45,7 +45,11 @@ class CamInfo(
     /** True only when the camera reports electronic video stabilization. */
     val eisAvailable: Boolean,
     /** Highest frame rate the camera can deliver at each recording size, from its minimum frame duration. */
-    val videoMaxFps: Map<Dim, Int>
+    val videoMaxFps: Map<Dim, Int>,
+    /** Noise-reduction modes the camera reports (CameraMetadata.NOISE_REDUCTION_MODE_*). */
+    val noiseModes: IntArray = IntArray(0),
+    /** Edge-enhancement modes the camera reports (CameraMetadata.EDGE_MODE_*). */
+    val edgeModes: IntArray = IntArray(0)
 ) {
     val isBack: Boolean get() = facing == CameraMetadata.LENS_FACING_BACK
     val isFront: Boolean get() = facing == CameraMetadata.LENS_FACING_FRONT

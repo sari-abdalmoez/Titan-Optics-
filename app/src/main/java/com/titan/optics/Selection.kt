@@ -91,11 +91,17 @@ object Selection {
             .sortedWith(compareByDescending<Pair<Int, Int>> { it.first }.thenBy { it.second })
             .firstOrNull() ?: Pair(fps, fps)
 
-    /** Rough H.264/HEVC bitrate budget: about 0.12 bits per pixel per frame, clamped. */
+    /**
+     * Encoder bitrate: 0.25 bits per pixel per frame, between 15 and 35 Mbps. 2K at 30 fps gets about 27.6 Mbps,
+     * 1080p at 30 fps about 15.5 Mbps, and 4K is capped at 35 Mbps.
+     */
     fun bitrate(d: Dim, fps: Int): Int {
-        val bits = d.area * fps * 0.12
-        return bits.toLong().coerceIn(8_000_000L, 60_000_000L).toInt()
+        val bits = d.area * fps * 0.25
+        return bits.toLong().coerceIn(15_000_000L, 35_000_000L).toInt()
     }
+
+    /** First preferred value the sensor reports, or null if none of them is available. */
+    fun pickMode(available: IntArray, vararg preferred: Int): Int? = preferred.firstOrNull { available.contains(it) }
 
     fun videoLabel(d: Dim): String = when {
         d.h >= 2160 -> "4K"

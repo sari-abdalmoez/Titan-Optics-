@@ -126,8 +126,19 @@ class SelectionTest {
     }
 
     @Test
-    fun bitrateIsClamped() {
-        assertEquals(8_000_000, Selection.bitrate(Dim(320, 240), 15))
-        assertEquals(60_000_000, Selection.bitrate(Dim(7680, 4320), 60))
+    fun bitrateIsInTheHighRange() {
+        assertEquals(27_648_000, Selection.bitrate(Dim(2560, 1440), 30))
+        assertEquals(15_552_000, Selection.bitrate(Dim(1920, 1080), 30))
+        assertEquals(15_000_000, Selection.bitrate(Dim(320, 240), 15))
+        assertEquals(35_000_000, Selection.bitrate(Dim(3840, 2160), 30))
+    }
+
+    @Test
+    fun noiseAndEdgeModesUseOnlyWhatTheSensorReports() {
+        val off = android.hardware.camera2.CameraMetadata.NOISE_REDUCTION_MODE_OFF
+        val fast = android.hardware.camera2.CameraMetadata.NOISE_REDUCTION_MODE_FAST
+        assertEquals(off, Selection.pickMode(intArrayOf(off, fast), off, fast))
+        assertEquals(fast, Selection.pickMode(intArrayOf(fast), off, fast))
+        assertEquals(null, Selection.pickMode(IntArray(0), off, fast))
     }
 }

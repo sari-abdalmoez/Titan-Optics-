@@ -18,15 +18,10 @@ object CameraCapabilities {
         emptyList()
     }
 
-    /** Prefer the rear camera with the strongest advertised video output, then photo output.
-     * This avoids accidentally selecting a low-resolution ultra-wide/auxiliary rear camera.
-     */
+    /** Prefer the widest back camera: a logical camera that reports a zoom minimum below 1x (ultra-wide). */
     fun pickBack(all: List<CamInfo>): CamInfo? =
         all.filter { it.isBack }
-            .maxWithOrNull(
-                compareBy<CamInfo> { cam -> cam.videoSizes.maxOfOrNull { it.area } ?: 0L }
-                    .thenBy { cam -> cam.photoSizes.maxOfOrNull { it.area } ?: 0L }
-            )
+            .minWithOrNull(compareBy<CamInfo> { it.zoomMin }.thenByDescending { it.zoomMax })
 
     fun pickFront(all: List<CamInfo>): CamInfo? = all.firstOrNull { it.isFront }
 
@@ -71,7 +66,9 @@ object CameraCapabilities {
                     ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true,
                 eisAvailable = c.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
                     ?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true,
-                videoMaxFps = videoMaxFps(map)
+                videoMaxFps = videoMaxFps(map),
+                noiseModes = c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0),
+                edgeModes = c.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)
             )
         } catch (e: CameraAccessException) {
             null

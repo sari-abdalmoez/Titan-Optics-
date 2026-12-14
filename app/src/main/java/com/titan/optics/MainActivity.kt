@@ -19,7 +19,10 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.SpannableString
+import android.text.style.ForegroundColorSpan
 import android.util.Size
+import android.util.Log
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -79,6 +82,13 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private lateinit var modePhoto: TextView
     private lateinit var modeVideo: TextView
     private lateinit var modeMore: TextView
+    private lateinit var proPanel: LinearLayout
+    private lateinit var proIso: TextView
+    private lateinit var proSpeed: TextView
+    private lateinit var proEv: TextView
+    private lateinit var proFocus: TextView
+    private lateinit var proManual: TextView
+    private lateinit var proRuler: ProRulerView
     private lateinit var scaleDetector: ScaleGestureDetector
     private lateinit var gestures: GestureDetector
 
@@ -127,6 +137,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         texture.surfaceTextureListener = textureListener
         setupTouch()
         setupClicks()
+        previewFrame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> configureTransform() }
         orientationListener = object : OrientationEventListener(this) {
             override fun onOrientationChanged(degrees: Int) {
                 if (degrees != ORIENTATION_UNKNOWN) engine.setDeviceRotation(degrees)
@@ -159,6 +170,13 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         modePhoto = findViewById(R.id.mode_photo)
         modeVideo = findViewById(R.id.mode_video)
         modeMore = findViewById(R.id.mode_more)
+        proPanel = findViewById(R.id.pro_panel)
+        proIso = findViewById(R.id.pro_iso)
+        proSpeed = findViewById(R.id.pro_speed)
+        proEv = findViewById(R.id.pro_ev)
+        proFocus = findViewById(R.id.pro_focus)
+        proManual = findViewById(R.id.pro_manual)
+        proRuler = findViewById(R.id.pro_ruler)
         // Thumbnail is shown as a circle: clip the image to the background outline.
         thumb.clipToOutline = true
         thumb.outlineProvider = ViewOutlineProvider.BACKGROUND
@@ -327,6 +345,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         m.postScale(scale, scale)
         m.postTranslate(vw / 2f, vh / 2f)
         if (inf.isFront) m.postScale(-1f, 1f, vw / 2f, vh / 2f)
+        Log.d(PREVIEW_TAG, "buffer ${bw.toInt()}x${bh.toInt()} view ${vw.toInt()}x${vh.toInt()} sensor=$rot front=${inf.isFront} scale=$scale")
         texture.setTransform(m)
     }
 
@@ -368,7 +387,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val token = probeToken
         engine.probeVideoSizes(
             sizes, fps, hevc = false,
-            onResult = { d, ok -> if (token == probeToken) prefs.setVideoProbe(cam.id, d.w, d.h, ok) },
+            onResult = { d, ok, reason -> if (token == probeToken) prefs.setVideoProbe(cam.id, d.w, d.h, ok, reason) },
             onDone = {
                 runOnUiThread {
                     videoProbing = false
@@ -377,6 +396,35 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 }
             }
         )
+    }
+
+    /** Shows, for each recording size above 1080p, whether the real test passed and the exact reason if not. */
+    private fun showProbeResults(cam: CamInfo) {
+        val rows = cam.videoSizes.filter { it.h >= 720 }.sortedByDescending { it.area }.map { d ->
+            val state = when (prefs.videoProbe(cam.id, d.w, d.h)) {
+                true -> "works: recorded and read back at ${d.w}x${d.h}"
+                false -> "NOT offered: " + (prefs.videoProbeReason(cam.id, d.w, d.h) ?: "failed")
+                null -> if (Selection.needsRealTest(d)) "not tested yet" else "listed by the camera, not tested"
+            }
+            "${Selection.videoLabel(d)}  ${d.w}x${d.h}\n$state"
+        }
+        AlertDialog.Builder(this)
+            .setTitle(if (cam.isBack) "Back camera: video sizes" else "Front camera: video sizes")
+            .setMessage(rows.joinToString("\n\n").ifEmpty { "This camera lists no video sizes." })
+            .setPositiveButton("OK", null)
+            .show()
+    }
+
+    /** Clears this camera's stored results and tests the sizes again. */
+    private fun retestVideoSizes(cam: CamInfo) {
+        prefs.clearVideoProbes(cam.id)
+        if (settings.mode != Mode.VIDEO) {
+            toast("Video sizes will be tested again when you open VIDEO")
+            return
+        }
+        val untested = untestedVideoSizes(cam)
+        if (untested.isEmpty()) return
+        testVideoSizes(cam, untested) { enterMode(Mode.VIDEO) }
     }
 
     private fun enterMode(m: Mode) {
@@ -395,7 +443,12 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 fps = pickFps(inf, size, settings.hevc)
             )
         }
-        settings = settings.copy(mode = m)
+        settings = settings.copy(
+            mode = m,
+            proIso = if (m == Mode.PRO) settings.proIso else null,
+            proExposureNs = if (m == Mode.PRO) settings.proExposureNs else null,
+            proFocus = if (m == Mode.PRO) settings.proFocus else null
+        )
         applyPreviewLayout()
         engine.update(settings)
         updateAllUi()
@@ -413,16 +466,18 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         updateTopBar()
         buildZoomPill()
         updateFlipVisibility()
+        updateProPanel()
     }
 
     private fun updateModeUi() {
-        val isPhoto = settings.mode == Mode.PHOTO
+        val isPhoto = settings.mode != Mode.VIDEO
         modePhoto.setTextColor(if (isPhoto) Ui.WHITE else Ui.GREY)
         modePhoto.setTypeface(null, if (isPhoto) Typeface.BOLD else Typeface.NORMAL)
         modeVideo.setTextColor(if (!isPhoto) Ui.WHITE else Ui.GREY)
         modeVideo.setTypeface(null, if (!isPhoto) Typeface.BOLD else Typeface.NORMAL)
         modeVideo.visibility = if (videoAvailable()) View.VISIBLE else View.GONE
         timerBtn.visibility = if (isPhoto) View.VISIBLE else View.GONE
+        zoomPill.visibility = if (settings.mode == Mode.PRO) View.GONE else View.VISIBLE
         ratioBtn.visibility = if (isPhoto) View.VISIBLE else View.GONE
         shutter.state = when {
             isPhoto -> ShutterView.State.PHOTO
@@ -441,7 +496,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             else -> "OFF"
         }
         ratioBtn.text = if (ratio169) "16:9" else "4:3"
-        resBtn.text = if (settings.mode == Mode.PHOTO) {
+        resBtn.text = if (settings.mode != Mode.VIDEO) {
             Selection.megapixelText(settings.photo).replace(" ", "")
         } else {
             "${Selection.videoLabel(settings.video)} ${settings.fps}"
@@ -499,7 +554,12 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         settingsBtn.setOnClickListener { showMoreDialog() }
         modePhoto.setOnClickListener { setMode(Mode.PHOTO) }
         modeVideo.setOnClickListener { setMode(Mode.VIDEO) }
-        modeMore.setOnClickListener { showMoreDialog() }
+        modeMore.setOnClickListener { showModeSheet() }
+        proManual.setOnClickListener { toggleProAuto() }
+        proIso.setOnClickListener { selectProParam(ProParam.ISO) }
+        proSpeed.setOnClickListener { selectProParam(ProParam.SPEED) }
+        proEv.setOnClickListener { selectProParam(ProParam.EV) }
+        proFocus.setOnClickListener { selectProParam(ProParam.FOCUS) }
         pauseBtn.setOnClickListener { togglePause() }
         statusText.setOnClickListener { if (!cameraGranted()) requestPermissions() }
     }
@@ -576,7 +636,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private fun onShutter() {
         if (!running || !cameraGranted() || videoProbing) return
-        if (settings.mode == Mode.PHOTO) {
+        if (settings.mode != Mode.VIDEO) {
             if (hdrRunning) {
                 engine.cancelHdr()
                 return
@@ -683,6 +743,186 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         enterMode(m)
     }
 
+    // ---- PRO mode: the same settings as the normal camera, in one row like the reference ------------
+
+    private enum class ProParam { ISO, SPEED, EV, FOCUS }
+    private var proParam = ProParam.ISO
+
+    private val isoSteps = listOf(50, 64, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250,
+        1600, 2000, 2500, 3200, 4000, 5000, 6400, 8000, 10000, 12800)
+    private val shutterDenominators = listOf(8000, 4000, 2000, 1000, 500, 250, 125, 60, 30, 15, 8, 4, 2)
+    /** Focus in diopters (0 = infinity), most distant first. */
+    private val focusSteps = listOf(0f, 0.2f, 0.33f, 0.5f, 1f, 2f, 3f, 5f, 10f)
+
+    private fun proAvailable(inf: CamInfo): Boolean =
+        inf.manualSensor || inf.evMax > inf.evMin || inf.minFocusDistance > 0f
+
+    private fun enterPro() {
+        val inf = info ?: return
+        if (recording || !proAvailable(inf)) return
+        settings = settings.copy(mode = Mode.PRO)
+        applyPreviewLayout()
+        engine.update(settings)
+        updateAllUi()
+    }
+
+    private fun isoValues(inf: CamInfo): List<Int> =
+        inf.isoRange?.let { r -> isoSteps.filter { it in r.lower..r.upper } } ?: emptyList()
+
+    private fun speedValues(inf: CamInfo): List<Long> =
+        inf.exposureRangeNs?.let { r ->
+            shutterDenominators.map { 1_000_000_000L / it }.filter { it in r.lower..r.upper }
+        } ?: emptyList()
+
+    private fun focusValues(inf: CamInfo): List<Float> =
+        if (inf.minFocusDistance > 0f) focusSteps.filter { it <= inf.minFocusDistance } else emptyList()
+
+    private fun speedLabel(ns: Long): String =
+        if (ns >= 1_000_000_000L) String.format(Locale.US, "%.1fs", ns / 1e9)
+        else "1/" + (1e9 / ns).roundToInt()
+
+    private fun defaultExposure(inf: CamInfo): Long =
+        inf.exposureRangeNs?.let { 16_666_666L.coerceIn(it.lower, it.upper) } ?: 16_666_666L
+
+    private fun defaultIso(inf: CamInfo): Int =
+        inf.isoRange?.let { 100.coerceIn(it.lower, it.upper) } ?: 100
+
+    private fun selectProParam(p: ProParam) {
+        proParam = p
+        updateProPanel()
+    }
+
+    /** Label on top, value below. The selected column's value is yellow, the others white. */
+    private fun proColumn(label: String, value: String, selected: Boolean): CharSequence {
+        val text = SpannableString("$label\n$value")
+        text.setSpan(ForegroundColorSpan(Ui.GREY), 0, label.length, SpannableString.SPAN_EXCLUSIVE_EXCLUSIVE)
+        text.setSpan(
+            ForegroundColorSpan(if (selected) Ui.YELLOW else Ui.WHITE),
+            label.length + 1, text.length, SpannableString.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        return text
+    }
+
+    private fun updateProPanel() {
+        val inf = info
+        val show = settings.mode == Mode.PRO && inf != null
+        proPanel.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show || inf == null) return
+
+        val manualOk = inf.manualSensor && inf.isoRange != null && inf.exposureRangeNs != null
+        proManual.text = if (settings.proIso != null) "MANUAL" else "AUTO"
+        proIso.text = proColumn(
+            "ISO",
+            if (!manualOk) "N/A" else settings.proIso?.toString() ?: "AUTO",
+            proParam == ProParam.ISO
+        )
+        proSpeed.text = proColumn(
+            "SPEED",
+            if (!manualOk) "N/A" else settings.proExposureNs?.let { speedLabel(it) } ?: "AUTO",
+            proParam == ProParam.SPEED
+        )
+        proEv.text = proColumn(
+            "EV",
+            String.format(Locale.US, "%+.1f", settings.ev * inf.evStep),
+            proParam == ProParam.EV
+        )
+        proFocus.text = proColumn(
+            "FOCUS",
+            if (inf.minFocusDistance <= 0f) "N/A" else settings.proFocus?.let { focusLabel(it) } ?: "AUTO",
+            proParam == ProParam.FOCUS
+        )
+
+        val (labels, index) = when (proParam) {
+            ProParam.ISO -> {
+                val v = isoValues(inf)
+                v.map { it.toString() } to v.indexOf(settings.proIso ?: defaultIso(inf)).coerceAtLeast(0)
+            }
+            ProParam.SPEED -> {
+                val v = speedValues(inf)
+                v.map { speedLabel(it) } to v.indexOf(settings.proExposureNs ?: defaultExposure(inf)).coerceAtLeast(0)
+            }
+            ProParam.EV -> {
+                val v = (inf.evMin..inf.evMax).toList()
+                v.map { String.format(Locale.US, "%+.1f", it * inf.evStep) } to (settings.ev - inf.evMin)
+            }
+            ProParam.FOCUS -> {
+                val v = focusValues(inf)
+                val sel = settings.proFocus?.let { f -> v.indexOf(f) + 1 } ?: 0
+                (listOf("AUTO") + v.map { focusLabel(it) }) to sel.coerceAtLeast(0)
+            }
+        }
+        proRuler.setValues(labels, index)
+        proRuler.onIndexChanged = { i -> applyProIndex(i) }
+    }
+
+    private fun applyProIndex(i: Int) {
+        val inf = info ?: return
+        when (proParam) {
+            ProParam.ISO -> {
+                if (!inf.manualSensor) return
+                val v = isoValues(inf).getOrNull(i) ?: return
+                settings = settings.copy(proIso = v, proExposureNs = settings.proExposureNs ?: defaultExposure(inf))
+            }
+            ProParam.SPEED -> {
+                if (!inf.manualSensor) return
+                val v = speedValues(inf).getOrNull(i) ?: return
+                settings = settings.copy(proExposureNs = v, proIso = settings.proIso ?: defaultIso(inf))
+            }
+            ProParam.EV -> settings = settings.copy(ev = (inf.evMin + i).coerceIn(inf.evMin, inf.evMax))
+            ProParam.FOCUS -> {
+                if (inf.minFocusDistance <= 0f) return
+                settings = settings.copy(proFocus = if (i == 0) null else focusValues(inf).getOrNull(i - 1))
+            }
+        }
+        engine.update(settings)
+        updateProPanel()
+    }
+
+    /** MANUAL badge: tap to return ISO and shutter to automatic exposure. */
+    private fun toggleProAuto() {
+        settings = settings.copy(proIso = null, proExposureNs = null)
+        engine.update(settings)
+        updateProPanel()
+    }
+
+    /** MORE opens the mode sheet. Only modes that work are listed: PRO here. Night is not built yet. */
+    private fun showModeSheet() {
+        if (recording) return
+        val inf = info ?: return
+        if (!proAvailable(inf)) {
+            toast("Pro mode is not available on this camera")
+            return
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+        }
+        val dialog = AlertDialog.Builder(this).setView(row).create()
+        val tile = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+        }
+        tile.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_pro)
+            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56))
+        })
+        tile.addView(TextView(this).apply {
+            text = "PRO"
+            setTextColor(Ui.WHITE)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTypeface(null, Typeface.BOLD)
+        })
+        tile.setOnClickListener {
+            dialog.dismiss()
+            enterPro()
+        }
+        row.addView(tile)
+        dialog.show()
+    }
+
     private fun cycleFlash() {
         if (info?.hasFlash != true) return
         val values = FlashMode.values()
@@ -700,7 +940,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     private fun toggleRatio() {
-        if (recording || settings.mode != Mode.PHOTO) return
+        if (recording || settings.mode == Mode.VIDEO) return
         val inf = info ?: return
         ratio169 = !ratio169
         prefs.ratio169 = ratio169
@@ -715,7 +955,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private fun cycleResolution() {
         if (recording) return
-        if (settings.mode == Mode.PHOTO) {
+        if (settings.mode != Mode.VIDEO) {
             if (photoOptions.size < 2) return
             photoIndex = (photoIndex + 1) % photoOptions.size
             settings = settings.copy(photo = photoOptions[photoIndex])
@@ -918,6 +1158,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             items += "Electronic video stabilization (EIS, crops the image): " + (if (settings.eis) "On" else "Off")
             actions += { toggleEis() }
         }
+        items += "Video size test results"
+        actions += { showProbeResults(inf) }
+        items += "Re-test video sizes"
+        actions += { retestVideoSizes(inf) }
         val manual = inf.manualSensor && inf.isoRange != null && inf.exposureRangeNs != null
         if (manual || inf.minFocusDistance > 0f) {
             items += "Pro controls (" + listOfNotNull(if (manual) "ISO, shutter" else null,
@@ -1095,3 +1339,5 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             "1/" + (1e9 / ns).roundToInt() + " s"
         }
 }
+
+private const val PREVIEW_TAG = "TitanPreview"
