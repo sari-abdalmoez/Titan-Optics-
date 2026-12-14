@@ -119,6 +119,21 @@ class SelectionTest {
     }
 
     @Test
+    fun previewAcceptsPortraitBufferOrientationAndFallsBackToClosestAspect() {
+        assertEquals(
+            Dim(1080, 1920),
+            Selection.previewSize(listOf(Dim(1080, 1920)), Selection.photoRatio(true))
+        )
+        assertEquals(
+            Dim(1600, 900),
+            Selection.previewSize(
+                listOf(Dim(1600, 900), Dim(1280, 720)),
+                ratio = 1.7
+            )
+        )
+    }
+
+    @Test
     fun videoLabelsMatchResolution() {
         assertEquals("2K", Selection.videoLabel(Dim(2560, 1440)))
         assertEquals("4K", Selection.videoLabel(Dim(3840, 2160)))
@@ -126,11 +141,25 @@ class SelectionTest {
     }
 
     @Test
-    fun bitrateIsInTheHighRange() {
-        assertEquals(27_648_000, Selection.bitrate(Dim(2560, 1440), 30))
-        assertEquals(15_552_000, Selection.bitrate(Dim(1920, 1080), 30))
+    fun bitrateScalesUpForHighResolutionRecording() {
+        assertEquals(33_177_600, Selection.bitrate(Dim(2560, 1440), 30))
+        assertEquals(18_662_400, Selection.bitrate(Dim(1920, 1080), 30))
         assertEquals(15_000_000, Selection.bitrate(Dim(320, 240), 15))
-        assertEquals(35_000_000, Selection.bitrate(Dim(3840, 2160), 30))
+        assertEquals(60_000_000, Selection.bitrate(Dim(3840, 2160), 30))
+    }
+
+    @Test
+    fun tenDistinctCinematicPresetsHaveValidToneCurves() {
+        val filters = CinematicFilter.cinematicPresets
+        assertEquals(10, filters.size)
+        assertEquals(10, filters.map { it.label }.distinct().size)
+        filters.forEach { filter ->
+            val curve = filter.toneCurve()
+            assertEquals(10, curve.size)
+            assertEquals(0f, curve[1], 0f)
+            assertEquals(1f, curve[9], 0f)
+            assertTrue((0 until 4).all { curve[it * 2 + 1] <= curve[(it + 1) * 2 + 1] })
+        }
     }
 
     @Test
@@ -140,5 +169,17 @@ class SelectionTest {
         assertEquals(off, Selection.pickMode(intArrayOf(off, fast), off, fast))
         assertEquals(fast, Selection.pickMode(intArrayOf(fast), off, fast))
         assertEquals(null, Selection.pickMode(IntArray(0), off, fast))
+
+        val edgeHighQuality = android.hardware.camera2.CameraMetadata.EDGE_MODE_HIGH_QUALITY
+        val edgeFast = android.hardware.camera2.CameraMetadata.EDGE_MODE_FAST
+        assertEquals(
+            edgeHighQuality,
+            Selection.pickMode(
+                intArrayOf(android.hardware.camera2.CameraMetadata.EDGE_MODE_OFF, edgeFast, edgeHighQuality),
+                edgeHighQuality,
+                edgeFast,
+                android.hardware.camera2.CameraMetadata.EDGE_MODE_OFF
+            )
+        )
     }
 }

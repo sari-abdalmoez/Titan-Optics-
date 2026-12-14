@@ -39,6 +39,7 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import android.widget.HorizontalScrollView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import java.util.Locale
@@ -284,42 +285,64 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         info = cam
         photoOptions = photoList
         photoIndex = 0
-        videoOptions = buildVideoOptions(cam)
+        val useHevc = prefs.hevc && hevcSupported()
+        videoOptions = buildVideoOptions(cam, useHevc)
         videoIndex = Selection.defaultVideoIndex(videoOptions)
         val startSize = videoOptions.getOrNull(videoIndex)
-        val fps = if (startSize != null) pickFps(cam, startSize, prefs.hevc) else 30
+        val fps = if (startSize != null) pickFps(cam, startSize, useHevc) else 30
         val mode = if (settings.mode == Mode.VIDEO && videoOptions.isEmpty()) Mode.PHOTO else settings.mode
         settings = CaptureSettings(
             mode = mode,
             photo = photoList[0],
             video = videoOptions.getOrElse(videoIndex) { photoList[0] },
-            videoFallbacks = videoFallbacksFor(videoIndex),
+            videoFallbacks = videoFallbacksFor(videoIndex, fps, useHevc),
             fps = fps,
-            hevc = prefs.hevc && hevcSupported(),
+            hevc = useHevc,
             flash = if (cam.hasFlash) prefs.flash else FlashMode.OFF,
             zoom = 1f.coerceIn(cam.zoomMin, cam.zoomMax),
             ev = 0,
             ois = prefs.ois,
-            eis = prefs.eis
+            eis = prefs.eis,
+            filter = if (cam.manualPostProcessing) prefs.filter else CinematicFilter.ORIGINAL
         )
         hideStatus()
-        applyPreviewLayout()
+        if (!applyPreviewLayout()) {
+            showStatus("This camera has no preview output size")
+            return
+        }
         running = true
         engine.start(cam, surf, settings)
         updateAllUi()
+        if (!cam.manualPostProcessing && prefs.filter != CinematicFilter.ORIGINAL) {
+            toast("Cinematic filters are not supported by this camera")
+        }
     }
 
     /** Preview ratio follows the mode: 16:9 for video, the photo ratio otherwise. */
-    private fun applyPreviewLayout() {
-        val inf = info ?: return
+    private fun applyPreviewLayout(): Boolean {
+        val inf = info ?: return false
         val ratio = Selection.photoRatio(ratio169 || settings.mode == Mode.VIDEO)
-        val pd = Selection.previewSize(inf.previewSizes, ratio) ?: return
+        val pd = Selection.previewSize(inf.previewSizes, ratio) ?: return false
         previewDim = pd
         texture.surfaceTexture?.setDefaultBufferSize(pd.w, pd.h)
-        // Sensor buffers are landscape, so the upright portrait box has height = width * long / short.
-        previewFrame.setHeightPerWidth(pd.w.toFloat() / pd.h)
+        val rotated = previewRotation(inf) % 180 != 0
+        previewFrame.setHeightPerWidth(
+            if (rotated) pd.w.toFloat() / pd.h else pd.h.toFloat() / pd.w
+        )
         configureTransform()
         previewFrame.post { configureTransform() }
+        return true
+    }
+
+    private fun previewRotation(inf: CamInfo): Int {
+        val displayDegrees = when (texture.display?.rotation) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        val combined = inf.sensorOrientation + if (inf.isFront) displayDegrees else -displayDegrees
+        return (combined % 360 + 360) % 360
     }
 
     /**
@@ -334,7 +357,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         if (vw <= 0f || vh <= 0f) return
         val bw = previewDim.w.toFloat()
         val bh = previewDim.h.toFloat()
-        val rot = inf.sensorOrientation.toFloat()
+        val rot = previewRotation(inf).toFloat()
         val sideways = rot == 90f || rot == 270f
         val rotW = if (sideways) bh else bw
         val rotH = if (sideways) bw else bh
@@ -350,23 +373,23 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     /**
-     * Video sizes offered on this camera. The camera must list the size, its frame time must allow 24 fps, an
-     * encoder must accept it, and above 1080p a real recording must have produced a file of exactly that size.
+     * Offer every camera size that its frame timing and encoder support. A prior probe failure must not hide a
+     * supported 2K/4K mode; recording itself tries the next smaller advertised size if the selected mode fails.
      */
-    private fun buildVideoOptions(cam: CamInfo): List<Dim> {
-        val rejected = cam.videoSizes.filter { prefs.videoProbe(cam.id, it.w, it.h) == false }.toSet()
+    private fun buildVideoOptions(cam: CamInfo, hevc: Boolean = settings.hevc): List<Dim> {
         return Selection.verifiedVideoOptions(
-            cam.videoSizes, cam.videoMaxFps, { EncoderCaps.supports(it, 24, false) }, rejected
-        ).filter { !Selection.needsRealTest(it) || prefs.videoProbe(cam.id, it.w, it.h) == true }
+            cam.videoSizes, cam.videoMaxFps, { EncoderCaps.supports(it, 24, hevc) }, emptySet()
+        )
     }
 
     /** Sizes that pass the paper checks but have never been tested by a real recording on this camera. */
     private fun untestedVideoSizes(cam: CamInfo): List<Dim> =
-        Selection.verifiedVideoOptions(cam.videoSizes, cam.videoMaxFps, { EncoderCaps.supports(it, 24, false) }, emptySet())
+        Selection.verifiedVideoOptions(
+            cam.videoSizes, cam.videoMaxFps, { EncoderCaps.supports(it, 24, settings.hevc) }, emptySet()
+        )
             .filter { Selection.needsRealTest(it) && prefs.videoProbe(cam.id, it.w, it.h) == null }
 
-    private fun videoAvailable(): Boolean =
-        videoOptions.isNotEmpty() || (info?.let { untestedVideoSizes(it).isNotEmpty() } ?: false)
+    private fun videoAvailable(): Boolean = videoOptions.isNotEmpty()
 
     /** Frame rates this camera can really deliver at [size], that an encoder also accepts. */
     private fun fpsOptionsFor(cam: CamInfo, size: Dim, hevc: Boolean): List<Int> =
@@ -379,14 +402,14 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         return if (options.contains(prefs.videoFps)) prefs.videoFps else Selection.defaultFps(options)
     }
 
-    /** Records a short clip at each untested size and reads the file back; the first time video is opened. */
+    /** Explicitly records a short clip at each untested size and reads the file back for diagnostics. */
     private fun testVideoSizes(cam: CamInfo, sizes: List<Dim>, then: () -> Unit) {
         videoProbing = true
         showStatus("Testing video modes on this camera.\nThis happens once and takes a few seconds.")
         val fps = if (sizes.all { (cam.videoMaxFps[it] ?: 0) >= 30 }) 30 else 24
         val token = probeToken
         engine.probeVideoSizes(
-            sizes, fps, hevc = false,
+            sizes, fps, hevc = settings.hevc,
             onResult = { d, ok, reason -> if (token == probeToken) prefs.setVideoProbe(cam.id, d.w, d.h, ok, reason) },
             onDone = {
                 runOnUiThread {
@@ -403,7 +426,9 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val rows = cam.videoSizes.filter { it.h >= 720 }.sortedByDescending { it.area }.map { d ->
             val state = when (prefs.videoProbe(cam.id, d.w, d.h)) {
                 true -> "works: recorded and read back at ${d.w}x${d.h}"
-                false -> "NOT offered: " + (prefs.videoProbeReason(cam.id, d.w, d.h) ?: "failed")
+                false -> "diagnostic probe failed: " +
+                    (prefs.videoProbeReason(cam.id, d.w, d.h) ?: "unknown reason") +
+                    "\nThe mode may still be offered if the camera and encoder report support."
                 null -> if (Selection.needsRealTest(d)) "not tested yet" else "listed by the camera, not tested"
             }
             "${Selection.videoLabel(d)}  ${d.w}x${d.h}\n$state"
@@ -418,13 +443,9 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     /** Clears this camera's stored results and tests the sizes again. */
     private fun retestVideoSizes(cam: CamInfo) {
         prefs.clearVideoProbes(cam.id)
-        if (settings.mode != Mode.VIDEO) {
-            toast("Video sizes will be tested again when you open VIDEO")
-            return
-        }
         val untested = untestedVideoSizes(cam)
         if (untested.isEmpty()) return
-        testVideoSizes(cam, untested) { enterMode(Mode.VIDEO) }
+        testVideoSizes(cam, untested) {}
     }
 
     private fun enterMode(m: Mode) {
@@ -432,15 +453,16 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         if (m == Mode.VIDEO) {
             videoOptions = buildVideoOptions(inf)
             if (videoOptions.isEmpty()) {
-                toast("No video size passed the test on this camera")
+                toast("No camera- and encoder-supported video size is available")
                 return
             }
             videoIndex = Selection.defaultVideoIndex(videoOptions)
             val size = videoOptions[videoIndex]
+            val fps = pickFps(inf, size, settings.hevc)
             settings = settings.copy(
                 video = size,
-                videoFallbacks = videoFallbacksFor(videoIndex),
-                fps = pickFps(inf, size, settings.hevc)
+                videoFallbacks = videoFallbacksFor(videoIndex, fps, settings.hevc),
+                fps = fps
             )
         }
         settings = settings.copy(
@@ -454,7 +476,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         updateAllUi()
     }
 
-    private fun videoFallbacksFor(index: Int): List<Dim> = videoOptions.drop(index + 1)
+    private fun videoFallbacksFor(index: Int, fps: Int, hevc: Boolean): List<Dim> {
+        val cam = info ?: return emptyList()
+        return videoOptions.drop(index + 1).filter { fps in fpsOptionsFor(cam, it, hevc) }
+    }
 
     private fun hevcSupported(): Boolean =
         MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { codec ->
@@ -487,9 +512,18 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     private fun updateTopBar() {
-        flashBtn.visibility = if (info?.hasFlash == true) View.VISIBLE else View.GONE
-        flashBtn.text = settings.flash.label
-        flashBtn.setTextColor(if (settings.flash == FlashMode.OFF) Ui.GREY else Ui.YELLOW)
+        val videoMode = settings.mode == Mode.VIDEO
+        flashBtn.visibility = if (videoMode || info?.hasFlash == true) View.VISIBLE else View.GONE
+        flashBtn.text = if (videoMode) {
+            if (settings.eis && info?.eisAvailable == true) "ON" else "OFF"
+        } else {
+            settings.flash.label
+        }
+        flashBtn.setTextColor(
+            if (videoMode) {
+                if (settings.eis && info?.eisAvailable == true) Ui.YELLOW else Ui.GREY
+            } else if (settings.flash == FlashMode.OFF) Ui.GREY else Ui.YELLOW
+        )
         timerBtn.text = when (timerIndex) {
             1 -> "3s"
             2 -> "10s"
@@ -547,7 +581,14 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         shutter.setOnClickListener { onShutter() }
         thumb.setOnClickListener { openLatest() }
         flipBtn.setOnClickListener { switchCamera() }
-        flashBtn.setOnClickListener { cycleFlash() }
+        flashBtn.setOnClickListener {
+            if (settings.mode == Mode.VIDEO) {
+                if (info?.eisAvailable == true) toggleEis()
+                else toast("Video stabilization is not supported by this camera")
+            } else {
+                cycleFlash()
+            }
+        }
         timerBtn.setOnClickListener { cycleTimer() }
         ratioBtn.setOnClickListener { toggleRatio() }
         resBtn.setOnClickListener { cycleResolution() }
@@ -731,13 +772,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private fun setMode(m: Mode) {
         if (recording || videoProbing || settings.mode == m) return
-        val inf = info ?: return
         if (m == Mode.VIDEO) {
-            val untested = untestedVideoSizes(inf)
-            if (untested.isNotEmpty()) {
-                testVideoSizes(inf, untested) { enterMode(Mode.VIDEO) }
-                return
-            }
             if (videoOptions.isEmpty()) return
         }
         enterMode(m)
@@ -885,42 +920,66 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         updateProPanel()
     }
 
-    /** MORE opens the mode sheet. Only modes that work are listed: PRO here. Night is not built yet. */
+    /** MORE opens the mode and image-style panel. */
     private fun showModeSheet() {
         if (recording) return
         val inf = info ?: return
-        if (!proAvailable(inf)) {
-            toast("Pro mode is not available on this camera")
-            return
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(28, 28, 30))
+                cornerRadius = dp(26).toFloat()
+            }
         }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(dp(24), dp(24), dp(24), dp(24))
         }
-        val dialog = AlertDialog.Builder(this).setView(row).create()
-        val tile = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val dialog = AlertDialog.Builder(this).setView(panel).create()
+
+        fun addTile(title: String, icon: Int, enabled: Boolean, action: () -> Unit) {
+            val tile = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+                alpha = if (enabled) 1f else 0.45f
+                setOnClickListener {
+                    if (enabled) {
+                        dialog.dismiss()
+                        action()
+                    } else {
+                        toast(if (title == "PRO") "Pro mode is not available on this camera" else "Not supported")
+                    }
+                }
+            }
+            tile.addView(ImageView(this).apply {
+                setImageResource(icon)
+                layoutParams = LinearLayout.LayoutParams(dp(52), dp(52))
+            })
+            tile.addView(TextView(this).apply {
+                text = title
+                setTextColor(Ui.WHITE)
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTypeface(null, Typeface.BOLD)
+                setPadding(0, dp(8), 0, 0)
+            })
+            row.addView(tile)
+        }
+
+        addTile("PRO", R.drawable.ic_pro, proAvailable(inf)) { enterPro() }
+        addTile("CINEMATIC", R.drawable.ic_settings, true) { showFilterDialog() }
+        panel.addView(TextView(this).apply {
+            text = "Camera modes and looks"
+            setTextColor(Ui.WHITE_SOFT)
+            textSize = 14f
             gravity = Gravity.CENTER
-            setPadding(dp(20), dp(8), dp(20), dp(8))
-        }
-        tile.addView(ImageView(this).apply {
-            setImageResource(R.drawable.ic_pro)
-            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56))
+            setPadding(dp(4), 0, dp(4), dp(12))
         })
-        tile.addView(TextView(this).apply {
-            text = "PRO"
-            setTextColor(Ui.WHITE)
-            textSize = 13f
-            gravity = Gravity.CENTER
-            setTypeface(null, Typeface.BOLD)
-        })
-        tile.setOnClickListener {
-            dialog.dismiss()
-            enterPro()
-        }
-        row.addView(tile)
+        panel.addView(row)
         dialog.show()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
     }
 
     private fun cycleFlash() {
@@ -955,23 +1014,179 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private fun cycleResolution() {
         if (recording) return
-        if (settings.mode != Mode.VIDEO) {
+        if (settings.mode == Mode.VIDEO) {
+            showVideoSelector()
+        } else {
             if (photoOptions.size < 2) return
             photoIndex = (photoIndex + 1) % photoOptions.size
             settings = settings.copy(photo = photoOptions[photoIndex])
-        } else {
-            if (videoOptions.size < 2) return
-            val inf = info ?: return
-            videoIndex = (videoIndex + 1) % videoOptions.size
-            val size = videoOptions[videoIndex]
-            settings = settings.copy(
-                video = size,
-                videoFallbacks = videoFallbacksFor(videoIndex),
-                fps = pickFps(inf, size, settings.hevc)
-            )
+            engine.update(settings)
+            updateTopBar()
         }
-        engine.update(settings)
-        updateTopBar()
+    }
+
+    private fun showVideoSelector() {
+        if (settings.mode != Mode.VIDEO || videoOptions.isEmpty() || recording) return
+        val inf = info ?: return
+        val dialog = AlertDialog.Builder(this).create()
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(16))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(28, 28, 30))
+                cornerRadius = dp(24).toFloat()
+            }
+        }
+
+        fun addSection(title: String, labels: List<String>, selected: Int, onSelected: (Int) -> Unit) {
+            panel.addView(TextView(this).apply {
+                text = title
+                setTextColor(Ui.WHITE_SOFT)
+                textSize = 14f
+                setPadding(dp(4), dp(8), dp(4), dp(6))
+            })
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val scroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(row)
+            }
+            labels.forEachIndexed { index, label ->
+                val chip = TextView(this).apply {
+                    text = label
+                    gravity = Gravity.CENTER
+                    textSize = 14f
+                    setTextColor(if (index == selected) Color.rgb(16, 24, 48) else Ui.WHITE)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(if (index == selected) Color.rgb(218, 224, 255) else Color.rgb(44, 44, 48))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(dp(64), dp(64)).apply {
+                        marginStart = dp(4)
+                        marginEnd = dp(4)
+                    }
+                    setOnClickListener { onSelected(index) }
+                }
+                row.addView(chip)
+            }
+            panel.addView(scroll)
+        }
+
+        fun refresh() {
+            panel.removeAllViews()
+            addSection(
+                "Video resolution",
+                videoOptions.map { Selection.videoLabel(it) },
+                videoOptions.indexOf(settings.video).coerceAtLeast(0)
+            ) { selected ->
+                videoIndex = selected
+                val size = videoOptions[selected]
+                val fps = pickFps(inf, size, settings.hevc)
+                settings = settings.copy(
+                    video = size,
+                    videoFallbacks = videoFallbacksFor(selected, fps, settings.hevc),
+                    fps = fps
+                )
+                prefs.videoFps = settings.fps
+                engine.update(settings)
+                updateTopBar()
+                refresh()
+            }
+            val rates = fpsOptionsFor(inf, settings.video, settings.hevc)
+            addSection("Frame rate", rates.map { "$it" }, rates.indexOf(settings.fps).coerceAtLeast(0)) { selected ->
+                val index = videoOptions.indexOf(settings.video).coerceAtLeast(0)
+                settings = settings.copy(
+                    fps = rates[selected],
+                    videoFallbacks = videoFallbacksFor(index, rates[selected], settings.hevc)
+                )
+                prefs.videoFps = settings.fps
+                engine.update(settings)
+                updateTopBar()
+                refresh()
+            }
+        }
+
+        refresh()
+        dialog.setTitle("Video")
+        dialog.setView(panel)
+        dialog.setButton(AlertDialog.BUTTON_NEGATIVE, "Done") { _, _ -> }
+        dialog.show()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+    }
+
+    private fun showFilterDialog() {
+        if (recording) return
+        val inf = info ?: return
+        if (!inf.manualPostProcessing) {
+            toast("Cinematic filters are not supported by this camera")
+            return
+        }
+        val dialog = AlertDialog.Builder(this).create()
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(16))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(28, 28, 30))
+                cornerRadius = dp(24).toFloat()
+            }
+        }
+        val presets = CinematicFilter.cinematicPresets
+        val scroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        presets.forEach { preset ->
+            val selected = preset == settings.filter
+            val chip = TextView(this).apply {
+                text = preset.label
+                gravity = Gravity.CENTER
+                textSize = 13f
+                setTextColor(if (selected) Color.rgb(16, 24, 48) else Ui.WHITE)
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(18).toFloat()
+                    setColor(if (selected) Color.rgb(218, 224, 255) else Color.rgb(44, 44, 48))
+                }
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginStart = dp(4)
+                    marginEnd = dp(4)
+                }
+                setOnClickListener {
+                    settings = settings.copy(filter = preset)
+                    prefs.filter = preset
+                    engine.update(settings)
+                    updateTopBar()
+                    dialog.dismiss()
+                }
+            }
+            row.addView(chip)
+        }
+        scroll.addView(row)
+        panel.addView(TextView(this).apply {
+            text = "Real-time color grade"
+            setTextColor(Ui.WHITE_SOFT)
+            textSize = 14f
+            setPadding(dp(4), dp(8), dp(4), dp(10))
+        })
+        panel.addView(scroll)
+        dialog.setTitle("Cinematic filters")
+        dialog.setView(panel)
+        dialog.setButton(AlertDialog.BUTTON_NEUTRAL, "Original") { _, _ ->
+            settings = settings.copy(filter = CinematicFilter.ORIGINAL)
+            prefs.filter = CinematicFilter.ORIGINAL
+            engine.update(settings)
+            updateTopBar()
+        }
+        dialog.show()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
     }
 
     private fun switchCamera() {
@@ -1142,9 +1357,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             items += "HDR (3 exposures): " + (if (prefs.hdr) "On" else "Off")
             actions += { toggleHdr() }
         }
-        if (fpsOptionsFor(inf, settings.video, settings.hevc).size > 1) {
-            items += "Video frame rate: ${settings.fps} fps"
-            actions += { showFpsDialog(inf) }
+        items += "Cinematic filter: ${settings.filter.label}"
+        actions += { showFilterDialog() }
+        if (settings.mode == Mode.VIDEO) {
+            items += "Video resolution and frame rate"
+            actions += { showVideoSelector() }
         }
         if (hevcSupported()) {
             items += "Video codec: " + (if (settings.hevc) "HEVC" else "H.264")
@@ -1186,31 +1403,37 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     private fun toggleEis() {
+        if (info?.eisAvailable != true) return
         settings = settings.copy(eis = !settings.eis)
         prefs.eis = settings.eis
         engine.update(settings)
+        updateTopBar()
     }
 
     private fun toggleHevc() {
-        settings = settings.copy(hevc = !settings.hevc)
+        val nextHevc = !settings.hevc
+        val inf = info ?: return
+        val nextOptions = buildVideoOptions(inf, nextHevc)
+        if (settings.mode == Mode.VIDEO && nextOptions.isEmpty()) {
+            toast("No video sizes are supported with this codec")
+            return
+        }
+        videoOptions = nextOptions
+        videoIndex = Selection.defaultVideoIndex(videoOptions)
+        settings = settings.copy(hevc = nextHevc)
         prefs.hevc = settings.hevc
+        if (settings.mode == Mode.VIDEO) {
+            val size = videoOptions[videoIndex]
+            val fps = pickFps(inf, size, nextHevc)
+            settings = settings.copy(
+                video = size,
+                videoFallbacks = videoFallbacksFor(videoIndex, fps, nextHevc),
+                fps = fps
+            )
+            prefs.videoFps = settings.fps
+        }
         engine.update(settings)
-    }
-
-    private fun showFpsDialog(inf: CamInfo) {
-        val options = fpsOptionsFor(inf, settings.video, settings.hevc)
-        val labels = options.map { "$it fps" }.toTypedArray()
-        val checked = options.indexOf(settings.fps).coerceAtLeast(0)
-        AlertDialog.Builder(this)
-            .setTitle("Video frame rate")
-            .setSingleChoiceItems(labels, checked) { dialog, which ->
-                val fps = options[which]
-                settings = settings.copy(fps = fps)
-                prefs.videoFps = fps
-                engine.update(settings)
-                dialog.dismiss()
-            }
-            .show()
+        updateAllUi()
     }
 
     private fun showProDialog(inf: CamInfo) {

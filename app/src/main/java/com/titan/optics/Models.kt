@@ -10,6 +10,47 @@ enum class FlashMode(val label: String) {
     OFF("OFF"), AUTO("AUTO"), ON("ON"), TORCH("TORCH")
 }
 
+enum class CinematicFilter(
+    val label: String,
+    val redGain: Float,
+    val greenGain: Float,
+    val blueGain: Float,
+    val contrast: Float,
+    val lift: Float
+) {
+    ORIGINAL("Original", 1f, 1f, 1f, 1f, 0f),
+    TEAL_ORANGE("Teal & Orange", 1.12f, 0.98f, 0.88f, 1.12f, 0f),
+    KODAK_WARM("Kodak Warm", 1.14f, 1.02f, 0.88f, 1.06f, 0.01f),
+    PORTRA("Portra", 1.08f, 1.03f, 0.96f, 0.94f, 0.025f),
+    BLEACH_BYPASS("Bleach Bypass", 1f, 1f, 1f, 1.42f, 0f),
+    GOLDEN_HOUR("Golden Hour", 1.18f, 1.04f, 0.82f, 1.08f, 0.015f),
+    MOONLIGHT("Moonlight", 0.88f, 0.97f, 1.16f, 1.16f, 0f),
+    VINTAGE("Vintage", 1.12f, 1f, 0.86f, 0.86f, 0.045f),
+    FADED_FILM("Faded Film", 1.04f, 1.02f, 0.98f, 0.78f, 0.065f),
+    DRAMA("Drama", 0.97f, 0.98f, 1.04f, 1.3f, 0f),
+    ARCTIC("Arctic", 0.9f, 1f, 1.15f, 1.08f, 0.01f);
+
+    fun toneCurve(): FloatArray {
+        val points = FloatArray(10)
+        for (i in 0..4) {
+            val x = i / 4f
+            val y = ((x - 0.5f) * contrast + 0.5f + lift).coerceIn(0f, 1f)
+            points[i * 2] = x
+            points[i * 2 + 1] = y
+        }
+        points[0] = 0f
+        points[1] = 0f
+        points[8] = 1f
+        points[9] = 1f
+        return points
+    }
+
+    companion object {
+        val cinematicPresets: List<CinematicFilter>
+            get() = values().filter { it != ORIGINAL }
+    }
+}
+
 /** Plain width/height pair. Kept free of Android types so the selection logic is unit-testable. */
 data class Dim(val w: Int, val h: Int) {
     val area: Long get() = w.toLong() * h
@@ -49,7 +90,9 @@ class CamInfo(
     /** Noise-reduction modes the camera reports (CameraMetadata.NOISE_REDUCTION_MODE_*). */
     val noiseModes: IntArray = IntArray(0),
     /** Edge-enhancement modes the camera reports (CameraMetadata.EDGE_MODE_*). */
-    val edgeModes: IntArray = IntArray(0)
+    val edgeModes: IntArray = IntArray(0),
+    /** Whether the camera accepts application-controlled color and tone processing. */
+    val manualPostProcessing: Boolean = false
 ) {
     val isBack: Boolean get() = facing == CameraMetadata.LENS_FACING_BACK
     val isFront: Boolean get() = facing == CameraMetadata.LENS_FACING_FRONT
@@ -72,5 +115,6 @@ data class CaptureSettings(
     /** Manual focus distance in diopters (0 = infinity), or null for autofocus. */
     val proFocus: Float? = null,
     val ois: Boolean = true,
-    val eis: Boolean = false
+    val eis: Boolean = false,
+    val filter: CinematicFilter = CinematicFilter.ORIGINAL
 )

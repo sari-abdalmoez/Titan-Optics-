@@ -108,6 +108,32 @@
         android:paddingStart="8dp"
         android:paddingEnd="8dp">
 
+        <ImageButton
+            android:id="@+id/settings_btn"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Camera settings"
+            android:src="@drawable/ic_settings" />
+
+        <TextView
+            android:id="@+id/res_btn"
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent"
+            android:gravity="center"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:singleLine="true"
+            android:text="12M"
+            android:textColor="#FFFFFF"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
         <TextView
             android:id="@+id/flash_btn"
             android:layout_width="wrap_content"
@@ -134,11 +160,6 @@
             android:textSize="13sp"
             android:textStyle="bold" />
 
-        <View
-            android:layout_width="0dp"
-            android:layout_height="1dp"
-            android:layout_weight="1" />
-
         <TextView
             android:id="@+id/ratio_btn"
             android:layout_width="wrap_content"
@@ -151,27 +172,6 @@
             android:textColor="#FFFFFF"
             android:textSize="13sp"
             android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/res_btn"
-            android:layout_width="wrap_content"
-            android:layout_height="match_parent"
-            android:gravity="center"
-            android:paddingStart="8dp"
-            android:paddingEnd="8dp"
-            android:singleLine="true"
-            android:text="12M"
-            android:textColor="#FFFFFF"
-            android:textSize="13sp"
-            android:textStyle="bold" />
-
-        <ImageButton
-            android:id="@+id/settings_btn"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
-            android:background="?android:attr/selectableItemBackgroundBorderless"
-            android:contentDescription="Settings"
-            android:src="@drawable/ic_settings" />
     </LinearLayout>
 
     <!-- Bottom controls: anchored to the bottom edge, fixed height, drawn over the preview -->
@@ -292,9 +292,9 @@
                 android:id="@+id/thumb"
                 android:layout_width="52dp"
                 android:layout_height="52dp"
-                android:layout_alignParentStart="true"
+                android:layout_alignParentEnd="true"
                 android:layout_centerVertical="true"
-                android:layout_marginStart="32dp"
+                android:layout_marginEnd="32dp"
                 android:background="@drawable/bg_thumb"
                 android:scaleType="centerCrop"
                 android:visibility="invisible" />
@@ -322,9 +322,9 @@
                 android:id="@+id/flip_btn"
                 android:layout_width="52dp"
                 android:layout_height="52dp"
-                android:layout_alignParentEnd="true"
+                android:layout_alignParentStart="true"
                 android:layout_centerVertical="true"
-                android:layout_marginEnd="32dp"
+                android:layout_marginStart="32dp"
                 android:background="?android:attr/selectableItemBackgroundBorderless"
                 android:contentDescription="Switch camera"
                 android:src="@drawable/ic_flip" />
@@ -337,14 +337,14 @@
             android:orientation="horizontal">
 
             <TextView
-                android:id="@+id/mode_photo"
+                android:id="@+id/mode_more"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
                 android:gravity="center"
                 android:singleLine="true"
-                android:text="PHOTO"
-                android:textColor="#FFFFFF"
+                android:text="MORE"
+                android:textColor="#8E8E93"
                 android:textSize="13sp"
                 android:textStyle="bold" />
 
@@ -361,14 +361,14 @@
                 android:textStyle="bold" />
 
             <TextView
-                android:id="@+id/mode_more"
+                android:id="@+id/mode_photo"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
                 android:gravity="center"
                 android:singleLine="true"
-                android:text="MORE"
-                android:textColor="#8E8E93"
+                android:text="PHOTO"
+                android:textColor="#FFFFFF"
                 android:textSize="13sp"
                 android:textStyle="bold" />
         </LinearLayout>

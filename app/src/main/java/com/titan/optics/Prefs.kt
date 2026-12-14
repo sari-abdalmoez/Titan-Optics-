@@ -70,4 +70,10 @@ class Prefs(context: Context) {
     var hevc: Boolean
         get() = sp.getBoolean("hevc", false)
         set(value) { sp.edit().putBoolean("hevc", value).apply() }
+
+    var filter: CinematicFilter
+        get() = CinematicFilter.values().getOrElse(sp.getInt("cinematic_filter", 0)) {
+            CinematicFilter.ORIGINAL
+        }
+        set(value) { sp.edit().putInt("cinematic_filter", value.ordinal).apply() }
 }
