@@ -36,15 +36,68 @@ class SelectionTest {
     }
 
     @Test
-    fun frameRateNeedsAFixedRange() {
-        assertEquals(listOf(30, 60), Selection.fpsOptions(listOf(30 to 30, 60 to 60, 15 to 60)))
-        assertTrue(Selection.fpsOptions(listOf(15 to 60)).isEmpty())
+    fun frameRatesFollowTheCameraCeilingAndItsRanges() {
+        val ranges = listOf(15 to 30, 24 to 24)
+        assertEquals(listOf(24, 30), Selection.fpsOptionsFor(ranges, maxFps = 30))
+        assertEquals(listOf(24), Selection.fpsOptionsFor(ranges, maxFps = 24))
+        assertEquals(listOf(24, 30), Selection.fpsOptionsFor(listOf(15 to 60), maxFps = 30))
+        assertEquals(listOf(24, 30, 60), Selection.fpsOptionsFor(listOf(15 to 60), maxFps = 60))
+        assertTrue(Selection.fpsOptionsFor(listOf(5 to 15), maxFps = 30).isEmpty())
+    }
+
+    @Test
+    fun defaultFrameRatePrefersThirty() {
+        assertEquals(30, Selection.defaultFps(listOf(24, 30, 60)))
+        assertEquals(24, Selection.defaultFps(listOf(24)))
+        assertEquals(60, Selection.defaultFps(listOf(60)))
+        assertEquals(30, Selection.defaultFps(emptyList()))
+    }
+
+    @Test
+    fun targetRangeIsTheTightestOneContainingTheRate() {
+        assertEquals(30 to 30, Selection.targetRange(30, listOf(15 to 30, 30 to 30, 7 to 30)))
+        assertEquals(24 to 30, Selection.targetRange(30, listOf(15 to 60, 24 to 30)))
+    }
+
+    @Test
+    fun unsupportedOrBrokenVideoSizesAreNeverOffered() {
+        val sizes = listOf(Dim(3840, 2160), Dim(2560, 1440), Dim(1920, 1080), Dim(1280, 720))
+        val maxFps = mapOf(Dim(3840, 2160) to 30, Dim(2560, 1440) to 30, Dim(1920, 1080) to 30, Dim(1280, 720) to 30)
+        // The encoder refuses 4K: it must not appear.
+        assertEquals(
+            listOf(Dim(2560, 1440), Dim(1920, 1080), Dim(1280, 720)),
+            Selection.verifiedVideoOptions(sizes, maxFps, { it.w < 3840 }, emptySet())
+        )
+        // 1440p failed a real recording test: it must not appear either.
+        assertEquals(
+            listOf(Dim(1920, 1080), Dim(1280, 720)),
+            Selection.verifiedVideoOptions(sizes, maxFps, { it.w < 3840 }, setOf(Dim(2560, 1440)))
+        )
+        // A size the camera cannot run at 24 fps is dropped.
+        assertEquals(
+            listOf(Dim(1920, 1080), Dim(1280, 720)),
+            Selection.verifiedVideoOptions(sizes, maxFps + (Dim(2560, 1440) to 15), { it.w < 3840 }, emptySet())
+        )
+    }
+
+    @Test
+    fun onlySizesAboveFullHdNeedTheRealTest() {
+        assertTrue(Selection.needsRealTest(Dim(2560, 1440)))
+        assertTrue(Selection.needsRealTest(Dim(3840, 2160)))
+        assertTrue(!Selection.needsRealTest(Dim(1920, 1080)))
+    }
+
+    @Test
+    fun megapixelsComeFromTheRealSize() {
+        assertEquals("12.2 MP", Selection.megapixelText(Dim(4032, 3024)))
+        assertEquals("8.3 MP", Selection.megapixelText(Dim(3840, 2160)))
     }
 
     @Test
     fun targetRangeFallsBackToAnyContainingRange() {
         assertEquals(15 to 60, Selection.targetRange(30, listOf(15 to 60)))
         assertEquals(60 to 60, Selection.targetRange(60, listOf(30 to 30, 60 to 60)))
+        assertEquals(30 to 30, Selection.targetRange(30, emptyList()))
     }
 
     @Test

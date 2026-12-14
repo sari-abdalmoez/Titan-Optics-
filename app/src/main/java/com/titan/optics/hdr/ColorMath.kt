@@ -20,6 +20,11 @@ internal object ColorMath {
         return if (c <= 0.0031308f) c * 12.92f else (1.055 * c.toDouble().pow(1.0 / 2.4) - 0.055).toFloat()
     }
 
+    private val byteToLinear = FloatArray(256) { i -> srgbToLinearExact(i / 255f) }
+
+    /** Exact sRGB to linear for an 8-bit channel value. */
+    fun fromByte(b: Int): Float = byteToLinear[b and 0xFF]
+
     fun toLinear(encoded: Float): Float {
         val x = (encoded.coerceIn(0f, 1f) * LUT + 0.5f).toInt().coerceIn(0, LUT)
         return encodedToLinear[x]

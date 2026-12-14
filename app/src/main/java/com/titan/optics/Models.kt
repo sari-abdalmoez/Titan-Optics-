@@ -37,7 +37,15 @@ class CamInfo(
     val photoSizes: List<Dim>,
     val previewSizes: List<Dim>,
     val videoSizes: List<Dim>,
-    val fpsRanges: List<Pair<Int, Int>>
+    val fpsRanges: List<Pair<Int, Int>>,
+    /** Closest focus distance in diopters; 0 means the lens cannot be focused manually. */
+    val minFocusDistance: Float,
+    /** True only when the camera reports optical image stabilization. */
+    val oisAvailable: Boolean,
+    /** True only when the camera reports electronic video stabilization. */
+    val eisAvailable: Boolean,
+    /** Highest frame rate the camera can deliver at each recording size, from its minimum frame duration. */
+    val videoMaxFps: Map<Dim, Int>
 ) {
     val isBack: Boolean get() = facing == CameraMetadata.LENS_FACING_BACK
     val isFront: Boolean get() = facing == CameraMetadata.LENS_FACING_FRONT
@@ -56,5 +64,9 @@ data class CaptureSettings(
     val zoom: Float = 1f,
     val ev: Int = 0,
     val proIso: Int? = null,
-    val proExposureNs: Long? = null
+    val proExposureNs: Long? = null,
+    /** Manual focus distance in diopters (0 = infinity), or null for autofocus. */
+    val proFocus: Float? = null,
+    val ois: Boolean = true,
+    val eis: Boolean = false
 )

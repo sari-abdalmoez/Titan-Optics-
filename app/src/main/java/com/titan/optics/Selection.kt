@@ -28,6 +28,24 @@ object Selection {
         return wide.filter { it.h >= 720 }.sortedByDescending { it.area }.distinct()
     }
 
+    /**
+     * Recording sizes worth offering: 16:9, at least 720p, within the camera's frame-rate ceiling, accepted by an
+     * encoder, and not already proven broken by a real recording test.
+     */
+    fun verifiedVideoOptions(
+        sizes: List<Dim>,
+        maxFps: Map<Dim, Int>,
+        encoderOk: (Dim) -> Boolean,
+        rejected: Set<Dim>
+    ): List<Dim> = videoOptions(sizes).filter { d ->
+        (maxFps[d] ?: 0) >= 24 && encoderOk(d) && d !in rejected
+    }
+
+    /** Sizes above 1080p are the ones whose camera-to-encoder pipeline is tested for real before being offered. */
+    fun needsRealTest(d: Dim): Boolean = d.h > 1080
+
+    fun megapixelText(d: Dim): String = String.format(java.util.Locale.US, "%.1f MP", d.area / 1e6)
+
     /** Index of 2560x1440 when offered; otherwise the largest option not wider than 2560. */
     fun defaultVideoIndex(options: List<Dim>): Int {
         if (options.isEmpty()) return 0
@@ -54,15 +72,24 @@ object Selection {
 
     private fun roundTenth(v: Float): Float = (v * 10f).roundToInt() / 10f
 
-    /** Frame rates offered: only those the camera exposes as a fixed range, so the choice is honoured exactly. */
-    fun fpsOptions(ranges: List<Pair<Int, Int>>): List<Int> =
-        listOf(24, 30, 60).filter { fps -> ranges.any { it.first == fps && it.second == fps } }
+    /**
+     * Frame rates offered at one recording size: the standard rates that the camera can deliver at that
+     * size (its shortest frame time allows it) and that fall inside an AE range it exposes.
+     */
+    fun fpsOptionsFor(ranges: List<Pair<Int, Int>>, maxFps: Int): List<Int> =
+        listOf(24, 30, 60).filter { f -> f <= maxFps && ranges.any { it.first <= f && f <= it.second } }
 
-    /** AE target range for a requested frame rate: exact fixed range, else any range containing it. */
+    /** 30 fps when offered, else the highest rate below it, else the first offered. */
+    fun defaultFps(options: List<Int>): Int = when {
+        options.contains(30) -> 30
+        else -> options.filter { it <= 30 }.maxOrNull() ?: options.firstOrNull() ?: 30
+    }
+
+    /** AE range for a requested frame rate: the tightest range containing it (highest lower bound, then lowest upper). */
     fun targetRange(fps: Int, ranges: List<Pair<Int, Int>>): Pair<Int, Int> =
-        ranges.firstOrNull { it.first == fps && it.second == fps }
-            ?: ranges.firstOrNull { it.first <= fps && fps <= it.second }
-            ?: Pair(fps, fps)
+        ranges.filter { it.first <= fps && fps <= it.second }
+            .sortedWith(compareByDescending<Pair<Int, Int>> { it.first }.thenBy { it.second })
+            .firstOrNull() ?: Pair(fps, fps)
 
     /** Rough H.264/HEVC bitrate budget: about 0.12 bits per pixel per frame, clamped. */
     fun bitrate(d: Dim, fps: Int): Int {

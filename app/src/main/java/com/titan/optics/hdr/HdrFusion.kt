@@ -19,7 +19,6 @@ internal object HdrFusion {
     const val NOISE = 0.002f       // linear read-noise sigma of one frame
     const val GHOST_K = 3f
     const val REL_TOL = 0.02f
-    const val KEY = 0.18f          // tone-map key (middle grey anchor)
 
     class Result(
         /** Linear radiance, interleaved RGB, at exposure 1. */
@@ -155,26 +154,71 @@ internal object HdrFusion {
         return if (n % 2 == 1) a[mid] else 0.5f * (a[mid - 1] + a[mid])
     }
 
+    // ---- Tone mapping anchored to the reference frame ---------------------------------------------
+    //
+    // The old global Reinhard multiplied radiance by 0.18, which (radiance being in units of the reference
+    // exposure) halved the brightness and washed out colour. The curve below is the identity in the
+    // mid-tones, so the reference frame's own colour rendering is kept there, a soft shoulder keeps
+    // highlights below clipping, and a toe lifts shadows.
+
+    private const val KNEE = 0.35f
+    private const val TOE_AMOUNT = 1.2f
+    private const val TOE_WIDTH = 0.04f
+
+    fun toneCurve(l: Float): Float {
+        val lifted = l * (1f + TOE_AMOUNT * kotlin.math.exp(-l / TOE_WIDTH))
+        if (lifted <= KNEE) return lifted
+        val u = lifted - KNEE
+        return KNEE + (1f - KNEE) * u / (u + (1f - KNEE))
+    }
+
+    internal fun smoothstep(a: Float, b: Float, x: Float): Float {
+        val t = ((x - a) / (b - a)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    class Anchored(
+        /** Per pixel and channel: output linear value divided by the reference linear value, 0..6. */
+        val ratio: FloatArray,
+        /** Encoded luma of the reference per pixel; used to steer the full-resolution upsampling. */
+        val refLuma: FloatArray
+    )
+
     /**
-     * Global Reinhard on luminance; colour is kept by scaling RGB with the luminance ratio.
-     * Output is sRGB-encoded, interleaved, in 0..1.
+     * Where the reference is well exposed the output keeps its colour (path A). Where it is clipped or
+     * too dark the colour comes from the fused radiance (path B). The blend is smooth. The result is
+     * stored as a ratio against the reference so it can be applied at full resolution.
      */
-    fun toneMapToEncoded(radiance: FloatArray): FloatArray {
-        val out = FloatArray(radiance.size)
-        var i = 0
-        while (i < radiance.size) {
-            val r = radiance[i]
-            val g = radiance[i + 1]
-            val b = radiance[i + 2]
-            val l = ColorMath.lumaLinear(r, g, b)
-            val lm = KEY * l
-            val lt = lm / (1f + lm)
-            val scale = if (l > 1e-9f) lt / l else 0f
-            out[i] = ColorMath.toEncoded(r * scale)
-            out[i + 1] = ColorMath.toEncoded(g * scale)
-            out[i + 2] = ColorMath.toEncoded(b * scale)
-            i += 3
+    fun anchored(radiance: FloatArray, refEncoded: FloatArray, w: Int, h: Int): Anchored {
+        val n = w * h
+        val ratio = FloatArray(n * 3)
+        val refLuma = FloatArray(n)
+        for (p in 0 until n) {
+            val i = p * 3
+            val rr = radiance[i]
+            val rg = radiance[i + 1]
+            val rb = radiance[i + 2]
+            val l = ColorMath.lumaLinear(rr, rg, rb)
+            val lt = toneCurve(l)
+
+            val er = refEncoded[i]
+            val eg = refEncoded[i + 1]
+            val eb = refEncoded[i + 2]
+            val encLuma = ColorMath.lumaEncoded(er, eg, eb)
+            refLuma[p] = encLuma
+            val lr = ColorMath.toLinear(er)
+            val lg = ColorMath.toLinear(eg)
+            val lb = ColorMath.toLinear(eb)
+            val lref = ColorMath.lumaLinear(lr, lg, lb)
+
+            val gainA = lt / maxOf(lref, 1e-6f)
+            val gainB = lt / maxOf(l, 1e-9f)
+            val wA = smoothstep(0.02f, 0.08f, encLuma) * (1f - smoothstep(0.80f, 0.95f, encLuma))
+            ratio[i] = (wA * lr * gainA + (1f - wA) * rr * gainB).coerceIn(0f, 1f) / maxOf(lr, 1e-3f)
+            ratio[i + 1] = (wA * lg * gainA + (1f - wA) * rg * gainB).coerceIn(0f, 1f) / maxOf(lg, 1e-3f)
+            ratio[i + 2] = (wA * lb * gainA + (1f - wA) * rb * gainB).coerceIn(0f, 1f) / maxOf(lb, 1e-3f)
+            for (c in 0 until 3) ratio[i + c] = ratio[i + c].coerceIn(0f, 6f)
         }
-        return out
+        return Anchored(ratio, refLuma)
     }
 }

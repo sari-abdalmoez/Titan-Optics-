@@ -60,7 +60,13 @@ object CameraCapabilities {
                 photoSizes = map.getOutputSizes(ImageFormat.JPEG).toDims(),
                 previewSizes = map.getOutputSizes(SurfaceTexture::class.java).toDims(),
                 videoSizes = map.getOutputSizes(MediaRecorder::class.java).toDims(),
-                fpsRanges = fpsRanges
+                fpsRanges = fpsRanges,
+                minFocusDistance = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f,
+                oisAvailable = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                    ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true,
+                eisAvailable = c.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                    ?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true,
+                videoMaxFps = videoMaxFps(map)
             )
         } catch (e: CameraAccessException) {
             null
@@ -70,4 +76,14 @@ object CameraCapabilities {
     }
 
     private fun Array<Size>?.toDims(): List<Dim> = this?.map { Dim(it.width, it.height) } ?: emptyList()
+
+    /** Frame rate ceiling per recording size: 1 second divided by the camera's shortest frame time at that size. */
+    private fun videoMaxFps(map: android.hardware.camera2.params.StreamConfigurationMap): Map<Dim, Int> {
+        val out = HashMap<Dim, Int>()
+        for (s in map.getOutputSizes(MediaRecorder::class.java) ?: emptyArray<Size>()) {
+            val ns = map.getOutputMinFrameDuration(MediaRecorder::class.java, s)
+            out[Dim(s.width, s.height)] = if (ns > 0L) (1_000_000_000L / ns).toInt() else 30
+        }
+        return out
+    }
 }

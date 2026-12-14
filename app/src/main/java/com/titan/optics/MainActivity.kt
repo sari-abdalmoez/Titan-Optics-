@@ -23,11 +23,13 @@ import android.util.Size
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.OrientationEventListener
 import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.ViewOutlineProvider
+import android.widget.CheckBox
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -102,6 +104,9 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private var thumbUri: Uri? = null
     private var evAccumPx = 0f
     private var hdrRunning = false
+    private var videoProbing = false
+    private var probeToken = 0
+    private var orientationListener: OrientationEventListener? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -122,6 +127,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         texture.surfaceTextureListener = textureListener
         setupTouch()
         setupClicks()
+        orientationListener = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(degrees: Int) {
+                if (degrees != ORIENTATION_UNKNOWN) engine.setDeviceRotation(degrees)
+            }
+        }
         refreshThumb()
         if (!cameraGranted()) requestPermissions()
     }
@@ -156,6 +166,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     override fun onResume() {
         super.onResume()
+        orientationListener?.enable()
         if (!cameraGranted()) {
             showPermissionPrompt()
             return
@@ -165,6 +176,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     override fun onPause() {
         super.onPause()
+        orientationListener?.disable()
+        probeToken++          // a video test interrupted by leaving the app must not record false failures
         cancelCountdown()
         ui.removeCallbacks(tick)
         running = false
@@ -253,15 +266,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         info = cam
         photoOptions = photoList
         photoIndex = 0
-        videoOptions = Selection.videoOptions(cam.videoSizes)
+        videoOptions = buildVideoOptions(cam)
         videoIndex = Selection.defaultVideoIndex(videoOptions)
-
-        val fpsList = Selection.fpsOptions(cam.fpsRanges)
-        val fps = when {
-            fpsList.contains(prefs.videoFps) -> prefs.videoFps
-            fpsList.isNotEmpty() -> fpsList.first()
-            else -> 30
-        }
+        val startSize = videoOptions.getOrNull(videoIndex)
+        val fps = if (startSize != null) pickFps(cam, startSize, prefs.hevc) else 30
         val mode = if (settings.mode == Mode.VIDEO && videoOptions.isEmpty()) Mode.PHOTO else settings.mode
         settings = CaptureSettings(
             mode = mode,
@@ -272,7 +280,9 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             hevc = prefs.hevc && hevcSupported(),
             flash = if (cam.hasFlash) prefs.flash else FlashMode.OFF,
             zoom = 1f.coerceIn(cam.zoomMin, cam.zoomMax),
-            ev = 0
+            ev = 0,
+            ois = prefs.ois,
+            eis = prefs.eis
         )
         hideStatus()
         applyPreviewLayout()
@@ -320,6 +330,77 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         texture.setTransform(m)
     }
 
+    /**
+     * Video sizes offered on this camera. The camera must list the size, its frame time must allow 24 fps, an
+     * encoder must accept it, and above 1080p a real recording must have produced a file of exactly that size.
+     */
+    private fun buildVideoOptions(cam: CamInfo): List<Dim> {
+        val rejected = cam.videoSizes.filter { prefs.videoProbe(cam.id, it.w, it.h) == false }.toSet()
+        return Selection.verifiedVideoOptions(
+            cam.videoSizes, cam.videoMaxFps, { EncoderCaps.supports(it, 24, false) }, rejected
+        ).filter { !Selection.needsRealTest(it) || prefs.videoProbe(cam.id, it.w, it.h) == true }
+    }
+
+    /** Sizes that pass the paper checks but have never been tested by a real recording on this camera. */
+    private fun untestedVideoSizes(cam: CamInfo): List<Dim> =
+        Selection.verifiedVideoOptions(cam.videoSizes, cam.videoMaxFps, { EncoderCaps.supports(it, 24, false) }, emptySet())
+            .filter { Selection.needsRealTest(it) && prefs.videoProbe(cam.id, it.w, it.h) == null }
+
+    private fun videoAvailable(): Boolean =
+        videoOptions.isNotEmpty() || (info?.let { untestedVideoSizes(it).isNotEmpty() } ?: false)
+
+    /** Frame rates this camera can really deliver at [size], that an encoder also accepts. */
+    private fun fpsOptionsFor(cam: CamInfo, size: Dim, hevc: Boolean): List<Int> =
+        Selection.fpsOptionsFor(cam.fpsRanges, cam.videoMaxFps[size] ?: 30)
+            .filter { EncoderCaps.supports(size, it, hevc) }
+
+    /** The saved choice if this size can do it, otherwise 30 fps, otherwise the best available. */
+    private fun pickFps(cam: CamInfo, size: Dim, hevc: Boolean): Int {
+        val options = fpsOptionsFor(cam, size, hevc)
+        return if (options.contains(prefs.videoFps)) prefs.videoFps else Selection.defaultFps(options)
+    }
+
+    /** Records a short clip at each untested size and reads the file back; the first time video is opened. */
+    private fun testVideoSizes(cam: CamInfo, sizes: List<Dim>, then: () -> Unit) {
+        videoProbing = true
+        showStatus("Testing video modes on this camera.\nThis happens once and takes a few seconds.")
+        val fps = if (sizes.all { (cam.videoMaxFps[it] ?: 0) >= 30 }) 30 else 24
+        val token = probeToken
+        engine.probeVideoSizes(
+            sizes, fps, hevc = false,
+            onResult = { d, ok -> if (token == probeToken) prefs.setVideoProbe(cam.id, d.w, d.h, ok) },
+            onDone = {
+                runOnUiThread {
+                    videoProbing = false
+                    hideStatus()
+                    if (token == probeToken) then()
+                }
+            }
+        )
+    }
+
+    private fun enterMode(m: Mode) {
+        val inf = info ?: return
+        if (m == Mode.VIDEO) {
+            videoOptions = buildVideoOptions(inf)
+            if (videoOptions.isEmpty()) {
+                toast("No video size passed the test on this camera")
+                return
+            }
+            videoIndex = Selection.defaultVideoIndex(videoOptions)
+            val size = videoOptions[videoIndex]
+            settings = settings.copy(
+                video = size,
+                videoFallbacks = videoFallbacksFor(videoIndex),
+                fps = pickFps(inf, size, settings.hevc)
+            )
+        }
+        settings = settings.copy(mode = m)
+        applyPreviewLayout()
+        engine.update(settings)
+        updateAllUi()
+    }
+
     private fun videoFallbacksFor(index: Int): List<Dim> = videoOptions.drop(index + 1)
 
     private fun hevcSupported(): Boolean =
@@ -340,7 +421,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         modePhoto.setTypeface(null, if (isPhoto) Typeface.BOLD else Typeface.NORMAL)
         modeVideo.setTextColor(if (!isPhoto) Ui.WHITE else Ui.GREY)
         modeVideo.setTypeface(null, if (!isPhoto) Typeface.BOLD else Typeface.NORMAL)
-        modeVideo.visibility = if (videoOptions.isNotEmpty()) View.VISIBLE else View.GONE
+        modeVideo.visibility = if (videoAvailable()) View.VISIBLE else View.GONE
         timerBtn.visibility = if (isPhoto) View.VISIBLE else View.GONE
         ratioBtn.visibility = if (isPhoto) View.VISIBLE else View.GONE
         shutter.state = when {
@@ -361,9 +442,9 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
         ratioBtn.text = if (ratio169) "16:9" else "4:3"
         resBtn.text = if (settings.mode == Mode.PHOTO) {
-            "${settings.photo.megapixels}M"
+            Selection.megapixelText(settings.photo).replace(" ", "")
         } else {
-            Selection.videoLabel(settings.video)
+            "${Selection.videoLabel(settings.video)} ${settings.fps}"
         }
         settingsBtn.alpha = if (settings.proIso != null) 1f else 0.85f
     }
@@ -485,12 +566,16 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val w = texture.width.toFloat()
         val h = texture.height.toFloat()
         if (w <= 0f || h <= 0f) return
+        if (settings.proFocus != null) {
+            settings = settings.copy(proFocus = null)
+            engine.update(settings)
+        }
         focusView.showAt(x, y)
         engine.focusAt(x / w, y / h)
     }
 
     private fun onShutter() {
-        if (!running || !cameraGranted()) return
+        if (!running || !cameraGranted() || videoProbing) return
         if (settings.mode == Mode.PHOTO) {
             if (hdrRunning) {
                 engine.cancelHdr()
@@ -585,12 +670,17 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     private fun setMode(m: Mode) {
-        if (recording || settings.mode == m) return
-        if (m == Mode.VIDEO && videoOptions.isEmpty()) return
-        settings = settings.copy(mode = m)
-        applyPreviewLayout()
-        engine.update(settings)
-        updateAllUi()
+        if (recording || videoProbing || settings.mode == m) return
+        val inf = info ?: return
+        if (m == Mode.VIDEO) {
+            val untested = untestedVideoSizes(inf)
+            if (untested.isNotEmpty()) {
+                testVideoSizes(inf, untested) { enterMode(Mode.VIDEO) }
+                return
+            }
+            if (videoOptions.isEmpty()) return
+        }
+        enterMode(m)
     }
 
     private fun cycleFlash() {
@@ -631,10 +721,13 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             settings = settings.copy(photo = photoOptions[photoIndex])
         } else {
             if (videoOptions.size < 2) return
+            val inf = info ?: return
             videoIndex = (videoIndex + 1) % videoOptions.size
+            val size = videoOptions[videoIndex]
             settings = settings.copy(
-                video = videoOptions[videoIndex],
-                videoFallbacks = videoFallbacksFor(videoIndex)
+                video = size,
+                videoFallbacks = videoFallbacksFor(videoIndex),
+                fps = pickFps(inf, size, settings.hevc)
             )
         }
         engine.update(settings)
@@ -757,6 +850,13 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         runOnUiThread { showHdrProgress(done, total) }
     }
 
+    override fun onHdrStage(stage: String) {
+        runOnUiThread {
+            evLabel.text = "HDR: $stage"
+            evLabel.visibility = View.VISIBLE
+        }
+    }
+
     override fun onHdrDone(uri: Uri?, error: String?) {
         runOnUiThread {
             hdrRunning = false
@@ -802,7 +902,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             items += "HDR (3 exposures): " + (if (prefs.hdr) "On" else "Off")
             actions += { toggleHdr() }
         }
-        if (Selection.fpsOptions(inf.fpsRanges).size > 1) {
+        if (fpsOptionsFor(inf, settings.video, settings.hevc).size > 1) {
             items += "Video frame rate: ${settings.fps} fps"
             actions += { showFpsDialog(inf) }
         }
@@ -810,8 +910,18 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             items += "Video codec: " + (if (settings.hevc) "HEVC" else "H.264")
             actions += { toggleHevc() }
         }
-        if (inf.manualSensor && inf.isoRange != null && inf.exposureRangeNs != null) {
-            items += "Pro controls (ISO, shutter)"
+        if (inf.oisAvailable) {
+            items += "Optical stabilization (OIS): " + (if (settings.ois) "On" else "Off")
+            actions += { toggleOis() }
+        }
+        if (inf.eisAvailable) {
+            items += "Electronic video stabilization (EIS, crops the image): " + (if (settings.eis) "On" else "Off")
+            actions += { toggleEis() }
+        }
+        val manual = inf.manualSensor && inf.isoRange != null && inf.exposureRangeNs != null
+        if (manual || inf.minFocusDistance > 0f) {
+            items += "Pro controls (" + listOfNotNull(if (manual) "ISO, shutter" else null,
+                if (inf.minFocusDistance > 0f) "focus" else null).joinToString(", ") + ")"
             actions += { showProDialog(inf) }
         }
         AlertDialog.Builder(this)
@@ -825,6 +935,18 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         grid.visibility = if (prefs.grid) View.VISIBLE else View.GONE
     }
 
+    private fun toggleOis() {
+        settings = settings.copy(ois = !settings.ois)
+        prefs.ois = settings.ois
+        engine.update(settings)
+    }
+
+    private fun toggleEis() {
+        settings = settings.copy(eis = !settings.eis)
+        prefs.eis = settings.eis
+        engine.update(settings)
+    }
+
     private fun toggleHevc() {
         settings = settings.copy(hevc = !settings.hevc)
         prefs.hevc = settings.hevc
@@ -832,7 +954,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     private fun showFpsDialog(inf: CamInfo) {
-        val options = Selection.fpsOptions(inf.fpsRanges)
+        val options = fpsOptionsFor(inf, settings.video, settings.hevc)
         val labels = options.map { "$it fps" }.toTypedArray()
         val checked = options.indexOf(settings.fps).coerceAtLeast(0)
         AlertDialog.Builder(this)
@@ -848,71 +970,115 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     private fun showProDialog(inf: CamInfo) {
-        val isoR = inf.isoRange ?: return
-        val expR = inf.exposureRangeNs ?: return
-        val isoLo = maxOf(1.0, isoR.lower.toDouble())
-        val isoHi = maxOf(isoLo, isoR.upper.toDouble())
-        val expLo = maxOf(1.0, expR.lower.toDouble())
-        val expHi = maxOf(expLo, expR.upper.toDouble())
+        val isoR = inf.isoRange
+        val expR = inf.exposureRangeNs
+        val manual = inf.manualSensor && isoR != null && expR != null
+        val canFocus = inf.minFocusDistance > 0f
+        if (!manual && !canFocus) return
+
         var iso = settings.proIso ?: 100
         var expNs = settings.proExposureNs ?: 16_666_666L
+        var focus = settings.proFocus ?: 0f
+        var focusOn = settings.proFocus != null
 
         val column = LinearLayout(this)
         column.orientation = LinearLayout.VERTICAL
         column.setPadding(dp(20), dp(12), dp(20), 0)
-        val isoText = TextView(this)
-        val isoBar = SeekBar(this)
-        val expText = TextView(this)
-        val expBar = SeekBar(this)
-        isoBar.max = 1000
-        expBar.max = 1000
-        isoBar.progress = logFraction(iso.toDouble(), isoLo, isoHi)
-        expBar.progress = logFraction(expNs.toDouble(), expLo, expHi)
 
-        fun refreshLabels() {
-            isoText.text = "ISO $iso"
-            expText.text = "Shutter " + shutterLabel(expNs)
+        if (manual && isoR != null && expR != null) {
+            val isoLo = maxOf(1.0, isoR.lower.toDouble())
+            val isoHi = maxOf(isoLo, isoR.upper.toDouble())
+            val expLo = maxOf(1.0, expR.lower.toDouble())
+            val expHi = maxOf(expLo, expR.upper.toDouble())
+            val isoText = TextView(this)
+            val isoBar = SeekBar(this)
+            val expText = TextView(this)
+            val expBar = SeekBar(this)
+            isoBar.max = 1000
+            expBar.max = 1000
+            isoBar.progress = logFraction(iso.toDouble(), isoLo, isoHi)
+            expBar.progress = logFraction(expNs.toDouble(), expLo, expHi)
+            fun refresh() {
+                isoText.text = "ISO $iso"
+                expText.text = "Shutter " + shutterLabel(expNs)
+            }
+            refresh()
+            isoBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
+                    iso = logValue(p, isoLo, isoHi).roundToInt().coerceIn(isoR.lower, isoR.upper)
+                    refresh()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar) {}
+                override fun onStopTrackingTouch(sb: SeekBar) {}
+            })
+            expBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
+                    expNs = logValue(p, expLo, expHi).toLong().coerceIn(expR.lower, expR.upper)
+                    refresh()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar) {}
+                override fun onStopTrackingTouch(sb: SeekBar) {}
+            })
+            column.addView(isoText)
+            column.addView(isoBar)
+            column.addView(expText)
+            column.addView(expBar)
         }
-        refreshLabels()
 
-        isoBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
-                iso = logValue(p, isoLo, isoHi).roundToInt().coerceIn(isoR.lower, isoR.upper)
-                refreshLabels()
+        if (canFocus) {
+            val check = CheckBox(this)
+            check.text = "Manual focus"
+            check.isChecked = focusOn
+            val focusText = TextView(this)
+            val focusBar = SeekBar(this)
+            focusBar.max = 1000
+            focusBar.progress = (1000f * focus / inf.minFocusDistance).roundToInt().coerceIn(0, 1000)
+            focusBar.isEnabled = focusOn
+            fun refreshFocus() {
+                focusText.text = "Focus: " + focusLabel(focus)
             }
-            override fun onStartTrackingTouch(sb: SeekBar) {}
-            override fun onStopTrackingTouch(sb: SeekBar) {}
-        })
-        expBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
-                expNs = logValue(p, expLo, expHi).toLong().coerceIn(expR.lower, expR.upper)
-                refreshLabels()
+            refreshFocus()
+            check.setOnCheckedChangeListener { _, on ->
+                focusOn = on
+                focusBar.isEnabled = on
             }
-            override fun onStartTrackingTouch(sb: SeekBar) {}
-            override fun onStopTrackingTouch(sb: SeekBar) {}
-        })
-
-        column.addView(isoText)
-        column.addView(isoBar)
-        column.addView(expText)
-        column.addView(expBar)
+            focusBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
+                    focus = inf.minFocusDistance * p / 1000f
+                    refreshFocus()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar) {}
+                override fun onStopTrackingTouch(sb: SeekBar) {}
+            })
+            column.addView(check)
+            column.addView(focusText)
+            column.addView(focusBar)
+        }
 
         AlertDialog.Builder(this)
             .setTitle("Pro controls")
             .setView(column)
             .setPositiveButton("Apply") { _, _ ->
-                settings = settings.copy(proIso = iso, proExposureNs = expNs)
+                settings = settings.copy(
+                    proIso = if (manual) iso else null,
+                    proExposureNs = if (manual) expNs else null,
+                    proFocus = if (focusOn) focus else null
+                )
                 engine.update(settings)
                 updateTopBar()
             }
             .setNeutralButton("Auto") { _, _ ->
-                settings = settings.copy(proIso = null, proExposureNs = null)
+                settings = settings.copy(proIso = null, proExposureNs = null, proFocus = null)
                 engine.update(settings)
                 updateTopBar()
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
+
+    /** Focus distance in diopters shown as a distance. 0 diopters is infinity. */
+    private fun focusLabel(diopters: Float): String =
+        if (diopters < 0.05f) "infinity" else String.format(Locale.US, "%.2f m", 1f / diopters)
 
     /** Maps a 0..1000 slider position onto [lo, hi] logarithmically, the way ISO and shutter behave. */
     private fun logValue(p: Int, lo: Double, hi: Double): Double = lo * (hi / lo).pow(p / 1000.0)

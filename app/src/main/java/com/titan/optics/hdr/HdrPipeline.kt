@@ -2,73 +2,111 @@ package com.titan.optics.hdr
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Matrix
 import androidx.exifinterface.media.ExifInterface
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import kotlin.math.roundToInt
 
 /** Thrown when the captured frames cannot form a valid HDR set. The message is shown to the user. */
 class HdrException(message: String) : Exception(message)
 
 /**
- * Real multi-frame HDR from JPEG brackets: decode, align to the reference frame, fuse by measured
- * exposure, tone-map, and encode. Work is done at a bounded working size to protect RAM on budget phones.
+ * Multi-frame HDR from JPEG brackets.
+ *
+ * 1. Every frame is decoded at a bounded working size (the merge itself needs little resolution).
+ * 2. Frames are aligned to the reference by translation.
+ * 3. Frames are fused by measured exposure, rejecting moving objects and clipped samples.
+ * 4. Tone mapping is anchored to the reference frame, so mid-tones keep its colour rendering.
+ * 5. The result is applied to the full-resolution reference as an edge-aware gain map, so the saved
+ *    photo keeps the camera's full resolution and fine detail instead of the small working size.
  */
 object HdrPipeline {
 
-    /** Working resolution limit. Output is at this size, not full sensor resolution (see report). */
-    const val MAX_LONG_EDGE = 1280
+    /** Working size for alignment and fusion. Only the gain map is computed at this size. */
+    const val WORK_LONG_EDGE = 1280
     /** Brackets whose measured exposure spread is below this did not really bracket. */
     const val MIN_EXPOSURE_SPREAD = 1.5f
+    private const val STRIP_ROWS = 32
+    private const val OUTPUT_QUALITY = 95
 
     private class Frame(val w: Int, val h: Int, val rgb: FloatArray)
 
     /**
      * @param jpegs bracket frames, in capture order.
      * @param exposures measured relative exposure per frame (exposure time x ISO), same order.
-     * @param referenceIndex the frame whose geometry all others are aligned to.
+     * @param referenceIndex the frame whose geometry all others are aligned to, and which is the base photo.
+     * @param cacheDir scratch folder used to write the EXIF orientation into the result.
+     * @param stage receives a short name of the step being run, for the progress display.
+     * @param cancelled polled between steps; when true the work stops with an [HdrException].
      */
-    fun process(jpegs: List<ByteArray>, exposures: FloatArray, referenceIndex: Int): ByteArray {
+    fun process(
+        jpegs: List<ByteArray>,
+        exposures: FloatArray,
+        referenceIndex: Int,
+        cacheDir: File,
+        stage: (String) -> Unit,
+        cancelled: () -> Boolean
+    ): ByteArray {
         if (jpegs.size < 2 || jpegs.size != exposures.size) throw HdrException("Not enough frames for HDR")
+        if (referenceIndex !in jpegs.indices) throw HdrException("Invalid reference frame")
         if (exposures.any { !it.isFinite() || it <= 0f }) throw HdrException("Exposure data is missing")
-        val spread = exposures.max() / exposures.min()
-        if (spread < MIN_EXPOSURE_SPREAD) {
+        if (exposures.max() / exposures.min() < MIN_EXPOSURE_SPREAD) {
             throw HdrException("This device did not change exposure between frames, so HDR cannot be built")
         }
+        fun check() {
+            if (cancelled()) throw HdrException("HDR cancelled")
+        }
 
-        val frames = jpegs.map { decode(it) }
+        stage("Decoding")
+        val frames = jpegs.map { check(); decodeWorking(it) }
         val w = frames[0].w
         val h = frames[0].h
         if (frames.any { it.w != w || it.h != h }) throw HdrException("Frames differ in size")
 
-        val ref = frames[referenceIndex]
-        val refPlane = Plane(w, h, linearLuma(ref.rgb, w, h))
-        val aligned = frames.mapIndexed { i, f ->
-            if (i == referenceIndex) {
-                f.rgb
-            } else {
-                val movPlane = Plane(w, h, linearLuma(f.rgb, w, h))
-                val (dy, dx) = Align.findShift(refPlane, movPlane, levels = 4, search = 4)
-                shiftRgb(f.rgb, w, h, dy, dx)
-            }
+        stage("Aligning")
+        val rgbs = frames.map { it.rgb }.toMutableList()
+        val refPlane = Plane(w, h, linearLuma(rgbs[referenceIndex], w, h))
+        for (i in rgbs.indices) {
+            if (i == referenceIndex) continue
+            check()
+            val movPlane = Plane(w, h, linearLuma(rgbs[i], w, h))
+            val (dy, dx) = Align.findShift(refPlane, movPlane)
+            rgbs[i] = shiftRgb(rgbs[i], w, h, dy, dx)   // the unshifted array becomes garbage straight away
         }
 
-        // Express every exposure relative to the reference frame, so the reference is radiance 1.
+        stage("Merging")
+        check()
         val refExposure = exposures[referenceIndex]
         val rel = FloatArray(exposures.size) { exposures[it] / refExposure }
-        val fused = HdrFusion.fuse(aligned, rel, w, h, ghost = true)
-        val enc = HdrFusion.toneMapToEncoded(fused.radiance)
-        return encodeJpeg(enc, w, h)
+        val fused = HdrFusion.fuse(rgbs, rel, w, h, ghost = true)
+
+        stage("Tone mapping")
+        check()
+        val anchored = HdrFusion.anchored(fused.radiance, rgbs[referenceIndex], w, h)
+
+        stage("Saving full resolution")
+        val orientation = ExifInterface(ByteArrayInputStream(jpegs[referenceIndex]))
+            .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        val jpeg = try {
+            renderFullResolution(jpegs[referenceIndex], anchored, w, h, ::check)
+        } catch (e: OutOfMemoryError) {
+            // Not enough memory for the full-size pass: fall back to the working size rather than failing.
+            stage("Saving (reduced size)")
+            renderWorkingSize(rgbs[referenceIndex], anchored, w, h)
+        }
+        return withOrientation(jpeg, orientation, cacheDir)
     }
 
-    private fun decode(jpeg: ByteArray): Frame {
+    /** Decodes a frame without applying EXIF rotation, scaled so its long edge is at most [WORK_LONG_EDGE]. */
+    private fun decodeWorking(jpeg: ByteArray): Frame {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw HdrException("A frame could not be decoded")
 
         var sample = 1
         val longEdge = maxOf(bounds.outWidth, bounds.outHeight)
-        while (longEdge / (sample * 2) >= MAX_LONG_EDGE) sample *= 2
+        while (longEdge / (sample * 2) >= WORK_LONG_EDGE) sample *= 2
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -76,19 +114,15 @@ object HdrPipeline {
         var bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts)
             ?: throw HdrException("A frame could not be decoded")
 
-        // BitmapFactory ignores EXIF orientation, so apply it here.
-        val orientation = ExifInterface(ByteArrayInputStream(jpeg))
-            .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-        val m = Matrix()
-        when (orientation) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> m.postRotate(90f)
-            ExifInterface.ORIENTATION_ROTATE_180 -> m.postRotate(180f)
-            ExifInterface.ORIENTATION_ROTATE_270 -> m.postRotate(270f)
-        }
-        if (!m.isIdentity) {
-            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-            bmp.recycle()
-            bmp = rotated
+        // Sampling only halves; finish the reduction so the working size really is bounded.
+        val edge = maxOf(bmp.width, bmp.height)
+        if (edge > WORK_LONG_EDGE) {
+            val s = WORK_LONG_EDGE.toFloat() / edge
+            val scaled = Bitmap.createScaledBitmap(
+                bmp, (bmp.width * s).roundToInt().coerceAtLeast(1), (bmp.height * s).roundToInt().coerceAtLeast(1), true
+            )
+            if (scaled !== bmp) bmp.recycle()
+            bmp = scaled
         }
 
         val w = bmp.width
@@ -104,6 +138,78 @@ object HdrPipeline {
             rgb[p * 3 + 2] = (c and 0xFF) / 255f
         }
         return Frame(w, h, rgb)
+    }
+
+    /** Applies the gain map to the full-resolution reference in strips, so only one strip is ever copied. */
+    private fun renderFullResolution(
+        refJpeg: ByteArray,
+        anchored: HdrFusion.Anchored,
+        lowW: Int,
+        lowH: Int,
+        check: () -> Unit
+    ): ByteArray {
+        val opts = BitmapFactory.Options().apply {
+            inMutable = true
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bmp = BitmapFactory.decodeByteArray(refJpeg, 0, refJpeg.size, opts)
+            ?: throw HdrException("The reference frame could not be decoded")
+        try {
+            val fw = bmp.width
+            val fh = bmp.height
+            val up = GainMapUpsampler(fw, fh, lowW, lowH, anchored.ratio, anchored.refLuma)
+            val strip = IntArray(fw * STRIP_ROWS)
+            var y = 0
+            while (y < fh) {
+                check()
+                val rows = minOf(STRIP_ROWS, fh - y)
+                bmp.getPixels(strip, 0, fw, 0, y, fw, rows)
+                up.processRows(strip, y, rows)
+                bmp.setPixels(strip, 0, fw, 0, y, fw, rows)
+                y += rows
+            }
+            val out = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, OUTPUT_QUALITY, out)
+            return out.toByteArray()
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    /** Fallback: apply the gain map at the working size and encode that. */
+    private fun renderWorkingSize(refRgb: FloatArray, anchored: HdrFusion.Anchored, w: Int, h: Int): ByteArray {
+        val argb = IntArray(w * h)
+        for (p in 0 until w * h) {
+            var packed = 0xFF shl 24
+            for (c in 0 until 3) {
+                val lin = ColorMath.toLinear(refRgb[p * 3 + c]) * anchored.ratio[p * 3 + c]
+                val v = (ColorMath.toEncoded(lin) * 255f + 0.5f).toInt().coerceIn(0, 255)
+                packed = packed or (v shl (16 - 8 * c))
+            }
+            argb[p] = packed
+        }
+        val bmp = Bitmap.createBitmap(argb, w, h, Bitmap.Config.ARGB_8888)
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, OUTPUT_QUALITY, out)
+        bmp.recycle()
+        return out.toByteArray()
+    }
+
+    /** The frames are processed in sensor orientation, so the reference's EXIF rotation is written back. */
+    private fun withOrientation(jpeg: ByteArray, orientation: Int, cacheDir: File): ByteArray {
+        if (orientation == ExifInterface.ORIENTATION_NORMAL || orientation == ExifInterface.ORIENTATION_UNDEFINED) return jpeg
+        val file = File.createTempFile("hdr_", ".jpg", cacheDir)
+        return try {
+            file.writeBytes(jpeg)
+            val exif = ExifInterface(file.absolutePath)
+            exif.setAttribute(ExifInterface.TAG_ORIENTATION, orientation.toString())
+            exif.saveAttributes()
+            file.readBytes()
+        } catch (e: java.io.IOException) {
+            jpeg
+        } finally {
+            file.delete()
+        }
     }
 
     private fun linearLuma(rgb: FloatArray, w: Int, h: Int): FloatArray {
@@ -134,20 +240,5 @@ object HdrPipeline {
             }
         }
         return out
-    }
-
-    private fun encodeJpeg(enc: FloatArray, w: Int, h: Int): ByteArray {
-        val argb = IntArray(w * h)
-        for (p in 0 until w * h) {
-            val r = (enc[p * 3] * 255f + 0.5f).toInt().coerceIn(0, 255)
-            val g = (enc[p * 3 + 1] * 255f + 0.5f).toInt().coerceIn(0, 255)
-            val b = (enc[p * 3 + 2] * 255f + 0.5f).toInt().coerceIn(0, 255)
-            argb[p] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-        }
-        val bmp = Bitmap.createBitmap(argb, w, h, Bitmap.Config.ARGB_8888)
-        val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
-        bmp.recycle()
-        return out.toByteArray()
     }
 }

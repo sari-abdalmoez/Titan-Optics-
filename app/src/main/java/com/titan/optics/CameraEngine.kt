@@ -18,6 +18,7 @@ import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.media.Image
 import android.media.ImageReader
+import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Handler
@@ -25,6 +26,7 @@ import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.util.Range
 import android.view.Surface
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.Executors
 
@@ -41,6 +43,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         fun onRecordingStarted()
         fun onRecordingStopped(uri: Uri?, saved: Boolean, actual: Dim?)
         fun onHdrProgress(done: Int, total: Int)
+        /** Short name of the HDR processing step that is running. */
+        fun onHdrStage(stage: String)
         fun onHdrDone(uri: Uri?, error: String?)
     }
 
@@ -74,6 +78,11 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var hdrToken = 0L
     private val hdrImages = ArrayList<ByteArray>()
     private val hdrMeta = ArrayList<Pair<Long, Int>>()   // measured exposure time (ns), ISO per frame
+    @Volatile private var hdrProcessing = false
+    @Volatile private var hdrCancel = false
+
+    /** Device rotation in degrees (0, 90, 180, 270), supplied by the UI's orientation sensor. */
+    @Volatile private var deviceRotation = 0
 
     /** Opens [cam] on [surface] with the given settings. */
     fun start(cam: CamInfo, surface: Surface, settings: CaptureSettings) {
@@ -83,6 +92,20 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             cfg = clamp(cam, settings)
             openCamera(cam.id)
         }
+    }
+
+    fun setDeviceRotation(degrees: Int) {
+        deviceRotation = (((degrees + 45) / 90) * 90) % 360
+    }
+
+    /**
+     * Orientation stored in photos and videos so they play upright however the phone is held. This is the
+     * formula from the Android documentation for SENSOR_ORIENTATION: the device rotation is reversed for the
+     * front camera and combined with the sensor orientation.
+     */
+    private fun mediaOrientation(inf: CamInfo): Int {
+        val rot = if (inf.isFront) -deviceRotation else deviceRotation
+        return (inf.sensorOrientation + rot + 360) % 360
     }
 
     /** Applies new settings. Restarts the session only when the mode or photo size changed. */
@@ -270,7 +293,31 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             CaptureRequest.FLASH_MODE,
             if (torch) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF
         )
-        set(CaptureRequest.CONTROL_AF_MODE, pickAfMode(inf, videoish))
+        val focus = cfg.proFocus
+        if (focus != null && inf.minFocusDistance > 0f && inf.afModes.contains(CameraMetadata.CONTROL_AF_MODE_OFF)) {
+            set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+            set(CaptureRequest.LENS_FOCUS_DISTANCE, focus.coerceIn(0f, inf.minFocusDistance))
+        } else {
+            set(CaptureRequest.CONTROL_AF_MODE, pickAfMode(inf, videoish))
+        }
+
+        // Stabilisation is set only when the camera reports it. Optical (lens) and electronic (cropping,
+        // software) stabilisation are separate and never labelled alike; EIS replaces OIS while it is on.
+        val eisOn = videoish && cfg.eis && inf.eisAvailable
+        if (inf.oisAvailable) {
+            set(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                if (cfg.ois && !eisOn) CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+                else CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF
+            )
+        }
+        if (videoish && inf.eisAvailable) {
+            set(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                if (eisOn) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            )
+        }
 
         val region = afRegion
         if (inf.maxAfRegions > 0 && region != null) {
@@ -383,7 +430,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             if (cfg.mode != Mode.PHOTO || recording) return@post
             try {
                 val b = buildRequest(cam, inf, CameraDevice.TEMPLATE_STILL_CAPTURE, still = true)
-                b.set(CaptureRequest.JPEG_ORIENTATION, inf.sensorOrientation)
+                b.set(CaptureRequest.JPEG_ORIENTATION, mediaOrientation(inf))
                 b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
                 s.capture(b.build(), null, bg)
             } catch (e: CameraAccessException) {
@@ -496,7 +543,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             rec.setVideoSize(size.w, size.h)
             rec.setVideoFrameRate(cfg.fps)
             rec.setVideoEncodingBitRate(Selection.bitrate(size, cfg.fps))
-            rec.setOrientationHint(inf.sensorOrientation)
+            rec.setOrientationHint(mediaOrientation(inf))
             rec.setOutputFile(pfd.fileDescriptor)
             rec.setOnErrorListener { _, _, _ -> bg.post { finishRecording(restart = true) } }
             rec.prepare()
@@ -602,7 +649,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                     val b = buildRequest(cam, inf, CameraDevice.TEMPLATE_STILL_CAPTURE, still = true)
                     b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                     b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, ev.coerceIn(inf.evMin, inf.evMax))
-                    b.set(CaptureRequest.JPEG_ORIENTATION, inf.sensorOrientation)
+                    b.set(CaptureRequest.JPEG_ORIENTATION, mediaOrientation(inf))
                     b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
                     b.setTag(HDR_TAG)
                     b.build()
@@ -619,12 +666,192 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
     }
 
+    // ---- Real test of video sizes -------------------------------------------------------------------
+
+    /**
+     * Tests recording sizes on the open camera. A size passes only if a real recording at that size produces
+     * a file that reads back with exactly the requested dimensions; the camera listing a size, or an encoder
+     * accepting it on paper, is not enough. Results are reported size by size; the normal preview is restored
+     * at the end. Waits for the preview session to be up, so it can be called right after [start].
+     */
+    fun probeVideoSizes(
+        sizes: List<Dim>,
+        fps: Int,
+        hevc: Boolean,
+        onResult: (Dim, Boolean) -> Unit,
+        onDone: () -> Unit
+    ) {
+        probeWhenReady(ArrayList(sizes), fps, hevc, onResult, onDone, tries = 40)
+    }
+
+    private fun probeWhenReady(
+        queue: ArrayList<Dim>, fps: Int, hevc: Boolean,
+        onResult: (Dim, Boolean) -> Unit, onDone: () -> Unit, tries: Int
+    ) {
+        bg.postDelayed({
+            if (device != null && session != null && !recording && !hdrActive) {
+                probeNext(queue, fps, hevc, onResult, onDone)
+            } else if (tries > 0 && surface != null) {
+                probeWhenReady(queue, fps, hevc, onResult, onDone, tries - 1)
+            } else {
+                onDone()
+            }
+        }, if (tries == 40) 0L else 250L)
+    }
+
+    private fun probeNext(
+        queue: ArrayList<Dim>, fps: Int, hevc: Boolean,
+        onResult: (Dim, Boolean) -> Unit, onDone: () -> Unit
+    ) {
+        if (queue.isEmpty() || device == null || recording) {
+            restartSession()
+            onDone()
+            return
+        }
+        val size = queue.removeAt(0)
+        probeOne(size, fps, hevc) { ok ->
+            onResult(size, ok)
+            probeNext(queue, fps, hevc, onResult, onDone)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun probeOne(size: Dim, fps: Int, hevc: Boolean, done: (Boolean) -> Unit) {
+        val cam = device
+        val inf = info
+        val preview = surface
+        if (cam == null || inf == null || preview == null) {
+            done(false)
+            return
+        }
+        closeSession()
+        val file = File.createTempFile("probe_", ".mp4", app.cacheDir)
+        val rec = MediaRecorder()
+        var session: CameraCaptureSession? = null
+        var finished = false
+        var recorderReleased = false
+
+        fun finish(ok: Boolean) {
+            if (finished) return
+            finished = true
+            try {
+                session?.close()
+            } catch (e: IllegalStateException) {
+                // Already closed.
+            }
+            if (!recorderReleased) {
+                recorderReleased = true
+                try {
+                    rec.release()
+                } catch (e: IllegalStateException) {
+                    // Already released.
+                }
+            }
+            file.delete()
+            done(ok)
+        }
+
+        try {
+            rec.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+            rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            rec.setVideoEncoder(if (hevc) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264)
+            rec.setVideoSize(size.w, size.h)
+            rec.setVideoFrameRate(fps)
+            rec.setVideoEncodingBitRate(Selection.bitrate(size, fps))
+            rec.setOutputFile(file.absolutePath)
+            rec.prepare()
+        } catch (e: Exception) {
+            recorderReleased = true
+            rec.release()
+            file.delete()
+            done(false)
+            return
+        }
+
+        // A stalled camera must not hang the test.
+        bg.postDelayed({ finish(false) }, 9_000L)
+
+        try {
+            cam.createCaptureSession(listOf(preview, rec.surface), object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) {
+                    if (finished) {
+                        s.close()
+                        return
+                    }
+                    session = s
+                    try {
+                        val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                        b.addTarget(preview)
+                        b.addTarget(rec.surface)
+                        val range = Selection.targetRange(fps, inf.fpsRanges)
+                        b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(range.first, range.second))
+                        s.setRepeatingRequest(b.build(), null, bg)
+                        rec.start()
+                    } catch (e: Exception) {
+                        finish(false)
+                        return
+                    }
+                    bg.postDelayed({
+                        if (finished) return@postDelayed
+                        var ok: Boolean
+                        try {
+                            s.stopRepeating()
+                            s.abortCaptures()
+                        } catch (e: Exception) {
+                            // Nothing more to stop.
+                        }
+                        try {
+                            rec.stop()
+                            ok = true
+                        } catch (e: RuntimeException) {
+                            ok = false     // no frames reached the encoder
+                        }
+                        recorderReleased = true
+                        try {
+                            rec.release()
+                        } catch (e: IllegalStateException) {
+                            // Already released.
+                        }
+                        if (ok) ok = readBackSize(file) == size
+                        finish(ok)
+                    }, 1_200L)
+                }
+
+                override fun onConfigureFailed(s: CameraCaptureSession) {
+                    finish(false)
+                }
+            }, bg)
+        } catch (e: Exception) {
+            finish(false)
+        }
+    }
+
+    /** The encoded size stored in a finished recording, or null if the file is unreadable. */
+    private fun readBackSize(file: File): Dim? {
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(file.absolutePath)
+            val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
+            val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
+            if (w != null && h != null && file.length() > 0L) Dim(w, h) else null
+        } catch (e: RuntimeException) {
+            null
+        } finally {
+            r.release()
+        }
+    }
+
     private fun hdrDraining(): Boolean = hdrSuppress > 0 && nowMs() < hdrSuppressUntil
 
     private fun nowMs(): Long = System.nanoTime() / 1_000_000L
 
     /** Cancels a running bracket. Frames still in flight are dropped, not saved. */
     fun cancelHdr() {
+        if (hdrProcessing) {
+            // Capture is finished; stop the merge at its next checkpoint.
+            hdrCancel = true
+            return
+        }
         bg.post {
             if (!hdrActive) return@post
             abortHdr("HDR cancelled")
@@ -656,17 +883,28 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         hdrImages.clear()
         hdrMeta.clear()
         val ref = hdrRefIndex
+        hdrCancel = false
+        hdrProcessing = true
         io.execute {
             try {
                 // Exposure time times ISO is proportional to the light each frame recorded.
                 val exposures = FloatArray(meta.size) { i -> (meta[i].first.toDouble() * meta[i].second).toFloat() }
-                val bytes = com.titan.optics.hdr.HdrPipeline.process(images, exposures, ref)
+                val bytes = com.titan.optics.hdr.HdrPipeline.process(
+                    jpegs = images,
+                    exposures = exposures,
+                    referenceIndex = ref,
+                    cacheDir = app.cacheDir,
+                    stage = { listener.onHdrStage(it) },
+                    cancelled = { hdrCancel }
+                )
                 val uri = media.savePhoto(bytes)
                 listener.onHdrDone(uri, if (uri == null) "HDR photo could not be saved" else null)
             } catch (e: com.titan.optics.hdr.HdrException) {
                 listener.onHdrDone(null, e.message)
             } catch (e: OutOfMemoryError) {
                 listener.onHdrDone(null, "Not enough memory for HDR on this device")
+            } finally {
+                hdrProcessing = false
             }
         }
     }

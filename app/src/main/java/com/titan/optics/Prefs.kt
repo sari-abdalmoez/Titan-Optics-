@@ -26,6 +26,24 @@ class Prefs(context: Context) {
         get() = sp.getInt("fps", 30)
         set(value) { sp.edit().putInt("fps", value).apply() }
 
+    var ois: Boolean
+        get() = sp.getBoolean("ois", true)
+        set(value) { sp.edit().putBoolean("ois", value).apply() }
+
+    var eis: Boolean
+        get() = sp.getBoolean("eis", false)
+        set(value) { sp.edit().putBoolean("eis", value).apply() }
+
+    /** Result of a real record-and-read-back test of a video size on one camera; null = never tested. */
+    fun videoProbe(cameraId: String, w: Int, h: Int): Boolean? {
+        val v = sp.getInt("vprobe2_${cameraId}_${w}x$h", -1)
+        return if (v < 0) null else v == 1
+    }
+
+    fun setVideoProbe(cameraId: String, w: Int, h: Int, ok: Boolean) {
+        sp.edit().putInt("vprobe2_${cameraId}_${w}x$h", if (ok) 1 else 0).apply()
+    }
+
     var hdr: Boolean
         get() = sp.getBoolean("hdr", false)
         set(value) { sp.edit().putBoolean("hdr", value).apply() }
