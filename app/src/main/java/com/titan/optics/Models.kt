@@ -30,11 +30,16 @@ enum class CinematicFilter(
     DRAMA("Drama", 0.97f, 0.98f, 1.04f, 1.3f, 0f),
     ARCTIC("Arctic", 0.9f, 1f, 1.15f, 1.08f, 0.01f);
 
-    fun toneCurve(): FloatArray {
+    fun toneCurve(channelGain: Float = 1f, strength: Float = 1f): FloatArray {
         val points = FloatArray(10)
+        val amount = strength.coerceIn(0f, 1f)
         for (i in 0..4) {
             val x = i / 4f
-            val y = ((x - 0.5f) * contrast + 0.5f + lift).coerceIn(0f, 1f)
+            val midtone = 4f * x * (1f - x)
+            val colorGrade = (channelGain - 1f) * 0.28f * amount * midtone
+            val adjustedContrast = 1f + (contrast - 1f) * amount
+            val y = ((x - 0.5f) * adjustedContrast + 0.5f + lift * amount + colorGrade)
+                .coerceIn(0f, 1f)
             points[i * 2] = x
             points[i * 2 + 1] = y
         }
@@ -57,6 +62,8 @@ data class Dim(val w: Int, val h: Int) {
     val ratio: Double get() = w.toDouble() / h
     val megapixels: Int get() = Math.round(area / 1_000_000.0).toInt()
 }
+
+data class VideoAttempt(val size: Dim, val fps: Int)
 
 /** Everything the UI needs to know about one camera, read once from its characteristics. */
 class CamInfo(
@@ -91,6 +98,8 @@ class CamInfo(
     val noiseModes: IntArray = IntArray(0),
     /** Edge-enhancement modes the camera reports (CameraMetadata.EDGE_MODE_*). */
     val edgeModes: IntArray = IntArray(0),
+    /** White-balance modes the camera reports (CameraMetadata.CONTROL_AWB_MODE_*). */
+    val awbModes: IntArray = IntArray(0),
     /** Whether the camera accepts application-controlled color and tone processing. */
     val manualPostProcessing: Boolean = false
 ) {
@@ -112,9 +121,11 @@ data class CaptureSettings(
     val ev: Int = 0,
     val proIso: Int? = null,
     val proExposureNs: Long? = null,
+    val proAwbMode: Int? = null,
     /** Manual focus distance in diopters (0 = infinity), or null for autofocus. */
     val proFocus: Float? = null,
     val ois: Boolean = true,
     val eis: Boolean = false,
-    val filter: CinematicFilter = CinematicFilter.ORIGINAL
+    val filter: CinematicFilter = CinematicFilter.ORIGINAL,
+    val filterStrength: Float = 1f
 )

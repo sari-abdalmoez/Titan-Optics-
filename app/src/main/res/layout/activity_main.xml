@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Layers, bottom to top: preview (top-aligned, aspect-correct, starts below the top bar),
+  Layers, bottom to top: preview (fills the space below the top bar),
   top bar (solid black), bottom controls (fixed, anchored to the bottom so they are never pushed off screen).
 -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
@@ -9,10 +9,10 @@
     android:background="#000000"
     android:fitsSystemWindows="true">
 
-    <com.titan.optics.AspectFrameLayout
+    <FrameLayout
         android:id="@+id/preview_frame"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
+        android:layout_height="match_parent"
         android:layout_gravity="top"
         android:layout_marginTop="52dp"
         android:background="#000000"
@@ -95,7 +95,7 @@
             android:textColor="#FFFFFF"
             android:textSize="16sp"
             android:visibility="gone" />
-    </com.titan.optics.AspectFrameLayout>
+    </FrameLayout>
 
     <!-- Top bar: solid black, always on top of the preview -->
     <LinearLayout
@@ -172,6 +172,14 @@
             android:textColor="#FFFFFF"
             android:textSize="13sp"
             android:textStyle="bold" />
+
+        <ImageButton
+            android:id="@+id/filter_btn"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Cinematic filters"
+            android:src="@drawable/ic_filter" />
     </LinearLayout>
 
     <!-- Bottom controls: anchored to the bottom edge, fixed height, drawn over the preview -->
@@ -245,6 +253,17 @@
 
                 <TextView
                     android:id="@+id/pro_focus"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:paddingTop="6dp"
+                    android:paddingBottom="6dp"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/pro_white_balance"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
