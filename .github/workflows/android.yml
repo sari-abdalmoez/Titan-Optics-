@@ -24,7 +24,7 @@ jobs:
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4.0.4
 
       # "tools" is obsolete and must not be installed. Only pinned packages are requested.
       - name: Install Android SDK packages
