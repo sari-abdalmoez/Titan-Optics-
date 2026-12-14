@@ -76,8 +76,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var hdrSuppress = 0
     private var hdrSuppressUntil = 0L   // frames of a cancelled burst are dropped only inside this window
     private var hdrToken = 0L
-    private val hdrImages = ArrayList<ByteArray>()
-    private val hdrMeta = ArrayList<Pair<Long, Int>>()   // measured exposure time (ns), ISO per frame
+    // Match JPEGs to capture results by SENSOR_TIMESTAMP; callback arrival order is not a safe join key.
+    private val hdrImages = LinkedHashMap<Long, ByteArray>()
+    private val hdrMeta = LinkedHashMap<Long, Pair<Long, Int>>()   // sensor timestamp -> exposure time (ns), ISO
     @Volatile private var hdrProcessing = false
     @Volatile private var hdrCancel = false
 
@@ -189,7 +190,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
      * recording mode adds the encoder surface. [after] runs once the session is configured.
      */
     @Suppress("DEPRECATION")
-    private fun restartSession(after: (() -> Unit)? = null) {
+    private fun restartSession(
+        after: (() -> Unit)? = null,
+        onFailure: (() -> Unit)? = null
+    ) {
         val cam = device ?: return
         val inf = info ?: return
         val preview = surface ?: return
@@ -201,6 +205,13 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             outputs += ensureReader().surface
         }
         val template = currentTemplate()
+
+        fun failed(s: CameraCaptureSession?, message: String) {
+            try { s?.close() } catch (_: IllegalStateException) { }
+            if (session === s) session = null
+            if (onFailure != null) onFailure() else listener.onCameraError(message)
+        }
+
         try {
             cam.createCaptureSession(outputs, object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
@@ -216,18 +227,25 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                             bg
                         )
                     } catch (e: CameraAccessException) {
-                        listener.onCameraError("Preview failed (reason ${e.reason})")
+                        failed(s, "Preview failed (reason ${e.reason})")
+                        return
+                    } catch (e: IllegalStateException) {
+                        failed(s, "Camera session became unavailable")
                         return
                     }
                     after?.invoke()
                 }
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
-                    listener.onCameraError("Camera session could not be configured")
+                    failed(s, "Camera session could not be configured")
                 }
             }, bg)
         } catch (e: CameraAccessException) {
-            listener.onCameraError("Camera session error (reason ${e.reason})")
+            if (onFailure != null) onFailure()
+            else listener.onCameraError("Camera session error (reason ${e.reason})")
+        } catch (e: IllegalStateException) {
+            if (onFailure != null) onFailure()
+            else listener.onCameraError("Camera session is unavailable")
         }
     }
 
@@ -398,6 +416,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private fun onPhotoImage(reader: ImageReader) {
         val image: Image = (if (hdrActive || hdrDraining()) reader.acquireNextImage() else reader.acquireLatestImage())
             ?: return
+        val timestamp = image.timestamp
         val bytes = try {
             val buffer = image.planes[0].buffer
             ByteArray(buffer.remaining()).also { buffer.get(it) }
@@ -411,7 +430,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
         hdrSuppress = 0
         if (hdrActive) {
-            hdrImages.add(bytes)
+            hdrImages[timestamp] = bytes
             finishHdrIfReady()
             return
         }
@@ -494,30 +513,62 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         bg.post {
             if (recording || device == null) return@post
             val inf = info ?: return@post
-            for (size in listOf(cfg.video) + cfg.videoFallbacks) {
-                val created = media.createPendingVideo() ?: continue
-                val rec = prepareRecorder(inf, size, audio, created.second)
-                if (rec == null) {
-                    media.discardVideo(created.first, created.second)
-                    continue
-                }
-                recorder = rec
-                recordUri = created.first
-                recordPfd = created.second
-                recording = true
-                restartSession(after = {
+            tryRecordingSize(inf, (listOf(cfg.video) + cfg.videoFallbacks).distinct(), 0, audio)
+        }
+    }
+
+    /** Try the selected recording size, then every smaller verified fallback if session setup fails. */
+    private fun tryRecordingSize(inf: CamInfo, sizes: List<Dim>, index: Int, audio: Boolean) {
+        if (index >= sizes.size) {
+            listener.onCameraError("No supported video size could start on this camera")
+            return
+        }
+        val size = sizes[index]
+        val created = media.createPendingVideo()
+        if (created == null) {
+            tryRecordingSize(inf, sizes, index + 1, audio)
+            return
+        }
+        val rec = prepareRecorder(inf, size, audio, created.second)
+        if (rec == null) {
+            media.discardVideo(created.first, created.second)
+            tryRecordingSize(inf, sizes, index + 1, audio)
+            return
+        }
+
+        recorder = rec
+        recordUri = created.first
+        recordPfd = created.second
+        recording = true
+        var attemptFinished = false
+
+        fun rejectAttempt() {
+            if (attemptFinished) return
+            attemptFinished = true
+            recording = false
+            recorder = null
+            recordUri = null
+            recordPfd = null
+            closeSession()
+            try { rec.release() } catch (_: IllegalStateException) { }
+            media.discardVideo(created.first, created.second)
+            tryRecordingSize(inf, sizes, index + 1, audio)
+        }
+
+        restartSession(
+            after = {
+                if (!attemptFinished) {
                     try {
                         rec.start()
+                        attemptFinished = true
                         listener.onRecordingStarted()
                     } catch (e: RuntimeException) {
-                        listener.onCameraError("Recording could not start")
-                        finishRecording(restart = true)
+                        rejectAttempt()
                     }
-                })
-                return@post
-            }
-            listener.onCameraError("No video size can be encoded on this device")
-        }
+                }
+            },
+            onFailure = { rejectAttempt() }
+        )
     }
 
     @Suppress("DEPRECATION")
@@ -876,10 +927,12 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
     private fun finishHdrIfReady() {
         if (hdrImages.size < hdrExpected || hdrMeta.size < hdrExpected) return
+        val timestamps = hdrMeta.keys.filter { hdrImages.containsKey(it) }.take(hdrExpected)
+        if (timestamps.size < hdrExpected) return
+        val images = timestamps.map { hdrImages.getValue(it) }
+        val meta = timestamps.map { hdrMeta.getValue(it) }
         hdrActive = false
         hdrToken++
-        val images = ArrayList(hdrImages)
-        val meta = ArrayList(hdrMeta)
         hdrImages.clear()
         hdrMeta.clear()
         val ref = hdrRefIndex
@@ -909,14 +962,19 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
     }
 
-    /** Records each HDR frame's measured exposure. Callbacks arrive in request order. */
+    /** Join every JPEG to the exact capture result that produced it using the sensor timestamp. */
     private val hdrCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
             result.get(CaptureResult.SCALER_CROP_REGION)?.let { lastCrop = Rect(it) }
             if (request.tag != HDR_TAG || !hdrActive) return
+            val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
             val time = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
-            hdrMeta.add(Pair(time, iso))
+            if (time <= 0L || iso <= 0) {
+                abortHdr("The camera did not return valid exposure data")
+                return
+            }
+            hdrMeta[timestamp] = Pair(time, iso)
             listener.onHdrProgress(hdrMeta.size, hdrExpected)
             finishHdrIfReady()
         }

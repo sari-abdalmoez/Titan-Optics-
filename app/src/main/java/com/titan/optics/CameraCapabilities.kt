@@ -18,10 +18,15 @@ object CameraCapabilities {
         emptyList()
     }
 
-    /** Prefer the widest back camera: a logical camera that reports a zoom minimum below 1x (ultra-wide). */
+    /** Prefer the rear camera with the strongest advertised video output, then photo output.
+     * This avoids accidentally selecting a low-resolution ultra-wide/auxiliary rear camera.
+     */
     fun pickBack(all: List<CamInfo>): CamInfo? =
         all.filter { it.isBack }
-            .minWithOrNull(compareBy<CamInfo> { it.zoomMin }.thenByDescending { it.zoomMax })
+            .maxWithOrNull(
+                compareBy<CamInfo> { cam -> cam.videoSizes.maxOfOrNull { it.area } ?: 0L }
+                    .thenBy { cam -> cam.photoSizes.maxOfOrNull { it.area } ?: 0L }
+            )
 
     fun pickFront(all: List<CamInfo>): CamInfo? = all.firstOrNull { it.isFront }
 
