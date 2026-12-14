@@ -2,6 +2,7 @@ package com.titan.optics
 
 import kotlin.math.abs
 import kotlin.math.floor
+import kotlin.math.ln
 import kotlin.math.roundToInt
 
 /**
@@ -41,7 +42,7 @@ object Selection {
         (maxFps[d] ?: 0) >= 24 && encoderOk(d) && d !in rejected
     }
 
-    /** Sizes above 1080p are the ones whose camera-to-encoder pipeline is tested for real before being offered. */
+    /** High-resolution modes can be explicitly probed for diagnostics, but probes do not gate their availability. */
     fun needsRealTest(d: Dim): Boolean = d.h > 1080
 
     fun megapixelText(d: Dim): String = String.format(java.util.Locale.US, "%.1f MP", d.area / 1e6)
@@ -55,10 +56,20 @@ object Selection {
         return if (below >= 0) below else options.lastIndex
     }
 
-    /** Preview buffer: matching ratio, at most 1920 wide, as large as possible. */
-    fun previewSize(sizes: List<Dim>, ratio: Double): Dim? =
-        sizes.filter { isRatio(it, ratio) && it.w <= 1920 }.maxByOrNull { it.area }
-            ?: sizes.filter { isRatio(it, ratio) }.minByOrNull { it.area }
+    /** Preview buffer: match either orientation and prefer a supported size no larger than Full HD. */
+    fun previewSize(sizes: List<Dim>, ratio: Double): Dim? {
+        fun preferredSize(candidates: List<Dim>): Dim? =
+            candidates.filter { maxOf(it.w, it.h) <= 1920 }.maxByOrNull { it.area }
+                ?: candidates.minByOrNull { it.area }
+
+        val landscape = sizes.filter { it.w >= it.h && isRatio(it, ratio) }
+        val portrait = sizes.filter { it.w < it.h && isRatio(it, 1.0 / ratio) }
+        return preferredSize(landscape)
+            ?: preferredSize(portrait)
+            ?: sizes.minByOrNull {
+                abs(ln((maxOf(it.w, it.h).toDouble() / minOf(it.w, it.h)) / ratio))
+            }
+    }
 
     /** Zoom pill entries: the ultra-wide minimum when the camera has one, then 1x, 2x, 3x, 5x, 10x within range. */
     fun zoomLevels(min: Float, max: Float): List<Float> {
@@ -92,12 +103,11 @@ object Selection {
             .firstOrNull() ?: Pair(fps, fps)
 
     /**
-     * Encoder bitrate: 0.25 bits per pixel per frame, between 15 and 35 Mbps. 2K at 30 fps gets about 27.6 Mbps,
-     * 1080p at 30 fps about 15.5 Mbps, and 4K is capped at 35 Mbps.
+     * Encoder bitrate: 0.30 bits per pixel per frame, between 15 and 60 Mbps, to retain detail at 2K/4K.
      */
     fun bitrate(d: Dim, fps: Int): Int {
-        val bits = d.area * fps * 0.25
-        return bits.toLong().coerceIn(15_000_000L, 35_000_000L).toInt()
+        val bits = d.area * fps * 0.30
+        return bits.toLong().coerceIn(15_000_000L, 60_000_000L).toInt()
     }
 
     /** First preferred value the sensor reports, or null if none of them is available. */

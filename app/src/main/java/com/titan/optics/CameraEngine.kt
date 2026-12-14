@@ -16,6 +16,9 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.ColorSpaceTransform
+import android.hardware.camera2.params.RggbChannelVector
+import android.hardware.camera2.params.TonemapCurve
 import android.media.Image
 import android.media.ImageReader
 import android.media.MediaMetadataRetriever
@@ -26,6 +29,7 @@ import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.util.Range
+import android.util.Rational
 import android.view.Surface
 import java.io.File
 import java.io.IOException
@@ -69,6 +73,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var recording = false
     private var lastCrop: Rect? = null
     private var afRegion: MeteringRectangle? = null
+    private var autoColorGains: RggbChannelVector? = null
+    private var autoColorTransform: ColorSpaceTransform? = null
+    private var pendingFilter: CinematicFilter? = null
 
     // HDR burst state. Only touched on the camera thread.
     private var hdrActive = false
@@ -90,7 +97,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         bg.post {
             info = cam
             this.surface = surface
-            cfg = clamp(cam, settings)
+            cfg = clamp(cam, settings.copy(filter = CinematicFilter.ORIGINAL))
+            pendingFilter = settings.filter.takeIf { it != CinematicFilter.ORIGINAL && cam.manualPostProcessing }
             openCamera(cam.id)
         }
     }
@@ -114,7 +122,18 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         bg.post {
             val cam = info ?: return@post
             val prev = cfg
-            cfg = clamp(cam, next)
+            val requested = clamp(cam, next)
+            cfg = if (
+                requested.filter != CinematicFilter.ORIGINAL &&
+                cam.manualPostProcessing &&
+                (autoColorGains == null || autoColorTransform == null)
+            ) {
+                pendingFilter = requested.filter
+                requested.copy(filter = CinematicFilter.ORIGINAL)
+            } else {
+                pendingFilter = null
+                requested
+            }
             if (device == null) return@post
             if (prev.mode != cfg.mode || prev.photo != cfg.photo) {
                 restartSession()
@@ -190,10 +209,19 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
      * recording mode adds the encoder surface. [after] runs once the session is configured.
      */
     @Suppress("DEPRECATION")
-    private fun restartSession(after: (() -> Unit)? = null) {
-        val cam = device ?: return
-        val inf = info ?: return
-        val preview = surface ?: return
+    private fun restartSession(after: (() -> Unit)? = null, onFailure: (() -> Unit)? = null) {
+        val cam = device ?: run {
+            onFailure?.invoke()
+            return
+        }
+        val inf = info ?: run {
+            onFailure?.invoke()
+            return
+        }
+        val preview = surface ?: run {
+            onFailure?.invoke()
+            return
+        }
         closeSession()
         val outputs = mutableListOf(preview)
         if (recording) {
@@ -207,6 +235,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 override fun onConfigured(s: CameraCaptureSession) {
                     if (device !== cam) {
                         s.close()
+                        onFailure?.invoke()
                         return
                     }
                     session = s
@@ -217,18 +246,29 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                             bg
                         )
                     } catch (e: CameraAccessException) {
-                        listener.onCameraError("Preview failed (reason ${e.reason})")
+                        if (onFailure == null) listener.onCameraError("Preview failed (reason ${e.reason})")
+                        onFailure?.invoke()
+                        return
+                    } catch (e: IllegalArgumentException) {
+                        if (onFailure == null) listener.onCameraError("Preview request is not supported")
+                        onFailure?.invoke()
                         return
                     }
                     after?.invoke()
                 }
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
-                    listener.onCameraError("Camera session could not be configured")
+                    s.close()
+                    if (onFailure == null) listener.onCameraError("Camera session could not be configured")
+                    onFailure?.invoke()
                 }
             }, bg)
         } catch (e: CameraAccessException) {
-            listener.onCameraError("Camera session error (reason ${e.reason})")
+            if (onFailure == null) listener.onCameraError("Camera session error (reason ${e.reason})")
+            onFailure?.invoke()
+        } catch (e: IllegalArgumentException) {
+            if (onFailure == null) listener.onCameraError("Camera session configuration is not supported")
+            onFailure?.invoke()
         }
     }
 
@@ -254,6 +294,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         readerSize = null
         lastCrop = null
         afRegion = null
+        autoColorGains = null
+        autoColorTransform = null
+        pendingFilter = null
     }
 
     private fun currentTemplate(): Int =
@@ -289,12 +332,37 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, cfg.ev)
         }
 
-        // Factory noise reduction and edge enhancement smear fine detail. Prefer OFF, then FAST; set only
-        // modes the sensor reports, so no unsupported value is sent.
+        // Avoid camera noise reduction and prefer its highest available edge enhancement for detail.
         Selection.pickMode(inf.noiseModes, CameraMetadata.NOISE_REDUCTION_MODE_OFF, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
             ?.let { set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
-        Selection.pickMode(inf.edgeModes, CameraMetadata.EDGE_MODE_OFF, CameraMetadata.EDGE_MODE_FAST)
+        Selection.pickMode(
+            inf.edgeModes,
+            CameraMetadata.EDGE_MODE_HIGH_QUALITY,
+            CameraMetadata.EDGE_MODE_FAST,
+            CameraMetadata.EDGE_MODE_OFF
+        )
             ?.let { set(CaptureRequest.EDGE_MODE, it) }
+
+        if (cfg.filter != CinematicFilter.ORIGINAL && inf.manualPostProcessing) {
+            val filter = cfg.filter
+            val baseGains = autoColorGains ?: RggbChannelVector(1f, 1f, 1f, 1f)
+            set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
+            set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+            set(
+                CaptureRequest.COLOR_CORRECTION_GAINS,
+                baseGains
+            )
+            set(
+                CaptureRequest.COLOR_CORRECTION_TRANSFORM,
+                gradedTransform(autoColorTransform ?: IDENTITY_COLOR_TRANSFORM, filter)
+            )
+            set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
+            val curve = filter.toneCurve()
+            set(
+                CaptureRequest.TONEMAP_CURVE,
+                TonemapCurve(curve, curve, curve)
+            )
+        }
 
         val torch = inf.hasFlash && cfg.flash == FlashMode.TORCH
         set(
@@ -350,6 +418,17 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
     }
 
+    private fun gradedTransform(base: ColorSpaceTransform, filter: CinematicFilter): ColorSpaceTransform {
+        val channelGains = floatArrayOf(filter.redGain, filter.greenGain, filter.blueGain)
+        val elements = Array(9) { index ->
+            val row = index / 3
+            val col = index % 3
+            val value = base.getElement(row, col).toDouble() * channelGains[row]
+            Rational((value * 10_000).toInt(), 10_000)
+        }
+        return ColorSpaceTransform(elements)
+    }
+
     private fun pickAfMode(inf: CamInfo, videoish: Boolean): Int {
         val preferred = if (videoish) {
             CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
@@ -387,6 +466,17 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             result: TotalCaptureResult
         ) {
             result.get(CaptureResult.SCALER_CROP_REGION)?.let { lastCrop = Rect(it) }
+            if (cfg.filter == CinematicFilter.ORIGINAL) {
+                result.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { autoColorGains = it }
+                result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let { autoColorTransform = it }
+                if (autoColorGains != null && autoColorTransform != null) {
+                    pendingFilter?.let {
+                        cfg = cfg.copy(filter = it)
+                        pendingFilter = null
+                        info?.let(::updateRepeating)
+                    }
+                }
+            }
         }
     }
 
@@ -495,37 +585,76 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     }
 
     /**
-     * Starts video recording. Tries the selected size first, then smaller fallbacks, so a size
-     * the camera advertises but the encoder cannot run is skipped instead of failing the recording.
+     * Starts video recording. Tries the selected size first, then smaller fallbacks when recorder preparation
+     * or the camera-plus-encoder capture session rejects the selected output combination.
      */
     fun startRecording(audio: Boolean) {
         bg.post {
             if (recording || device == null) return@post
             val inf = info ?: return@post
-            for (size in listOf(cfg.video) + cfg.videoFallbacks) {
-                val created = media.createPendingVideo() ?: continue
-                val rec = prepareRecorder(inf, size, audio, created.second)
-                if (rec == null) {
-                    media.discardVideo(created.first, created.second)
-                    continue
-                }
-                recorder = rec
-                recordUri = created.first
-                recordPfd = created.second
-                recording = true
-                restartSession(after = {
-                    try {
-                        rec.start()
-                        listener.onRecordingStarted()
-                    } catch (e: RuntimeException) {
-                        listener.onCameraError("Recording could not start")
-                        finishRecording(restart = true)
-                    }
-                })
-                return@post
-            }
-            listener.onCameraError("No video size can be encoded on this device")
+            tryStartRecording(inf, listOf(cfg.video) + cfg.videoFallbacks, 0, audio)
         }
+    }
+
+    private fun tryStartRecording(inf: CamInfo, sizes: List<Dim>, index: Int, audio: Boolean) {
+        if (index >= sizes.size) {
+            restartSession()
+            listener.onCameraError("No compatible video size could start recording")
+            return
+        }
+        val size = sizes[index]
+        val created = media.createPendingVideo()
+        if (created == null) {
+            tryStartRecording(inf, sizes, index + 1, audio)
+            return
+        }
+        val rec = prepareRecorder(inf, size, audio, created.second)
+        if (rec == null) {
+            media.discardVideo(created.first, created.second)
+            tryStartRecording(inf, sizes, index + 1, audio)
+            return
+        }
+
+        recorder = rec
+        recordUri = created.first
+        recordPfd = created.second
+        recording = true
+        var attemptFinished = false
+
+        fun discardAttempt() {
+            if (attemptFinished) return
+            attemptFinished = true
+            recording = false
+            closeSession()
+            recorder = null
+            recordUri = null
+            recordPfd = null
+            try {
+                rec.release()
+            } catch (e: IllegalStateException) {
+                // Already released.
+            }
+            try {
+                created.second.close()
+            } catch (e: IOException) {
+                // Descriptor already closed.
+            }
+            media.discardVideo(created.first, created.second)
+            tryStartRecording(inf, sizes, index + 1, audio)
+        }
+
+        restartSession(
+            after = {
+                try {
+                    rec.start()
+                    attemptFinished = true
+                    listener.onRecordingStarted()
+                } catch (e: RuntimeException) {
+                    discardAttempt()
+                }
+            },
+            onFailure = { discardAttempt() }
+        )
     }
 
     @Suppress("DEPRECATION")
@@ -946,5 +1075,13 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
 private val HDR_TAG = Any()
 private const val HDR_TIMEOUT_MS = 15_000L
+
+private val IDENTITY_COLOR_TRANSFORM = ColorSpaceTransform(
+    arrayOf(
+        Rational(1, 1), Rational(0, 1), Rational(0, 1),
+        Rational(0, 1), Rational(1, 1), Rational(0, 1),
+        Rational(0, 1), Rational(0, 1), Rational(1, 1)
+    )
+)
 
 private const val PROBE_TAG = "TitanVideoProbe"
