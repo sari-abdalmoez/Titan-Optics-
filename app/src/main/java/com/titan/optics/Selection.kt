@@ -29,6 +29,21 @@ object Selection {
         return wide.filter { it.h >= 720 }.sortedByDescending { it.area }.distinct()
     }
 
+    /** Standard selector choices stay visible; runtime recording checks determine what the device can deliver. */
+    fun videoChoices(supportedSizes: List<Dim>): List<Dim> =
+        (videoOptions(supportedSizes) + listOf(
+            Dim(1280, 720),
+            Dim(1920, 1080),
+            Dim(2560, 1440),
+            Dim(3840, 2160)
+        )).distinct().sortedByDescending { it.area }
+
+    fun videoFrameRates(): List<Int> = listOf(24, 30, 60)
+
+    /** Preferred rate first, then the nearest standard rates for devices that cannot run it. */
+    fun frameRateAttempts(fps: Int): List<Int> =
+        listOf(fps) + videoFrameRates().filter { it != fps }.sortedBy { abs(it - fps) }
+
     /**
      * Recording sizes worth offering: 16:9, at least 720p, within the camera's frame-rate ceiling, accepted by an
      * encoder, and not already proven broken by a real recording test.
@@ -71,6 +86,45 @@ object Selection {
             }
     }
 
+    /** Source-buffer to view transform: quarter-turn, center-crop, then optional front-camera mirror. */
+    fun previewTransform(
+        buffer: Dim,
+        viewWidth: Float,
+        viewHeight: Float,
+        rotation: Int,
+        mirror: Boolean
+    ): FloatArray {
+        require(viewWidth > 0f && viewHeight > 0f)
+        val angle = ((rotation % 360) + 360) % 360
+        val (cosine, sine) = when (angle) {
+            0 -> 1f to 0f
+            90 -> 0f to 1f
+            180 -> -1f to 0f
+            270 -> 0f to -1f
+            else -> error("Preview rotation must be a quarter turn")
+        }
+        val width = buffer.w.toFloat()
+        val height = buffer.h.toFloat()
+        val rotatedWidth = if (angle == 90 || angle == 270) height else width
+        val rotatedHeight = if (angle == 90 || angle == 270) width else height
+        val scale = maxOf(viewWidth / rotatedWidth, viewHeight / rotatedHeight)
+        val translateX = viewWidth / 2f - scale * (cosine * width / 2f - sine * height / 2f)
+        val translateY = viewHeight / 2f - scale * (sine * width / 2f + cosine * height / 2f)
+        return if (mirror) {
+            floatArrayOf(
+                -cosine * scale, sine * scale, viewWidth - translateX,
+                sine * scale, cosine * scale, translateY,
+                0f, 0f, 1f
+            )
+        } else {
+            floatArrayOf(
+                cosine * scale, -sine * scale, translateX,
+                sine * scale, cosine * scale, translateY,
+                0f, 0f, 1f
+            )
+        }
+    }
+
     /** Zoom pill entries: the ultra-wide minimum when the camera has one, then 1x, 2x, 3x, 5x, 10x within range. */
     fun zoomLevels(min: Float, max: Float): List<Float> {
         val out = mutableListOf<Float>()
@@ -88,7 +142,7 @@ object Selection {
      * size (its shortest frame time allows it) and that fall inside an AE range it exposes.
      */
     fun fpsOptionsFor(ranges: List<Pair<Int, Int>>, maxFps: Int): List<Int> =
-        listOf(24, 30, 60).filter { f -> f <= maxFps && ranges.any { it.first <= f && f <= it.second } }
+        videoFrameRates().filter { f -> f <= maxFps && ranges.any { it.first <= f && f <= it.second } }
 
     /** 30 fps when offered, else the highest rate below it, else the first offered. */
     fun defaultFps(options: List<Int>): Int = when {
@@ -97,17 +151,22 @@ object Selection {
     }
 
     /** AE range for a requested frame rate: the tightest range containing it (highest lower bound, then lowest upper). */
-    fun targetRange(fps: Int, ranges: List<Pair<Int, Int>>): Pair<Int, Int> =
-        ranges.filter { it.first <= fps && fps <= it.second }
-            .sortedWith(compareByDescending<Pair<Int, Int>> { it.first }.thenBy { it.second })
-            .firstOrNull() ?: Pair(fps, fps)
+    fun targetRange(fps: Int, ranges: List<Pair<Int, Int>>): Pair<Int, Int> {
+        val ordered = ranges.sortedWith(compareByDescending<Pair<Int, Int>> { it.first }.thenBy { it.second })
+        return ordered.firstOrNull { it.first <= fps && fps <= it.second }
+            ?: ordered.filter { it.second <= fps }.maxByOrNull { it.second }
+            ?: ordered.minByOrNull { range ->
+                maxOf(0, range.first - fps) + maxOf(0, fps - range.second)
+            }
+            ?: Pair(fps, fps)
+    }
 
     /**
-     * Encoder bitrate: 0.30 bits per pixel per frame, between 15 and 60 Mbps, to retain detail at 2K/4K.
+     * Encoder bitrate: 0.30 bits per pixel per frame, between 15 and 100 Mbps, to retain detail at 2K/4K.
      */
     fun bitrate(d: Dim, fps: Int): Int {
         val bits = d.area * fps * 0.30
-        return bits.toLong().coerceIn(15_000_000L, 60_000_000L).toInt()
+        return bits.toLong().coerceIn(15_000_000L, 100_000_000L).toInt()
     }
 
     /** First preferred value the sensor reports, or null if none of them is available. */

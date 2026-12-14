@@ -76,4 +76,8 @@ class Prefs(context: Context) {
             CinematicFilter.ORIGINAL
         }
         set(value) { sp.edit().putInt("cinematic_filter", value.ordinal).apply() }
+
+    var filterStrength: Float
+        get() = sp.getFloat("cinematic_filter_strength", 1f).coerceIn(0f, 1f)
+        set(value) { sp.edit().putFloat("cinematic_filter_strength", value.coerceIn(0f, 1f)).apply() }
 }

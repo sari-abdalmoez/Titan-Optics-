@@ -16,8 +16,6 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
-import android.hardware.camera2.params.ColorSpaceTransform
-import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.TonemapCurve
 import android.media.Image
 import android.media.ImageReader
@@ -29,7 +27,6 @@ import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.util.Range
-import android.util.Rational
 import android.view.Surface
 import java.io.File
 import java.io.IOException
@@ -45,7 +42,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         fun onCameraError(message: String)
         /** [actual] is the size read back from the saved file, or null if it could not be read. */
         fun onPhotoSaved(uri: Uri?, actual: Dim?)
-        fun onRecordingStarted()
+        fun onRecordingStarted(size: Dim, fps: Int)
         fun onRecordingStopped(uri: Uri?, saved: Boolean, actual: Dim?)
         fun onHdrProgress(done: Int, total: Int)
         /** Short name of the HDR processing step that is running. */
@@ -56,6 +53,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private val manager = app.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val thread = HandlerThread("titan-camera").apply { start() }
     private val bg = Handler(thread.looper)
+    private val updateLock = Any()
     private val io = Executors.newSingleThreadExecutor()
     private val media = MediaStoreSaver(app)
 
@@ -65,17 +63,17 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var cfg = CaptureSettings(photo = Dim(1, 1), video = Dim(1, 1))
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
+    private var pendingSettings: CaptureSettings? = null
+    private var settingsUpdateScheduled = false
     private var imageReader: ImageReader? = null
     private var readerSize: Dim? = null
     private var recorder: MediaRecorder? = null
     private var recordUri: Uri? = null
     private var recordPfd: ParcelFileDescriptor? = null
     private var recording = false
+    private var activeVideoAttempt: VideoAttempt? = null
     private var lastCrop: Rect? = null
     private var afRegion: MeteringRectangle? = null
-    private var autoColorGains: RggbChannelVector? = null
-    private var autoColorTransform: ColorSpaceTransform? = null
-    private var pendingFilter: CinematicFilter? = null
 
     // HDR burst state. Only touched on the camera thread.
     private var hdrActive = false
@@ -97,8 +95,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         bg.post {
             info = cam
             this.surface = surface
-            cfg = clamp(cam, settings.copy(filter = CinematicFilter.ORIGINAL))
-            pendingFilter = settings.filter.takeIf { it != CinematicFilter.ORIGINAL && cam.manualPostProcessing }
+            cfg = clamp(cam, settings)
             openCamera(cam.id)
         }
     }
@@ -117,29 +114,31 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         return (inf.sensorOrientation + rot + 360) % 360
     }
 
-    /** Applies new settings. Restarts the session only when the mode or photo size changed. */
+    /** Coalesces rapid UI changes to one camera request per display frame. */
     fun update(next: CaptureSettings) {
-        bg.post {
-            val cam = info ?: return@post
-            val prev = cfg
-            val requested = clamp(cam, next)
-            cfg = if (
-                requested.filter != CinematicFilter.ORIGINAL &&
-                cam.manualPostProcessing &&
-                (autoColorGains == null || autoColorTransform == null)
-            ) {
-                pendingFilter = requested.filter
-                requested.copy(filter = CinematicFilter.ORIGINAL)
-            } else {
-                pendingFilter = null
-                requested
+        val schedule = synchronized(updateLock) {
+            pendingSettings = next
+            if (settingsUpdateScheduled) false else {
+                settingsUpdateScheduled = true
+                true
             }
-            if (device == null) return@post
-            if (prev.mode != cfg.mode || prev.photo != cfg.photo) {
-                restartSession()
-            } else {
-                updateRepeating(cam)
-            }
+        }
+        if (schedule) bg.postDelayed(applyPendingSettings, 16L)
+    }
+
+    private val applyPendingSettings = Runnable {
+        val next = synchronized(updateLock) {
+            settingsUpdateScheduled = false
+            pendingSettings.also { pendingSettings = null }
+        } ?: return@Runnable
+        val cam = info ?: return@Runnable
+        val prev = cfg
+        cfg = clamp(cam, next)
+        if (device == null) return@Runnable
+        if (prev.mode != cfg.mode || prev.photo != cfg.photo) {
+            restartSession()
+        } else {
+            updateRepeating(cam)
         }
     }
 
@@ -294,9 +293,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         readerSize = null
         lastCrop = null
         afRegion = null
-        autoColorGains = null
-        autoColorTransform = null
-        pendingFilter = null
     }
 
     private fun currentTemplate(): Int =
@@ -320,6 +316,13 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private fun CaptureRequest.Builder.applyCommon(inf: CamInfo, still: Boolean) {
         val videoish = recording || cfg.mode == Mode.VIDEO
         set(CaptureRequest.CONTROL_ZOOM_RATIO, cfg.zoom)
+        if (inf.awbModes.isNotEmpty()) {
+            val awb = cfg.proAwbMode
+                ?.takeIf { inf.awbModes.contains(it) }
+                ?: Selection.pickMode(inf.awbModes, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+                ?: inf.awbModes.first()
+            set(CaptureRequest.CONTROL_AWB_MODE, awb)
+        }
 
         val iso = cfg.proIso
         val exposureNs = cfg.proExposureNs
@@ -345,22 +348,14 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
         if (cfg.filter != CinematicFilter.ORIGINAL && inf.manualPostProcessing) {
             val filter = cfg.filter
-            val baseGains = autoColorGains ?: RggbChannelVector(1f, 1f, 1f, 1f)
-            set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
-            set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-            set(
-                CaptureRequest.COLOR_CORRECTION_GAINS,
-                baseGains
-            )
-            set(
-                CaptureRequest.COLOR_CORRECTION_TRANSFORM,
-                gradedTransform(autoColorTransform ?: IDENTITY_COLOR_TRANSFORM, filter)
-            )
             set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
-            val curve = filter.toneCurve()
             set(
                 CaptureRequest.TONEMAP_CURVE,
-                TonemapCurve(curve, curve, curve)
+                TonemapCurve(
+                    filter.toneCurve(filter.redGain, cfg.filterStrength),
+                    filter.toneCurve(filter.greenGain, cfg.filterStrength),
+                    filter.toneCurve(filter.blueGain, cfg.filterStrength)
+                )
             )
         }
 
@@ -402,7 +397,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
 
         if (videoish) {
-            val range = Selection.targetRange(cfg.fps, inf.fpsRanges)
+            val requestedFps = if (recording) activeVideoAttempt?.fps ?: cfg.fps else cfg.fps
+            val size = if (recording) activeVideoAttempt?.size ?: cfg.video else cfg.video
+            val cameraLimit = inf.videoMaxFps[size] ?: requestedFps
+            val range = Selection.targetRange(minOf(requestedFps, cameraLimit), inf.fpsRanges)
             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(range.first, range.second))
         }
     }
@@ -416,17 +414,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 if (still) CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH else CameraMetadata.CONTROL_AE_MODE_ON
             else -> CameraMetadata.CONTROL_AE_MODE_ON
         }
-    }
-
-    private fun gradedTransform(base: ColorSpaceTransform, filter: CinematicFilter): ColorSpaceTransform {
-        val channelGains = floatArrayOf(filter.redGain, filter.greenGain, filter.blueGain)
-        val elements = Array(9) { index ->
-            val row = index / 3
-            val col = index % 3
-            val value = base.getElement(row, col).toDouble() * channelGains[row]
-            Rational((value * 10_000).toInt(), 10_000)
-        }
-        return ColorSpaceTransform(elements)
     }
 
     private fun pickAfMode(inf: CamInfo, videoish: Boolean): Int {
@@ -466,17 +453,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             result: TotalCaptureResult
         ) {
             result.get(CaptureResult.SCALER_CROP_REGION)?.let { lastCrop = Rect(it) }
-            if (cfg.filter == CinematicFilter.ORIGINAL) {
-                result.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { autoColorGains = it }
-                result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let { autoColorTransform = it }
-                if (autoColorGains != null && autoColorTransform != null) {
-                    pendingFilter?.let {
-                        cfg = cfg.copy(filter = it)
-                        pendingFilter = null
-                        info?.let(::updateRepeating)
-                    }
-                }
-            }
         }
     }
 
@@ -537,29 +513,15 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
     }
 
-    /**
-     * Tap-to-focus. (u, v) is the tap in preview coordinates, 0..1 on each axis.
-     * The preview is rotated by the sensor orientation and mirrored for the front camera,
-     * so the point is mapped back into sensor coordinates before building the region.
-     */
+    /** Tap-to-focus. Coordinates are normalized back into the unrotated camera buffer by the preview transform. */
     fun focusAt(u: Float, v: Float) {
         bg.post {
             val inf = info ?: return@post
             if (device == null || session == null) return@post
             if (!inf.supportsAf && inf.maxAfRegions <= 0) return@post
             val crop = lastCrop ?: inf.activeArray
-            val uu = if (inf.isFront) 1f - u else u
-            val xn: Float
-            val yn: Float
-            if (inf.sensorOrientation == 270) {
-                xn = 1f - v
-                yn = uu
-            } else {
-                xn = v
-                yn = 1f - uu
-            }
-            val sx = crop.left + xn * crop.width()
-            val sy = crop.top + yn * crop.height()
+            val sx = crop.left + u * crop.width()
+            val sy = crop.top + v * crop.height()
             val half = crop.width() * 0.06f
             val r = Rect(
                 (sx - half).toInt(), (sy - half).toInt(),
@@ -592,32 +554,37 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         bg.post {
             if (recording || device == null) return@post
             val inf = info ?: return@post
-            tryStartRecording(inf, listOf(cfg.video) + cfg.videoFallbacks, 0, audio)
+            val attempts = (listOf(cfg.video) + cfg.videoFallbacks)
+                .flatMap { size -> Selection.frameRateAttempts(cfg.fps).map { VideoAttempt(size, it) } }
+                .distinct()
+            tryStartRecording(inf, attempts, 0, audio)
         }
     }
 
-    private fun tryStartRecording(inf: CamInfo, sizes: List<Dim>, index: Int, audio: Boolean) {
-        if (index >= sizes.size) {
+    private fun tryStartRecording(inf: CamInfo, attempts: List<VideoAttempt>, index: Int, audio: Boolean) {
+        if (index >= attempts.size) {
             restartSession()
-            listener.onCameraError("No compatible video size could start recording")
+            listener.onCameraError("No compatible video resolution and frame rate could start recording")
             return
         }
-        val size = sizes[index]
+        val attempt = attempts[index]
+        val size = attempt.size
         val created = media.createPendingVideo()
         if (created == null) {
-            tryStartRecording(inf, sizes, index + 1, audio)
+            tryStartRecording(inf, attempts, index + 1, audio)
             return
         }
-        val rec = prepareRecorder(inf, size, audio, created.second)
+        val rec = prepareRecorder(inf, size, attempt.fps, audio, created.second)
         if (rec == null) {
             media.discardVideo(created.first, created.second)
-            tryStartRecording(inf, sizes, index + 1, audio)
+            tryStartRecording(inf, attempts, index + 1, audio)
             return
         }
 
         recorder = rec
         recordUri = created.first
         recordPfd = created.second
+        activeVideoAttempt = attempt
         recording = true
         var attemptFinished = false
 
@@ -625,6 +592,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             if (attemptFinished) return
             attemptFinished = true
             recording = false
+            activeVideoAttempt = null
             closeSession()
             recorder = null
             recordUri = null
@@ -640,7 +608,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 // Descriptor already closed.
             }
             media.discardVideo(created.first, created.second)
-            tryStartRecording(inf, sizes, index + 1, audio)
+            tryStartRecording(inf, attempts, index + 1, audio)
         }
 
         restartSession(
@@ -648,7 +616,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 try {
                     rec.start()
                     attemptFinished = true
-                    listener.onRecordingStarted()
+                    listener.onRecordingStarted(size, attempt.fps)
                 } catch (e: RuntimeException) {
                     discardAttempt()
                 }
@@ -661,6 +629,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private fun prepareRecorder(
         inf: CamInfo,
         size: Dim,
+        fps: Int,
         audio: Boolean,
         pfd: ParcelFileDescriptor
     ): MediaRecorder? {
@@ -678,8 +647,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 rec.setAudioSamplingRate(48_000)
             }
             rec.setVideoSize(size.w, size.h)
-            rec.setVideoFrameRate(cfg.fps)
-            rec.setVideoEncodingBitRate(Selection.bitrate(size, cfg.fps))
+            rec.setVideoFrameRate(fps)
+            rec.setVideoEncodingBitRate(Selection.bitrate(size, fps))
             rec.setOrientationHint(mediaOrientation(inf))
             rec.setOutputFile(pfd.fileDescriptor)
             rec.setOnErrorListener { _, _, _ -> bg.post { finishRecording(restart = true) } }
@@ -695,6 +664,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private fun finishRecording(restart: Boolean) {
         if (!recording) return
         recording = false
+        activeVideoAttempt = null
         val rec = recorder
         val uri = recordUri
         val pfd = recordPfd
@@ -1075,13 +1045,5 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
 private val HDR_TAG = Any()
 private const val HDR_TIMEOUT_MS = 15_000L
-
-private val IDENTITY_COLOR_TRANSFORM = ColorSpaceTransform(
-    arrayOf(
-        Rational(1, 1), Rational(0, 1), Rational(0, 1),
-        Rational(0, 1), Rational(1, 1), Rational(0, 1),
-        Rational(0, 1), Rational(0, 1), Rational(1, 1)
-    )
-)
 
 private const val PROBE_TAG = "TitanVideoProbe"
