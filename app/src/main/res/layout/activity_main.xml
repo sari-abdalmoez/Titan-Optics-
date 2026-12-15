@@ -191,6 +191,16 @@
         android:orientation="vertical"
         android:paddingBottom="8dp">
 
+        <!-- Zoom ruler: appears while pinching or dragging, with the current value above it -->
+        <com.titan.optics.ZoomRulerView
+            android:id="@+id/zoom_ruler"
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:layout_marginBottom="6dp"
+            android:layout_marginStart="48dp"
+            android:layout_marginEnd="48dp"
+            android:visibility="gone" />
+
         <RelativeLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

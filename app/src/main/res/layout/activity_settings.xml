@@ -197,6 +197,38 @@
             </LinearLayout>
         </LinearLayout>
 
+        <!-- Diagnostics: the last crash, so a closing screen can be explained -->
+        <TextView
+            style="@style/SettingsSection"
+            android:text="DIAGNOSTICS" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:id="@+id/crash_text"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="#D1D1D6"
+                android:textIsSelectable="true"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/crash_clear"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:text="Clear log"
+                android:textColor="#FFD60A"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
         <!-- Video -->
         <TextView
             style="@style/SettingsSection"

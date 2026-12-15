@@ -7,7 +7,7 @@ class Prefs(context: Context) {
     private val sp = context.getSharedPreferences("titan_prefs", Context.MODE_PRIVATE)
 
     var grid: Boolean
-        get() = sp.getBoolean("grid", true)
+        get() = sp.getBoolean("grid", false)
         set(value) { sp.edit().putBoolean("grid", value).apply() }
 
     var ratio169: Boolean

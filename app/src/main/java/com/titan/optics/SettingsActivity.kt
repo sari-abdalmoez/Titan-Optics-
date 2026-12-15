@@ -33,10 +33,21 @@ class SettingsActivity : Activity() {
         }
         paintSegments()
 
+        showCrashLog()
+        findViewById<View>(R.id.crash_clear).setOnClickListener {
+            CrashLog.clear(this)
+            showCrashLog()
+        }
+
         bindSwitch(R.id.sw_grid, prefs.grid) { prefs.grid = it }
         bindSwitch(R.id.sw_ois, prefs.ois) { prefs.ois = it }
         bindSwitch(R.id.sw_eis, prefs.eis) { prefs.eis = it }
         bindSwitch(R.id.sw_hevc, prefs.hevc) { prefs.hevc = it }
+    }
+
+    private fun showCrashLog() {
+        findViewById<TextView>(R.id.crash_text).text =
+            CrashLog.read(this) ?: "No crash recorded. This screen can be opened safely."
     }
 
     private fun bindSwitch(id: Int, initial: Boolean, store: (Boolean) -> Unit) {

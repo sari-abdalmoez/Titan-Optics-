@@ -78,6 +78,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var afRegion: MeteringRectangle? = null
     /** Exposure value last used for Strong Auto smart lighting. Only touched on the camera thread. */
     private var lastEvApplied: Float? = null
+    /** Why the last recording attempt failed, shown to the user instead of silently changing the size. */
+    private var lastRecordingFailure: String? = null
+    private var lastRecorderError: String? = null
 
     // HDR burst state. Only touched on the camera thread.
     private var hdrActive = false
@@ -584,30 +587,47 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         bg.post {
             if (recording || device == null) return@post
             val inf = info ?: return@post
-            val attempts = (listOf(cfg.video) + cfg.videoFallbacks)
-                .flatMap { size -> Selection.frameRateAttempts(cfg.fps).map { VideoAttempt(size, it) } }
-                .distinct()
-            tryStartRecording(inf, attempts, 0, audio)
+            // The selected size and frame rate are used exactly. One retry of the same attempt covers a busy
+            // encoder; there is no silent move to a smaller size or another frame rate. Failures are reported.
+            val attempt = VideoAttempt(cfg.video, cfg.fps)
+            lastRecordingFailure = null
+            tryStartRecording(inf, listOf(attempt, attempt), 0, audio)
+        }
+    }
+
+    /** Retries the same attempt once after a short pause; past the last attempt the failure is reported. */
+    private fun nextAttempt(inf: CamInfo, attempts: List<VideoAttempt>, index: Int, audio: Boolean) {
+        if (index + 1 < attempts.size) {
+            bg.postDelayed({ tryStartRecording(inf, attempts, index + 1, audio) }, 400L)
+        } else {
+            tryStartRecording(inf, attempts, index + 1, audio)
         }
     }
 
     private fun tryStartRecording(inf: CamInfo, attempts: List<VideoAttempt>, index: Int, audio: Boolean) {
         if (index >= attempts.size) {
             restartSession()
-            listener.onCameraError("No compatible video resolution and frame rate could start recording")
+            val attempt = attempts.last()
+            listener.onCameraError(
+                "Could not record ${attempt.size.w}x${attempt.size.h} at ${attempt.fps} fps: " +
+                    (lastRecordingFailure ?: "unknown reason")
+            )
+            lastRecordingFailure = null
             return
         }
         val attempt = attempts[index]
         val size = attempt.size
         val created = media.createPendingVideo()
         if (created == null) {
-            tryStartRecording(inf, attempts, index + 1, audio)
+            lastRecordingFailure = "could not create the file in storage"
+            nextAttempt(inf, attempts, index, audio)
             return
         }
         val rec = prepareRecorder(inf, size, attempt.fps, audio, created.second)
         if (rec == null) {
             media.discardVideo(created.first, created.second)
-            tryStartRecording(inf, attempts, index + 1, audio)
+            lastRecordingFailure = "encoder refused the setup (${lastRecorderError ?: "no detail"})"
+            nextAttempt(inf, attempts, index, audio)
             return
         }
 
@@ -638,7 +658,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 // Descriptor already closed.
             }
             media.discardVideo(created.first, created.second)
-            tryStartRecording(inf, attempts, index + 1, audio)
+            lastRecordingFailure = "the camera session did not start recording"
+            nextAttempt(inf, attempts, index, audio)
         }
 
         restartSession(
@@ -685,6 +706,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             rec.prepare()
             return rec
         } catch (e: Exception) {
+            lastRecorderError = "${e.javaClass.simpleName}: ${e.message ?: "no detail"}"
+            Log.w(PROBE_TAG, "recording setup failed for ${size.w}x${size.h}@$fps", e)
             rec.release()
             return null
         }

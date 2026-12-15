@@ -93,6 +93,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private lateinit var proFocus: TextView
     private lateinit var proWhiteBalance: TextView
     private lateinit var proChip: TextView
+    private lateinit var zoomRuler: ZoomRulerView
+    private val hideZoomRuler = Runnable { zoomRuler.visibility = View.GONE }
     private lateinit var proManual: TextView
     private lateinit var proRuler: ProRulerView
     private lateinit var scaleDetector: ScaleGestureDetector
@@ -132,6 +134,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLog.install(this)
         setContentView(R.layout.activity_main)
         prefs = Prefs(this)
         media = MediaStoreSaver(this)
@@ -184,6 +187,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         proFocus = findViewById(R.id.pro_focus)
         proWhiteBalance = findViewById(R.id.pro_white_balance)
         proChip = findViewById(R.id.pro_chip)
+        zoomRuler = findViewById(R.id.zoom_ruler)
+        zoomRuler.onValueChanged = { z -> setZoom(z) }
         proManual = findViewById(R.id.pro_manual)
         proRuler = findViewById(R.id.pro_ruler)
         // Thumbnail is shown as a circle: clip the image to the background outline.
@@ -338,9 +343,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         texture.surfaceTexture?.setDefaultBufferSize(pd.w, pd.h)
         // The container's height follows the buffer's aspect; without this call it fills the whole screen
         // and the picture is cropped or letterboxed incorrectly.
-        previewFrame.setHeightPerWidth(
-            if (previewRotation(inf) % 180 == 90) pd.h.toFloat() / pd.w else pd.w.toFloat() / pd.h
-        )
+        previewFrame.setHeightPerWidth(pd.w.toFloat() / pd.h)
         configureTransform()
         previewFrame.post { configureTransform() }
         return true
@@ -550,8 +553,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private fun updateZoomPill() {
         for (i in 0 until zoomPill.childCount) {
-            val tv = zoomPill.getChildAt(i) as TextView
-            val level = tv.tag as Float
+            val tv = zoomPill.getChildAt(i) as? TextView ?: continue
+            val level = tv.tag as? Float ?: continue
             val selected = abs(level - settings.zoom) < 0.05f
             tv.text = Selection.zoomLabel(level, selected)
             tv.setTextColor(if (selected) Ui.YELLOW else Ui.WHITE_SOFT)
@@ -607,7 +610,12 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             override fun onScale(d: ScaleGestureDetector): Boolean {
                 val inf = info ?: return false
                 setZoom((settings.zoom * d.scaleFactor).coerceIn(inf.zoomMin, inf.zoomMax))
+                showZoomRuler()
                 return true
+            }
+
+            override fun onScaleEnd(d: ScaleGestureDetector) {
+                ui.postDelayed(hideZoomRuler, 1200)
             }
         })
         gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
@@ -638,6 +646,15 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             gestures.onTouchEvent(ev)
             true
         }
+    }
+
+    /** Shows the zoom ruler at the current zoom; it hides shortly after the gesture ends. */
+    private fun showZoomRuler() {
+        val inf = info ?: return
+        zoomRuler.setRange(inf.zoomMin, inf.zoomMax)
+        zoomRuler.setValue(settings.zoom)
+        zoomRuler.visibility = View.VISIBLE
+        ui.removeCallbacks(hideZoomRuler)
     }
 
     private fun setZoom(z: Float) {
@@ -1663,21 +1680,3 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 }
 
 private const val PREVIEW_TAG = "TitanPreview"
-
-
-/** Sets a view's height from its measured width and requested width/height ratio. */
-private fun View.setHeightPerWidth(widthPerHeight: Float) {
-    if (!widthPerHeight.isFinite() || widthPerHeight <= 0f) return
-    val update = Runnable {
-        val measuredWidth = width
-        val params = layoutParams
-        if (measuredWidth > 0 && params != null) {
-            val nextHeight = (measuredWidth / widthPerHeight).roundToInt().coerceAtLeast(1)
-            if (params.height != nextHeight) {
-                params.height = nextHeight
-                layoutParams = params
-            }
-        }
-    }
-    if (width > 0) update.run() else post(update)
-}
