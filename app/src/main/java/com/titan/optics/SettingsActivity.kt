@@ -1,0 +1,61 @@
+package com.titan.optics
+
+import android.app.Activity
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
+import android.view.View
+import android.widget.Switch
+import android.widget.TextView
+
+/**
+ * Camera settings in dark cards with toggles. Every control writes a preference that the camera reads
+ * when it starts, so nothing here is decorative.
+ */
+class SettingsActivity : Activity() {
+
+    private lateinit var prefs: Prefs
+    private lateinit var segments: List<TextView>
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_settings)
+        prefs = Prefs(this)
+
+        findViewById<View>(R.id.back_btn).setOnClickListener { finish() }
+
+        segments = listOf(R.id.seg_off, R.id.seg_medium, R.id.seg_strong).map { findViewById<TextView>(it) }
+        segments.forEachIndexed { level, tv ->
+            tv.setOnClickListener {
+                prefs.smartLighting = level
+                paintSegments()
+            }
+        }
+        paintSegments()
+
+        bindSwitch(R.id.sw_grid, prefs.grid) { prefs.grid = it }
+        bindSwitch(R.id.sw_ois, prefs.ois) { prefs.ois = it }
+        bindSwitch(R.id.sw_eis, prefs.eis) { prefs.eis = it }
+        bindSwitch(R.id.sw_hevc, prefs.hevc) { prefs.hevc = it }
+    }
+
+    private fun bindSwitch(id: Int, initial: Boolean, store: (Boolean) -> Unit) {
+        val sw = findViewById<Switch>(id)
+        sw.isChecked = initial
+        sw.setOnCheckedChangeListener { _, on -> store(on) }
+    }
+
+    /** Selected level is shown in yellow on a raised pill; the others stay grey. */
+    private fun paintSegments() {
+        val selected = prefs.smartLighting
+        val radius = 12f * resources.displayMetrics.density
+        segments.forEachIndexed { index, tv ->
+            val on = index == selected
+            tv.setTextColor(if (on) Color.parseColor("#FFD60A") else Color.parseColor("#D1D1D6"))
+            tv.background = GradientDrawable().apply {
+                cornerRadius = radius
+                setColor(if (on) Color.parseColor("#3A3A3C") else Color.TRANSPARENT)
+            }
+        }
+    }
+}

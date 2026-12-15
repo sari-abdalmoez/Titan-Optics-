@@ -26,6 +26,22 @@ class SelectionTest {
     }
 
     @Test
+    fun videoChoicesKeepStandardResolutionsVisibleWhenCameraDoesNotReportThem() {
+        assertEquals(
+            listOf(Dim(3840, 2160), Dim(2560, 1440), Dim(1920, 1080), Dim(1280, 720)),
+            Selection.videoChoices(listOf(Dim(1280, 720), Dim(1920, 1080)))
+        )
+    }
+
+    @Test
+    fun frameRateChoicesAndFallbacksAreConsistent() {
+        assertEquals(listOf(24, 30, 60), Selection.videoFrameRates())
+        assertEquals(listOf(60, 30, 24), Selection.frameRateAttempts(60))
+        assertEquals(listOf(30, 24, 60), Selection.frameRateAttempts(30))
+        assertEquals(listOf(24, 30, 60), Selection.frameRateAttempts(24))
+    }
+
+    @Test
     fun zoomPillStartsAtUltraWideWhenPresent() {
         assertEquals(listOf(0.6f, 1f, 2f, 3f, 5f, 10f), Selection.zoomLevels(0.6f, 10f))
     }
@@ -98,6 +114,7 @@ class SelectionTest {
         assertEquals(15 to 60, Selection.targetRange(30, listOf(15 to 60)))
         assertEquals(60 to 60, Selection.targetRange(60, listOf(30 to 30, 60 to 60)))
         assertEquals(30 to 30, Selection.targetRange(30, emptyList()))
+        assertEquals(30 to 30, Selection.targetRange(60, listOf(15 to 30, 30 to 30)))
     }
 
     @Test
@@ -134,6 +151,35 @@ class SelectionTest {
     }
 
     @Test
+    fun previewTransformCentersAndFillsPortraitViewForRearAndFront() {
+        val size = Dim(1920, 1080)
+        val rear = Selection.previewTransform(size, 720f, 1280f, rotation = 90, mirror = false)
+        val front = Selection.previewTransform(size, 720f, 1280f, rotation = 90, mirror = true)
+
+        fun bounds(matrix: FloatArray): FloatArray {
+            val xs = floatArrayOf(0f, size.w.toFloat(), 0f, size.w.toFloat())
+            val ys = floatArrayOf(0f, 0f, size.h.toFloat(), size.h.toFloat())
+            val outX = FloatArray(4)
+            val outY = FloatArray(4)
+            for (i in 0..3) {
+                outX[i] = matrix[0] * xs[i] + matrix[1] * ys[i] + matrix[2]
+                outY[i] = matrix[3] * xs[i] + matrix[4] * ys[i] + matrix[5]
+            }
+            return floatArrayOf(outX.min(), outY.min(), outX.max(), outY.max())
+        }
+
+        val rearBounds = bounds(rear)
+        assertEquals(0f, rearBounds[0], 0.1f)
+        assertEquals(0f, rearBounds[1], 0.1f)
+        assertEquals(720f, rearBounds[2], 0.1f)
+        assertEquals(1280f, rearBounds[3], 0.1f)
+        val frontBounds = bounds(front)
+        assertEquals(rearBounds.toList(), frontBounds.toList())
+        assertTrue(rear[0] == 0f && rear[1] < 0f)
+        assertTrue(front[0] == 0f && front[1] > 0f)
+    }
+
+    @Test
     fun videoLabelsMatchResolution() {
         assertEquals("2K", Selection.videoLabel(Dim(2560, 1440)))
         assertEquals("4K", Selection.videoLabel(Dim(3840, 2160)))
@@ -145,7 +191,8 @@ class SelectionTest {
         assertEquals(33_177_600, Selection.bitrate(Dim(2560, 1440), 30))
         assertEquals(18_662_400, Selection.bitrate(Dim(1920, 1080), 30))
         assertEquals(15_000_000, Selection.bitrate(Dim(320, 240), 15))
-        assertEquals(60_000_000, Selection.bitrate(Dim(3840, 2160), 30))
+        assertEquals(74_649_600, Selection.bitrate(Dim(3840, 2160), 30))
+        assertEquals(100_000_000, Selection.bitrate(Dim(3840, 2160), 60))
     }
 
     @Test
@@ -159,6 +206,8 @@ class SelectionTest {
             assertEquals(0f, curve[1], 0f)
             assertEquals(1f, curve[9], 0f)
             assertTrue((0 until 4).all { curve[it * 2 + 1] <= curve[(it + 1) * 2 + 1] })
+            val softCurve = filter.toneCurve(channelGain = filter.blueGain, strength = 0.5f)
+            assertTrue((0 until 4).all { softCurve[it * 2 + 1] <= softCurve[(it + 1) * 2 + 1] })
         }
     }
 

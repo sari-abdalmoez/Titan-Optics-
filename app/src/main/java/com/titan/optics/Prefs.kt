@@ -67,6 +67,11 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("hdr", false)
         set(value) { sp.edit().putBoolean("hdr", value).apply() }
 
+    /** Smart lighting level: 0 = off, 1 = medium, 2 = strong auto. */
+    var smartLighting: Int
+        get() = sp.getInt("smartLighting", 0).coerceIn(0, 2)
+        set(value) { sp.edit().putInt("smartLighting", value.coerceIn(0, 2)).apply() }
+
     var hevc: Boolean
         get() = sp.getBoolean("hevc", false)
         set(value) { sp.edit().putBoolean("hevc", value).apply() }
@@ -76,4 +81,8 @@ class Prefs(context: Context) {
             CinematicFilter.ORIGINAL
         }
         set(value) { sp.edit().putInt("cinematic_filter", value.ordinal).apply() }
+
+    var filterStrength: Float
+        get() = sp.getFloat("cinematic_filter_strength", 1f).coerceIn(0f, 1f)
+        set(value) { sp.edit().putFloat("cinematic_filter_strength", value.coerceIn(0f, 1f)).apply() }
 }
