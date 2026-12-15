@@ -338,7 +338,9 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         texture.surfaceTexture?.setDefaultBufferSize(pd.w, pd.h)
         // The container's height follows the buffer's aspect; without this call it fills the whole screen
         // and the picture is cropped or letterboxed incorrectly.
-        previewFrame.setHeightPerWidth(pd.w.toFloat() / pd.h)
+        previewFrame.setHeightPerWidth(
+            if (previewRotation(inf) % 180 == 90) pd.h.toFloat() / pd.w else pd.w.toFloat() / pd.h
+        )
         configureTransform()
         previewFrame.post { configureTransform() }
         return true
@@ -1661,3 +1663,21 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 }
 
 private const val PREVIEW_TAG = "TitanPreview"
+
+
+/** Sets a view's height from its measured width and requested width/height ratio. */
+private fun View.setHeightPerWidth(widthPerHeight: Float) {
+    if (!widthPerHeight.isFinite() || widthPerHeight <= 0f) return
+    val update = Runnable {
+        val measuredWidth = width
+        val params = layoutParams
+        if (measuredWidth > 0 && params != null) {
+            val nextHeight = (measuredWidth / widthPerHeight).roundToInt().coerceAtLeast(1)
+            if (params.height != nextHeight) {
+                params.height = nextHeight
+                layoutParams = params
+            }
+        }
+    }
+    if (width > 0) update.run() else post(update)
+}
