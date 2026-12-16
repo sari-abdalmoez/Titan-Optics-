@@ -1,6 +1,7 @@
 package com.titan.optics
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -26,11 +27,12 @@ class SelectionTest {
     }
 
     @Test
-    fun videoChoicesKeepStandardResolutionsVisibleWhenCameraDoesNotReportThem() {
+    fun videoChoicesNeverInventUnsupportedResolutions() {
         assertEquals(
-            listOf(Dim(3840, 2160), Dim(2560, 1440), Dim(1920, 1080), Dim(1280, 720)),
+            listOf(Dim(1920, 1080), Dim(1280, 720)),
             Selection.videoChoices(listOf(Dim(1280, 720), Dim(1920, 1080)))
         )
+        assertFalse(Selection.videoChoices(listOf(Dim(1280, 720), Dim(1920, 1080))).contains(Dim(2560, 1440)))
     }
 
     @Test
@@ -230,5 +232,19 @@ class SelectionTest {
                 android.hardware.camera2.CameraMetadata.EDGE_MODE_OFF
             )
         )
+    }
+
+    @Test
+    fun videoChoicesNeverInventUnsupported2kOr4kStreams() {
+        val supported = listOf(Dim(1920, 1080), Dim(1280, 720))
+        assertEquals(listOf(Dim(1920, 1080), Dim(1280, 720)), Selection.videoChoices(supported))
+        assertFalse(Selection.videoChoices(supported).contains(Dim(2560, 1440)))
+        assertFalse(Selection.videoChoices(supported).contains(Dim(3840, 2160)))
+    }
+
+    @Test
+    fun videoChoicesKeepAnAdvertisedExact2kStream() {
+        val supported = listOf(Dim(1920, 1080), Dim(2560, 1440), Dim(1280, 720))
+        assertTrue(Selection.videoChoices(supported).contains(Dim(2560, 1440)))
     }
 }

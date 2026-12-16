@@ -59,8 +59,7 @@ object CameraCapabilities {
                     CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING
                 ),
                 tonemapModes = c.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0),
-                // COLOR_CORRECTION_AVAILABLE_MODES is unavailable with the project's compile SDK.
-                colorCorrectionModes = IntArray(0),
+                colorCorrectionModes = c.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_MODES) ?: IntArray(0),
                 isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
                 exposureRangeNs = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
                 photoSizes = map.getOutputSizes(ImageFormat.JPEG).toDims(),

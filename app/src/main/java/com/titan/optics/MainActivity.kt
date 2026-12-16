@@ -64,7 +64,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private lateinit var media: MediaStoreSaver
 
     private lateinit var texture: TextureView
-    private lateinit var previewFrame: FrameLayout
+    private lateinit var previewFrame: AspectFrameLayout
     private lateinit var grid: GridOverlayView
     private lateinit var focusView: FocusView
     private lateinit var flashOverlay: View
@@ -149,7 +149,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         previewFrame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> configureTransform() }
         orientationListener = object : OrientationEventListener(this) {
             override fun onOrientationChanged(degrees: Int) {
-                if (degrees != ORIENTATION_UNKNOWN) engine.setDeviceRotation(degrees)
+                if (degrees != ORIENTATION_UNKNOWN) {
+                    engine.setDeviceRotation(degrees)
+                    texture.post { configureTransform() }
+                }
             }
         }
         refreshThumb()
@@ -341,11 +344,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val pd = Selection.previewSize(inf.previewSizes, ratio) ?: return false
         previewDim = pd
         texture.surfaceTexture?.setDefaultBufferSize(pd.w, pd.h)
-        // The container's height follows the buffer's aspect; without this call it fills the whole screen
-        // and the picture is cropped or letterboxed incorrectly.
-        previewFrame.setHeightPerWidth(
-            if (previewRotation(inf) % 180 == 90) pd.h.toFloat() / pd.w else pd.w.toFloat() / pd.h
-        )
+        // The preview container measures itself to the selected aspect ratio within the available screen area.
+        previewFrame.setHeightPerWidth(pd.w.toFloat() / pd.h)
         configureTransform()
         previewFrame.post { configureTransform() }
         return true
@@ -1679,24 +1679,6 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         } else {
             "1/" + (1e9 / ns).roundToInt() + " s"
         }
-}
-
-
-/** Sizes the preview container using the camera buffer aspect ratio. */
-private fun View.setHeightPerWidth(widthPerHeight: Float) {
-    if (!widthPerHeight.isFinite() || widthPerHeight <= 0f) return
-    val resize = Runnable {
-        val measuredWidth = width
-        val params = layoutParams
-        if (measuredWidth > 0 && params != null) {
-            val targetHeight = (measuredWidth / widthPerHeight).roundToInt().coerceAtLeast(1)
-            if (params.height != targetHeight) {
-                params.height = targetHeight
-                layoutParams = params
-            }
-        }
-    }
-    if (width > 0) resize.run() else post(resize)
 }
 
 private const val PREVIEW_TAG = "TitanPreview"
