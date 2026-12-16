@@ -64,7 +64,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private lateinit var media: MediaStoreSaver
 
     private lateinit var texture: TextureView
-    private lateinit var previewFrame: AspectFrameLayout
+    private lateinit var previewFrame: FrameLayout
     private lateinit var grid: GridOverlayView
     private lateinit var focusView: FocusView
     private lateinit var flashOverlay: View
@@ -122,6 +122,9 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private var thumbUri: Uri? = null
     private var evAccumPx = 0f
     private var hdrRunning = false
+    private var gl: GlRenderer? = null
+    private var glFailed = false
+    private var previewSt: SurfaceTexture? = null
     private var videoProbing = false
     private var probeToken = 0
     private var orientationListener: OrientationEventListener? = null
@@ -149,10 +152,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         previewFrame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> configureTransform() }
         orientationListener = object : OrientationEventListener(this) {
             override fun onOrientationChanged(degrees: Int) {
-                if (degrees != ORIENTATION_UNKNOWN) {
-                    engine.setDeviceRotation(degrees)
-                    texture.post { configureTransform() }
-                }
+                if (degrees != ORIENTATION_UNKNOWN) engine.setDeviceRotation(degrees)
             }
         }
         refreshThumb()
@@ -228,7 +228,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private val textureListener = object : TextureView.SurfaceTextureListener {
         override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-            surface = Surface(st)
+            previewSt = st
+            surface = createPreviewSurface(st)
             if (cameraGranted()) startCamera()
         }
 
@@ -245,6 +246,76 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
 
         override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+    }
+
+    /**
+     * GPU preview when it works, otherwise the plain TextureView path. The camera always receives one Surface.
+     * A watchdog switches back if no frame is drawn within 2.5 seconds, so a driver problem cannot blank the screen.
+     */
+    private fun createPreviewSurface(st: SurfaceTexture): Surface {
+        if (!prefs.gpuPreview || glFailed) {
+            engine.ispGrading = true
+            engine.gpuPhotos = false
+            engine.videoGpu = null
+            return Surface(st)
+        }
+        return try {
+            val renderer = GlRenderer(st) { reason -> fallbackToTextureView(reason) }
+            gl = renderer
+            engine.ispGrading = false
+            engine.gpuPhotos = true
+            engine.videoGpu = renderer
+            ui.postDelayed({
+                if (gl === renderer && renderer.framesDrawn == 0L) fallbackToTextureView("no frames arrived")
+            }, 2500L)
+            renderer.inputSurface
+        } catch (e: Exception) {
+            Log.w(PREVIEW_TAG, "GPU preview unavailable: ${e.message}")
+            glFailed = true
+            engine.ispGrading = true
+            engine.gpuPhotos = false
+            engine.videoGpu = null
+            Surface(st)
+        }
+    }
+
+    /** Stops the GPU path and restarts the camera on the plain TextureView. Runs at most once per session. */
+    private fun fallbackToTextureView(reason: String) {
+        runOnUiThread {
+            val old = gl ?: return@runOnUiThread
+            gl = null
+            glFailed = true
+            engine.ispGrading = true
+            engine.gpuPhotos = false
+            engine.videoGpu = null
+            Log.w(PREVIEW_TAG, "GPU preview stopped: $reason")
+            val st = previewSt ?: return@runOnUiThread
+            running = false
+            engine.stop {
+                ui.post {
+                    old.release()
+                    surface = Surface(st)
+                    startCamera()
+                }
+            }
+        }
+    }
+
+    /** Sends settings to the camera and, when the GPU preview runs, to its shader. */
+    private fun applySettings() {
+        engine.update(settings)
+        pushGrade()
+    }
+
+    private fun pushGrade() {
+        val grade = GradeParams.from(settings.smartLighting, settings.filter, settings.filterStrength)
+        gl?.setGrade(settings.smartLighting, grade)
+        engine.photoLevel = settings.smartLighting
+        engine.photoGrade = grade
+    }
+
+    override fun onExposureValue(ev: Float) {
+        gl?.setEv(ev)
     }
 
     private fun cameraGranted(): Boolean =
@@ -331,6 +402,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
         running = true
         engine.start(cam, surf, settings)
+        pushGrade()
         updateAllUi()
         if (!cam.manualPostProcessing && prefs.filter != CinematicFilter.ORIGINAL) {
             toast("Cinematic filters are not supported by this camera")
@@ -343,8 +415,12 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val ratio = Selection.photoRatio(ratio169 || settings.mode == Mode.VIDEO)
         val pd = Selection.previewSize(inf.previewSizes, ratio) ?: return false
         previewDim = pd
-        texture.surfaceTexture?.setDefaultBufferSize(pd.w, pd.h)
-        // The preview container measures itself to the selected aspect ratio within the available screen area.
+        engine.idleInputSize = pd
+        val renderer = gl
+        if (renderer != null) renderer.setBufferSize(pd.w, pd.h)
+        else texture.surfaceTexture?.setDefaultBufferSize(pd.w, pd.h)
+        // The container's height follows the buffer's aspect; without this call it fills the whole screen
+        // and the picture is cropped or letterboxed incorrectly.
         previewFrame.setHeightPerWidth(pd.w.toFloat() / pd.h)
         configureTransform()
         previewFrame.post { configureTransform() }
@@ -368,6 +444,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val vw = texture.width.toFloat()
         val vh = texture.height.toFloat()
         if (vw <= 0f || vh <= 0f) return
+        gl?.let {
+            // The GPU path computes the transform itself, from the same display rules.
+            it.setDisplay(vw.toInt(), vh.toInt(), previewRotation(inf), inf.isFront)
+            return
+        }
         val rot = previewRotation(inf)
         val m = Matrix().apply {
             setValues(
@@ -472,7 +553,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             proFocus = if (m == Mode.PRO) settings.proFocus else null
         )
         applyPreviewLayout()
-        engine.update(settings)
+        applySettings()
         updateAllUi()
     }
 
@@ -661,7 +742,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private fun setZoom(z: Float) {
         settings = settings.copy(zoom = z)
-        engine.update(settings)
+        applySettings()
         updateZoomPill()
     }
 
@@ -669,7 +750,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val inf = info ?: return
         val v = i.coerceIn(inf.evMin, inf.evMax)
         settings = settings.copy(ev = v)
-        engine.update(settings)
+        applySettings()
         evLabel.text = String.format(Locale.US, "EV %+.1f", v * inf.evStep)
         evLabel.visibility = View.VISIBLE
         ui.removeCallbacks(hideEv)
@@ -684,7 +765,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         if (w <= 0f || h <= 0f) return
         if (settings.proFocus != null) {
             settings = settings.copy(proFocus = null)
-            engine.update(settings)
+            applySettings()
         }
         val transform = Matrix()
         texture.getTransform(transform)
@@ -821,7 +902,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         if (recording || !proAvailable(inf)) return
         settings = settings.copy(mode = Mode.PRO)
         applyPreviewLayout()
-        engine.update(settings)
+        applySettings()
         updateAllUi()
     }
 
@@ -958,14 +1039,14 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 settings = settings.copy(proAwbMode = whiteBalanceValues(inf).getOrNull(i)?.first)
             }
         }
-        engine.update(settings)
+        applySettings()
         updateProPanel()
     }
 
     /** MANUAL badge: tap to return ISO and shutter to automatic exposure. */
     private fun toggleProAuto() {
         settings = settings.copy(proIso = null, proExposureNs = null)
-        engine.update(settings)
+        applySettings()
         updateProPanel()
     }
 
@@ -1037,7 +1118,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val next = values[(settings.flash.ordinal + 1) % values.size]
         settings = settings.copy(flash = next)
         prefs.flash = next
-        engine.update(settings)
+        applySettings()
         updateTopBar()
     }
 
@@ -1057,7 +1138,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         photoIndex = 0
         settings = settings.copy(photo = photoOptions[0])
         applyPreviewLayout()
-        engine.update(settings)
+        applySettings()
         updateTopBar()
     }
 
@@ -1069,7 +1150,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             if (photoOptions.size < 2) return
             photoIndex = (photoIndex + 1) % photoOptions.size
             settings = settings.copy(photo = photoOptions[photoIndex])
-            engine.update(settings)
+            applySettings()
             updateTopBar()
         }
     }
@@ -1145,7 +1226,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                     fps = fps
                 )
                 prefs.videoFps = settings.fps
-                engine.update(settings)
+                applySettings()
                 updateTopBar()
                 refresh()
             }
@@ -1157,7 +1238,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                     videoFallbacks = videoFallbacksFor(index)
                 )
                 prefs.videoFps = settings.fps
-                engine.update(settings)
+                applySettings()
                 updateTopBar()
                 refresh()
             }
@@ -1215,7 +1296,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             settings = settings.copy(filter = filter, filterStrength = strength.coerceIn(0f, 1f))
             prefs.filter = filter
             prefs.filterStrength = settings.filterStrength
-            engine.update(settings)
+            applySettings()
             updateTopBar()
             selectedName.text = filter.label
             strengthLabel.text = "Strength  ${ (settings.filterStrength * 100).roundToInt() }%"
@@ -1367,8 +1448,9 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
     }
 
-    override fun onRecordingStarted(size: Dim, fps: Int) {
+    override fun onRecordingStarted(size: Dim, fps: Int, gpu: Boolean) {
         runOnUiThread {
+            toast(if (gpu) "Recording with GPU processing" else "Recording on the standard path (no GPU grade)")
             recording = true
             paused = false
             recStartMs = SystemClock.elapsedRealtime()
@@ -1389,7 +1471,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
     }
 
-    override fun onRecordingStopped(uri: Uri?, saved: Boolean, actual: Dim?) {
+    override fun onRecordingStopped(uri: Uri?, saved: Boolean, actual: Dim?, gpu: Boolean) {
         runOnUiThread {
             recording = false
             paused = false
@@ -1403,7 +1485,14 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             modeVideo.isEnabled = true
             updateModeUi()
             if (saved) {
-                toast("Video saved" + sizeText(actual))
+                // Read the file back: its real size, rotation hint and duration, not the requested values.
+                io.execute {
+                    val described = uri?.let { media.describeVideo(it) }
+                    runOnUiThread {
+                        toast("Video saved" + (described?.let { " · $it" } ?: sizeText(actual)) +
+                            if (gpu) " · GPU" else " · standard path")
+                    }
+                }
                 refreshThumb(uri)
             } else {
                 toast("Recording was not saved")
@@ -1510,14 +1599,14 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private fun toggleOis() {
         settings = settings.copy(ois = !settings.ois)
         prefs.ois = settings.ois
-        engine.update(settings)
+        applySettings()
     }
 
     private fun toggleEis() {
         if (info?.eisAvailable != true) return
         settings = settings.copy(eis = !settings.eis)
         prefs.eis = settings.eis
-        engine.update(settings)
+        applySettings()
         updateTopBar()
     }
 
@@ -1543,7 +1632,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             )
             prefs.videoFps = settings.fps
         }
-        engine.update(settings)
+        applySettings()
         updateAllUi()
     }
 
@@ -1564,7 +1653,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 proExposureNs = if (manual) expNs else null,
                 proFocus = if (focusOn) focus else null
             )
-            engine.update(settings)
+            applySettings()
             updateTopBar()
         }
 
@@ -1654,7 +1743,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             }
             .setNeutralButton("Auto") { _, _ ->
                 settings = settings.copy(proIso = null, proExposureNs = null, proFocus = null)
-                engine.update(settings)
+                applySettings()
                 updateTopBar()
             }
             .setNegativeButton("Cancel", null)

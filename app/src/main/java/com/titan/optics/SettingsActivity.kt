@@ -39,6 +39,7 @@ class SettingsActivity : Activity() {
             showCrashLog()
         }
 
+        bindSwitch(R.id.sw_gpu, prefs.gpuPreview) { prefs.gpuPreview = it }
         bindSwitch(R.id.sw_grid, prefs.grid) { prefs.grid = it }
         bindSwitch(R.id.sw_ois, prefs.ois) { prefs.ois = it }
         bindSwitch(R.id.sw_eis, prefs.eis) { prefs.eis = it }

@@ -44,11 +44,14 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         fun onCameraError(message: String)
         /** [actual] is the size read back from the saved file, or null if it could not be read. */
         fun onPhotoSaved(uri: Uri?, actual: Dim?)
-        fun onRecordingStarted(size: Dim, fps: Int)
-        fun onRecordingStopped(uri: Uri?, saved: Boolean, actual: Dim?)
+        /** [gpu] is true only when the GPU actually produced the frames of this recording. */
+        fun onRecordingStarted(size: Dim, fps: Int, gpu: Boolean)
+        fun onRecordingStopped(uri: Uri?, saved: Boolean, actual: Dim?, gpu: Boolean)
         fun onHdrProgress(done: Int, total: Int)
         /** Short name of the HDR processing step that is running. */
         fun onHdrStage(stage: String)
+        /** Called for each frame's exposure value while Strong Auto is on; the GPU shader follows it. */
+        fun onExposureValue(ev: Float)
         fun onHdrDone(uri: Uri?, error: String?)
     }
 
@@ -77,7 +80,28 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var lastCrop: Rect? = null
     private var afRegion: MeteringRectangle? = null
     /** Exposure value last used for Strong Auto smart lighting. Only touched on the camera thread. */
-    private var lastEvApplied: Float? = null
+    @Volatile private var lastEvApplied: Float? = null
+
+    /**
+     * True when the camera's own tone and colour processing applies the grade. The GPU preview turns it off,
+     * because it applies the same grade itself and the two must not stack.
+     */
+    @Volatile var ispGrading: Boolean = true
+
+    /**
+     * Photos are processed by OpenGL only when the GPU preview is running (so the ISP grade is off and the
+     * grade is applied exactly once). Smart Lighting level and grade are copied here by the UI.
+     */
+    @Volatile var gpuPhotos: Boolean = false
+    @Volatile var photoLevel: Int = SmartLighting.OFF
+    @Volatile var photoGrade: GradeParams = GradeParams.NONE
+
+    /** GPU sink for recordings; null when the GPU preview is not running. Set by the UI. */
+    @Volatile var videoGpu: VideoGpuSink? = null
+    /** Preview-sized camera input, restored after a GPU recording. Set by the UI. */
+    @Volatile var idleInputSize: Dim? = null
+    private var gpuRecording = false
+    private var gpuFailureReason: String? = null
     /** Why the last recording attempt failed, shown to the user instead of silently changing the size. */
     private var lastRecordingFailure: String? = null
     private var lastRecorderError: String? = null
@@ -231,7 +255,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         closeSession()
         val outputs = mutableListOf(preview)
         if (recording) {
-            recorder?.surface?.let { outputs += it }
+            // With the GPU path the encoder is fed by GL, so the camera only writes to the GL input.
+            if (!gpuRecording) recorder?.surface?.let { outputs += it }
         } else if (cfg.mode != Mode.VIDEO) {
             outputs += ensureReader().surface
         }
@@ -355,8 +380,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
         // Tone and colour grading. One curve is shared by red, green and blue, so no channel clips first (the
         // cause of pink edges). Smart lighting is applied before the cinematic curve.
-        val grading = cfg.filter != CinematicFilter.ORIGINAL && inf.manualPostProcessing
-        val smart = cfg.smartLighting != SmartLighting.OFF && inf.manualPostProcessing
+        val grading = ispGrading && cfg.filter != CinematicFilter.ORIGINAL && inf.manualPostProcessing
+        val smart = ispGrading && cfg.smartLighting != SmartLighting.OFF && inf.manualPostProcessing
         if (grading || smart) {
             var curve = if (smart) SmartLighting.curve(cfg.smartLighting, lastEvApplied)
             else CinematicGrade.identityCurve()
@@ -482,6 +507,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         if (time <= 0L || iso <= 0) return
         val aperture = result.get(CaptureResult.LENS_APERTURE) ?: 1.8f
         val ev = SmartLighting.ev100(aperture, time / 1e9, iso)
+        listener.onExposureValue(ev)
         val applied = lastEvApplied
         if (applied == null || abs(ev - applied) >= 0.5f) {
             lastEvApplied = ev
@@ -523,7 +549,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             return
         }
         io.execute {
-            val uri = media.savePhoto(bytes)
+            // GPU processing returns null on any failure; the original JPEG is then saved unchanged.
+            val output = if (gpuPhotos) GlPhotoProcessor.process(bytes, photoLevel, photoGrade, app.cacheDir) ?: bytes
+            else bytes
+            val uri = media.savePhoto(output)
             val actual = uri?.let { media.probeImage(it) }
             listener.onPhotoSaved(uri, actual)
         }
@@ -638,9 +667,30 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         recording = true
         var attemptFinished = false
 
+        // GPU path only when the camera can output this exact size to the GL input. Otherwise the standard path is
+        // used and the UI is told so; the GPU is never claimed for a recording it did not process.
+        gpuRecording = false
+        val sink = videoGpu
+        if (sink != null && inf.previewSizes.contains(size)) {
+            gpuFailureReason = null
+            sink.setInputSize(size.w, size.h)
+            gpuRecording = sink.attachEncoder(rec.surface, size.w, size.h, mediaOrientation(inf), inf.isFront) { reason ->
+                onGpuEncoderFailure(reason)
+            }
+            if (!gpuRecording) {
+                idleInputSize?.let { sink.setInputSize(it.w, it.h) }
+                Log.w(PROBE_TAG, "GPU recording unavailable for ${size.w}x${size.h}; using the standard path")
+            }
+        }
+
         fun discardAttempt() {
             if (attemptFinished) return
             attemptFinished = true
+            if (gpuRecording) {
+                videoGpu?.detachEncoder()
+                idleInputSize?.let { videoGpu?.setInputSize(it.w, it.h) }
+                gpuRecording = false
+            }
             recording = false
             activeVideoAttempt = null
             closeSession()
@@ -667,7 +717,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 try {
                     rec.start()
                     attemptFinished = true
-                    listener.onRecordingStarted(size, attempt.fps)
+                    listener.onRecordingStarted(size, attempt.fps, gpuRecording)
                 } catch (e: RuntimeException) {
                     discardAttempt()
                 }
@@ -714,7 +764,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     }
 
     /** Stops the encoder, publishes or deletes the file, and optionally restores the preview session. */
-    private fun finishRecording(restart: Boolean) {
+    private fun finishRecording(restart: Boolean, discard: Boolean = false) {
         if (!recording) return
         recording = false
         activeVideoAttempt = null
@@ -726,11 +776,23 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         recordPfd = null
         closeSession()
 
-        var ok = true
+        // Stop GL drawing into the encoder before the recorder stops; the input size goes back to the preview.
+        val usedGpu = gpuRecording
+        if (usedGpu) {
+            videoGpu?.detachEncoder()
+            idleInputSize?.let { videoGpu?.setInputSize(it.w, it.h) }
+            gpuRecording = false
+        }
+
+        var ok = !discard
         try {
             rec?.stop()
         } catch (e: RuntimeException) {
             ok = false
+        }
+        if (discard) {
+            ok = false
+            listener.onCameraError("GPU video encoder failed (${gpuFailureReason ?: "unknown"}). The recording was discarded.")
         }
         try {
             rec?.release()
@@ -745,9 +807,19 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         io.execute {
             if (uri != null) media.finishVideo(uri, ok)
             val actual = if (ok && uri != null) media.probeVideo(uri) else null
-            listener.onRecordingStopped(if (ok) uri else null, ok, actual)
+            listener.onRecordingStopped(if (ok) uri else null, ok, actual, usedGpu)
         }
         if (restart) restartSession()
+    }
+
+    /** Called on the GL thread when the GPU encoder cannot draw a frame: the recording is discarded, not kept. */
+    private fun onGpuEncoderFailure(reason: String) {
+        bg.post {
+            if (recording && gpuRecording) {
+                gpuFailureReason = reason
+                finishRecording(restart = true, discard = true)
+            }
+        }
     }
 
     fun stopRecording() {

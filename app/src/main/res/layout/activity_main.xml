@@ -9,7 +9,7 @@
     android:background="#000000"
     android:fitsSystemWindows="true">
 
-    <com.titan.optics.AspectFrameLayout
+    <FrameLayout
         android:id="@+id/preview_frame"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
@@ -95,7 +95,7 @@
             android:textColor="#FFFFFF"
             android:textSize="16sp"
             android:visibility="gone" />
-    </com.titan.optics.AspectFrameLayout>
+    </FrameLayout>
 
     <!-- Top bar: solid black, always on top of the preview -->
     <LinearLayout

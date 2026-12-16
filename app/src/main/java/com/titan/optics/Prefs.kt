@@ -67,6 +67,14 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("hdr", false)
         set(value) { sp.edit().putBoolean("hdr", value).apply() }
 
+    /**
+     * Draw the preview with OpenGL. Off by default: while on, filters and smart lighting apply to the preview only,
+     * not to recorded video or photos, which still use the camera's own processing. Falls back automatically on failure.
+     */
+    var gpuPreview: Boolean
+        get() = sp.getBoolean("gpuPreview", false)
+        set(value) { sp.edit().putBoolean("gpuPreview", value).apply() }
+
     /** Smart lighting level: 0 = off, 1 = medium, 2 = strong auto. */
     var smartLighting: Int
         get() = sp.getInt("smartLighting", 0).coerceIn(0, 2)

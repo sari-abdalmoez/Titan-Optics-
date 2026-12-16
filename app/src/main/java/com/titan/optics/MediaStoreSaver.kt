@@ -112,6 +112,26 @@ class MediaStoreSaver(context: Context) {
         }
     }
 
+    /**
+     * Reads a saved video back: encoded size, rotation hint and duration. Returns null if the file cannot be read.
+     * This is the evidence the UI shows; the requested settings are never used in its place.
+     */
+    fun describeVideo(uri: Uri): String? {
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(appContext, uri)
+            val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH) ?: return null
+            val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT) ?: return null
+            val rotation = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION) ?: "0"
+            val ms = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            String.format(Locale.US, "%sx%s, rotation %s°, %d:%02d", w, h, rotation, ms / 60000, (ms / 1000) % 60)
+        } catch (e: RuntimeException) {
+            null
+        } finally {
+            r.release()
+        }
+    }
+
     /** Most recent photo or video created by any app, used for the thumbnail. */
     fun latestUri(): Uri? {
         val files = MediaStore.Files.getContentUri("external")

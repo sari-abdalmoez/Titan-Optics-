@@ -27,16 +27,16 @@ object SmartLighting {
         when (level) {
             MEDIUM -> {
                 lift = 0.03f
-                highlight = 0.12f
-                knee = 0.72f
+                highlight = 1.0f
+                knee = 0.70f
             }
             STRONG_AUTO -> {
                 val e = ev ?: 8f
                 val dark = ((12f - e) / 8f).coerceIn(0f, 1f)
                 val bright = ((e - 10f) / 6f).coerceIn(0f, 1f)
                 lift = 0.03f + 0.07f * dark
-                highlight = 0.12f + 0.16f * bright
-                knee = 0.72f - 0.08f * bright
+                highlight = 1.0f + 0.5f * bright
+                knee = 0.70f - 0.05f * bright
             }
             else -> return CinematicGrade.identityCurve()
         }

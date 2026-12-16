@@ -29,12 +29,14 @@ object Selection {
         return wide.filter { it.h >= 720 }.sortedByDescending { it.area }.distinct()
     }
 
-    /**
-     * Only expose sizes advertised by the active camera. Synthetic menu entries can look selectable while
-     * the camera cannot create the corresponding encoder stream, which caused intermittent 2K/4K failures.
-     */
+    /** Standard selector choices stay visible; runtime recording checks determine what the device can deliver. */
     fun videoChoices(supportedSizes: List<Dim>): List<Dim> =
-        videoOptions(supportedSizes).distinct().sortedByDescending { it.area }
+        (videoOptions(supportedSizes) + listOf(
+            Dim(1280, 720),
+            Dim(1920, 1080),
+            Dim(2560, 1440),
+            Dim(3840, 2160)
+        )).distinct().sortedByDescending { it.area }
 
     fun videoFrameRates(): List<Int> = listOf(24, 30, 60)
 
