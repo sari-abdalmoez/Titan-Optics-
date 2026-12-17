@@ -1793,4 +1793,19 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
 }
 
+
+private fun FrameLayout.setHeightPerWidth(heightPerWidth: Float) {
+    if (!heightPerWidth.isFinite() || heightPerWidth <= 0f) return
+    post {
+        val availableWidth = (parent as? View)?.width ?: width
+        if (availableWidth <= 0) return@post
+        val params = layoutParams ?: return@post
+        val targetHeight = (availableWidth * heightPerWidth).roundToInt().coerceAtLeast(1)
+        if (params.height != targetHeight) {
+            params.height = targetHeight
+            layoutParams = params
+        }
+    }
+}
+
 private const val PREVIEW_TAG = "TitanPreview"
