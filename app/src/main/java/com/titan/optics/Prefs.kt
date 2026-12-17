@@ -77,7 +77,7 @@ class Prefs(context: Context) {
 
     /** GPU processing for recorded video (temporal denoising, detail, profile). On by default; falls back automatically. */
     var gpuVideo: Boolean
-        get() = sp.getBoolean("gpuVideo", true)
+        get() = sp.getBoolean("gpuVideo", false)
         set(value) { sp.edit().putBoolean("gpuVideo", value).apply() }
 
     /** Index into VideoProfile: 0 = Maximum, 1 = Smart balanced, 2 = Low light, 3 = Pro video. */

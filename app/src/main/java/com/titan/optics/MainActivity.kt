@@ -1456,7 +1456,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     // ---- Engine callbacks: they arrive on background threads, so hop to the UI thread. ----
 
     override fun onCameraError(message: String) {
-        runOnUiThread { toast(message) }
+        runOnUiThread {
+            running = false
+            showStatus("Camera error: $message")
+            toast(message)
+        }
     }
 
     override fun onPhotoSaved(uri: Uri?, actual: Dim?) {
