@@ -79,6 +79,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var activeVideoAttempt: VideoAttempt? = null
     private var lastCrop: Rect? = null
     private var afRegion: MeteringRectangle? = null
+    private var autoFaceRegion: MeteringRectangle? = null
+    private var lastAutoFaceSeenMs = 0L
+    private var lastAutoFaceRequestMs = 0L
+    private var userFocusUntilMs = 0L
     /** Exposure value last used for Strong Auto smart lighting. Only touched on the camera thread. */
     @Volatile private var lastEvApplied: Float? = null
 
@@ -89,8 +93,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     @Volatile var ispGrading: Boolean = true
 
     /**
-     * Photos are processed by OpenGL only when the GPU preview is running (so the ISP grade is off and the
-     * grade is applied exactly once). Smart Lighting level and grade are copied here by the UI.
+     * Still photos always use the optional offscreen GPU + local-AI enhancement pass, including the plain
+     * TextureView fallback. The processor avoids double-applying a grade already produced by the camera ISP.
      */
     @Volatile var gpuPhotos: Boolean = false
     @Volatile var photoLevel: Int = SmartLighting.OFF
@@ -340,6 +344,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         readerSize = null
         lastCrop = null
         afRegion = null
+        autoFaceRegion = null
+        lastAutoFaceSeenMs = 0L
+        lastAutoFaceRequestMs = 0L
+        userFocusUntilMs = 0L
     }
 
     private fun currentTemplate(): Int =
@@ -353,7 +361,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     ): CaptureRequest.Builder {
         val b = cam.createCaptureRequest(template)
         surface?.let { b.addTarget(it) }
-        if (recording) recorder?.surface?.let { b.addTarget(it) }
+        // The MediaRecorder surface is a target only when the session contains it (standard path). In GPU recording it
+        // is fed by GL, and adding it here makes Camera2 refuse the request.
+        if (recording && !gpuRecording) recorder?.surface?.let { b.addTarget(it) }
         if (still) imageReader?.surface?.let { b.addTarget(it) }
         b.applyCommon(inf, still)
         return b
@@ -454,10 +464,23 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             )
         }
 
+        // Ask the camera HAL for face rectangles when available. This is independent of ML Kit's
+        // post-capture analysis and lets supported cameras bias continuous AF/AE toward the subject.
+        if (inf.maxDetectedFaces > 0 && inf.faceDetectModes.isNotEmpty()) {
+            val detectMode = when {
+                inf.faceDetectModes.contains(CameraMetadata.STATISTICS_FACE_DETECT_MODE_FULL) ->
+                    CameraMetadata.STATISTICS_FACE_DETECT_MODE_FULL
+                inf.faceDetectModes.contains(CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE) ->
+                    CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE
+                else -> CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF
+            }
+            set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, detectMode)
+        }
+
         val region = afRegion
-        if (inf.maxAfRegions > 0 && region != null) {
-            set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
-            set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+        if (region != null) {
+            if (inf.maxAfRegions > 0) set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+            if (inf.maxAeRegions > 0) set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
         }
 
         if (videoish) {
@@ -519,6 +542,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             result.get(CaptureResult.SCALER_CROP_REGION)?.let { lastCrop = Rect(it) }
             recordCaptureStats(result)
             if (cfg.smartLighting == SmartLighting.STRONG_AUTO) trackExposureValue(result)
+            updateFaceMetering(result, info)
         }
     }
 
@@ -526,6 +550,45 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
      * Strong Auto follows the scene's exposure value from each frame. The request is rebuilt only when the value
      * moves by half a stop, so the preview is not reconfigured on every frame.
      */
+    /**
+     * Uses HAL face rectangles to guide AE/AF on supported devices. A user tap has priority for 3.5 seconds;
+     * region updates are rate-limited and ignored when the face box barely moves to avoid request churn.
+     */
+    private fun updateFaceMetering(result: TotalCaptureResult, inf: CamInfo?) {
+        if (inf == null || inf.maxDetectedFaces <= 0 ||
+            (inf.maxAfRegions <= 0 && inf.maxAeRegions <= 0) || cfg.proFocus != null) return
+        val now = nowMs()
+        if (now < userFocusUntilMs) return
+        val faces = result.get(CaptureResult.STATISTICS_FACES)
+        val largest = faces?.maxByOrNull { it.bounds.width().toLong() * it.bounds.height().toLong() }
+        if (largest == null) {
+            if (autoFaceRegion != null && now - lastAutoFaceSeenMs > 1_200L && now - lastAutoFaceRequestMs > 900L) {
+                if (afRegion === autoFaceRegion || afRegion == autoFaceRegion) afRegion = null
+                autoFaceRegion = null
+                lastAutoFaceRequestMs = now
+                updateRepeating(inf)
+            }
+            return
+        }
+        lastAutoFaceSeenMs = now
+        if (now - lastAutoFaceRequestMs < 450L) return
+        val bounds = android.graphics.Rect(largest.bounds)
+        if (!bounds.intersect(inf.activeArray)) return
+        val minArea = inf.activeArray.width().toLong() * inf.activeArray.height().toLong() / 500L
+        if (bounds.width().toLong() * bounds.height().toLong() < minArea) return
+        val candidate = MeteringRectangle(bounds, MeteringRectangle.METERING_WEIGHT_MAX)
+        val previous = autoFaceRegion
+        val movedEnough = previous == null || afRegion != autoFaceRegion ||
+            kotlin.math.abs(previous.rect.centerX() - bounds.centerX()) > inf.activeArray.width() * 0.035f ||
+            kotlin.math.abs(previous.rect.centerY() - bounds.centerY()) > inf.activeArray.height() * 0.035f ||
+            kotlin.math.abs(previous.rect.width() - bounds.width()) > inf.activeArray.width() * 0.06f
+        if (!movedEnough) return
+        autoFaceRegion = candidate
+        afRegion = candidate
+        lastAutoFaceRequestMs = now
+        updateRepeating(inf)
+    }
+
     private fun trackExposureValue(result: TotalCaptureResult) {
         val time = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return
         val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: return
@@ -573,9 +636,14 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             finishHdrIfReady()
             return
         }
+        // Snapshot ISP ownership before leaving the camera thread. AI analysis and the still-photo GPU pass
+        // also run when preview falls back to the plain TextureView surface.
+        val ispAlreadyApplied = ispGrading && (info?.manualPostProcessing == true)
+        val processingLevel = if (ispAlreadyApplied) SmartLighting.OFF else photoLevel
+        val processingGrade = if (ispAlreadyApplied) GradeParams.NONE else photoGrade
         io.execute {
             // GPU processing returns null on any failure; the original JPEG is then saved unchanged.
-            val output = if (gpuPhotos) GlPhotoProcessor.process(bytes, photoLevel, photoGrade, app.cacheDir) ?: bytes
+            val output = if (gpuPhotos) GlPhotoProcessor.process(bytes, processingLevel, processingGrade, app.cacheDir) ?: bytes
             else bytes
             val uri = media.savePhoto(output)
             val actual = uri?.let { media.probeImage(it) }
@@ -616,6 +684,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             )
             if (!r.intersect(inf.activeArray)) return@post
             afRegion = MeteringRectangle(r, MeteringRectangle.METERING_WEIGHT_MAX - 1)
+            userFocusUntilMs = nowMs() + 3_500L
             updateRepeating(inf)
             triggerAf(inf)
         }
@@ -641,11 +710,27 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         bg.post {
             if (recording || device == null) return@post
             val inf = info ?: return@post
-            // The selected size and frame rate are used exactly. One retry of the same attempt covers a busy
-            // encoder; there is no silent move to a smaller size or another frame rate. Failures are reported.
-            val attempt = VideoAttempt(cfg.video, cfg.fps)
+            // Try the user's selected mode first. If the device rejects it, move through the real,
+            // camera-reported lower sizes, choosing only frame rates supported by that size and AE ranges.
+            val sizes = (listOf(cfg.video) + cfg.videoFallbacks)
+                .distinct()
+                .filter { it in inf.videoSizes }
+            val attempts = sizes.flatMap { size ->
+                val ceiling = inf.videoMaxFps[size] ?: 0
+                val supportedRates = if (inf.fpsRanges.isEmpty()) {
+                    Selection.videoFrameRates().filter { it <= ceiling }
+                } else {
+                    Selection.fpsOptionsFor(inf.fpsRanges, ceiling)
+                }
+                val rates = Selection.frameRateAttempts(cfg.fps).filter { it in supportedRates }
+                rates.map { VideoAttempt(size, it) }
+            }.distinct()
             lastRecordingFailure = null
-            tryStartRecording(inf, listOf(attempt, attempt), 0, audio)
+            if (attempts.isEmpty()) {
+                listener.onCameraError("No supported camera/encoder size and frame-rate combination")
+                return@post
+            }
+            tryStartRecording(inf, attempts, 0, audio)
         }
     }
 
@@ -1167,7 +1252,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                     stage = { listener.onHdrStage(it) },
                     cancelled = { hdrCancel }
                 )
-                val uri = media.savePhoto(bytes)
+                val enhanced = if (gpuPhotos) {
+                    GlPhotoProcessor.process(bytes, SmartLighting.OFF, GradeParams.NONE, app.cacheDir) ?: bytes
+                } else bytes
+                val uri = media.savePhoto(enhanced)
                 listener.onHdrDone(uri, if (uri == null) "HDR photo could not be saved" else null)
             } catch (e: com.titan.optics.hdr.HdrException) {
                 listener.onHdrDone(null, e.message)

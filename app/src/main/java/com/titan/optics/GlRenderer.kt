@@ -23,10 +23,9 @@ import java.util.concurrent.TimeUnit
 /**
  * Draws the camera with OpenGL ES 2.0 onto the preview TextureView.
  *
- * Two passes per frame. First, the frame's brightness is averaged into a 64x48 texture (the base layer, sampled
- * with bilinear filtering and clamped to the edge, so nothing bleeds in from outside the image). Second, the
- * full-resolution frame is drawn with the local tone gain, the cinematic grade, and the display transform from
- * [GlMath.displayMatrix], which handles rotation, centre-crop and front-camera mirroring.
+ * Spatial-only passes per frame. First, the frame's brightness is averaged into a 64x48 texture. Second, the
+ * current frame is processed with local tone, spatial-only edge-aware denoising/detail, and the display transform.
+ * No previous image is retained, sampled, aligned or blended, so this renderer cannot create temporal ghost trails.
  *
  * Any failure (no EGL, shader error, no frames) is reported through [onFailure]; the caller then falls back to
  * the plain TextureView path, so the preview is never left blank.
@@ -76,15 +75,9 @@ class GlRenderer(
     private val toneSmoother = ToneSmoother()
     @Volatile private var adaptiveTone = ToneParams(0f, 0f, 1f, 0f)
 
-    // Temporal noise reduction and detail enhancement, GL thread only except the two strengths.
-    @Volatile private var temporalStrength = 0f
+    // Spatial-only video enhancement. No previous-frame storage, sampling, blending or motion compensation exists.
     @Volatile private var sharpenAmount = 0f
-    private var hasPrevious = false
-    private var prevTex = 0
-    private var prevFbo = 0
-    private var prevW = 0
-    private var prevH = 0
-    private var progCopy = 0
+    @Volatile private var spatialDenoise = 0f
     private val budget = FrameBudget()
 
     // GL state, touched only on the GL thread.
@@ -152,10 +145,6 @@ class GlRenderer(
                 cameraSt?.release()
                 outputSurface?.release()
                 if (display != EGL14.EGL_NO_DISPLAY) {
-                    if (prevFbo != 0) {
-                        GLES20.glDeleteFramebuffers(1, intArrayOf(prevFbo), 0)
-                        GLES20.glDeleteTextures(1, intArrayOf(prevTex), 0)
-                    }
                     EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
                     if (encoderSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, encoderSurface)
                     if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, eglSurface)
@@ -204,7 +193,6 @@ class GlRenderer(
 
             progBase = program(VERTEX, FRAGMENT_BASE)
             progMain = program(VERTEX, FRAGMENT_MAIN)
-            progCopy = program(VERTEX, FRAGMENT_COPY)
 
             val ids = IntArray(1)
             GLES20.glGenTextures(1, ids, 0)
@@ -275,8 +263,6 @@ class GlRenderer(
             val st = cameraSt ?: return
             st.updateTexImage()
             st.getTransformMatrix(stMatrix)
-            ensurePrevious()
-
             // Pass 1: base layer (average brightness, 64x48), in the frame's own texture coordinates.
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, baseFbo)
             GLES20.glViewport(0, 0, BASE_W, BASE_H)
@@ -298,64 +284,16 @@ class GlRenderer(
             EGL14.eglSwapBuffers(this.display, eglSurface)
             framesDrawn++
             drawEncoderFrame(st)
-            finishTemporal()
             budget.onFrame((System.nanoTime() - frameStart) / 1_000_000f)
         } catch (e: Exception) {
             fail(e.message ?: e.javaClass.simpleName)
         }
     }
 
-    /** Temporal strengths for the next frames. Zero switches the temporal pass off exactly. */
-    fun setProcessing(temporal: Float, sharpen: Float) {
-        temporalStrength = temporal.coerceIn(0f, 1f)
+    /** Configures spatial-only video processing. Previous frames are never stored or sampled. */
+    fun setProcessing(sharpen: Float, denoise: Float = 0f) {
         sharpenAmount = sharpen.coerceIn(0f, 1f)
-        handler.post { hasPrevious = false }
-    }
-
-    /** Allocates the previous-frame texture for the current input size. A size change forgets the history. */
-    private fun ensurePrevious() {
-        if (temporalStrength <= 0f) return
-        if (prevFbo != 0 && prevW == bufW && prevH == bufH) return
-        if (prevFbo != 0) {
-            GLES20.glDeleteFramebuffers(1, intArrayOf(prevFbo), 0)
-            GLES20.glDeleteTextures(1, intArrayOf(prevTex), 0)
-        }
-        val tex = IntArray(1)
-        GLES20.glGenTextures(1, tex, 0)
-        prevTex = tex[0]
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, prevTex)
-        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, bufW, bufH, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
-        clampedFilter(GLES20.GL_TEXTURE_2D)
-        val fb = IntArray(1)
-        GLES20.glGenFramebuffers(1, fb, 0)
-        prevFbo = fb[0]
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFbo)
-        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, prevTex, 0)
-        check(GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE) {
-            "previous-frame framebuffer incomplete"
-        }
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-        prevW = bufW
-        prevH = bufH
-        hasPrevious = false
-    }
-
-    /** After both outputs are drawn, this frame's raw input becomes the next frame's previous frame. */
-    private fun finishTemporal() {
-        if (temporalStrength <= 0f || prevFbo == 0 || budget.scale() <= 0f) {
-            hasPrevious = false
-            return
-        }
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFbo)
-        GLES20.glViewport(0, 0, prevW, prevH)
-        GLES20.glUseProgram(progCopy)
-        bindQuad(progCopy)
-        bindCamera(progCopy)
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(progCopy, "uDisplay"), 1, false, identity, 0)
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(progCopy, "uSt"), 1, false, stMatrix, 0)
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-        hasPrevious = true
+        spatialDenoise = denoise.coerceIn(0f, 1f)
     }
 
     /** The grade pass, shared by the preview and the encoder so both show the same picture. */
@@ -374,12 +312,9 @@ class GlRenderer(
         GLES20.glUniform3f(GLES20.glGetUniformLocation(progMain, "uGain"), g.gains[0], g.gains[1], g.gains[2])
         GLES20.glUniform2f(GLES20.glGetUniformLocation(progMain, "uContrastLift"), g.contrast, g.lift)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uFilterOn"), if (g.filterActive) 1f else 0f)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (prevTex != 0) prevTex else baseTexture)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(progMain, "uPrev"), 2)
         val scale = budget.scale()
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uTNR"), if (hasPrevious) temporalStrength * scale else 0f)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uSharp"), sharpenAmount * scale)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uDenoise"), spatialDenoise * scale)
         GLES20.glUniform2f(GLES20.glGetUniformLocation(progMain, "uTexel"), 1f / maxOf(bufW, 1), 1f / maxOf(bufH, 1))
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
     }
@@ -410,7 +345,7 @@ class GlRenderer(
     private fun failEncoder(reason: String) {
         if (encoderBroken) return
         encoderBroken = true
-        Log.w(GL_PREVIEW_TAG, "GPU encoder failed: $reason")
+        Log.w(PREVIEW_TAG, "GPU encoder failed: $reason")
         encFailure?.invoke(reason)
     }
 
@@ -423,7 +358,7 @@ class GlRenderer(
             try {
                 result = block()
             } catch (e: Exception) {
-                Log.w(GL_PREVIEW_TAG, "GL task failed: ${e.message}")
+                Log.w(PREVIEW_TAG, "GL task failed: ${e.message}")
                 result = false
             } finally {
                 done.countDown()
@@ -550,17 +485,6 @@ class GlRenderer(
             }
         """
 
-        /** Copies the raw camera frame into the previous-frame texture. */
-        const val FRAGMENT_COPY = """
-            #extension GL_OES_EGL_image_external : require
-            precision mediump float;
-            uniform samplerExternalOES uCam;
-            varying vec2 vTex;
-            void main() {
-                gl_FragColor = vec4(texture2D(uCam, vTex).rgb, 1.0);
-            }
-        """
-
         const val FRAGMENT_MAIN = """
             #extension GL_OES_EGL_image_external : require
             #ifdef GL_FRAGMENT_PRECISION_HIGH
@@ -574,9 +498,8 @@ class GlRenderer(
             uniform vec3 uGain;
             uniform vec2 uContrastLift;
             uniform float uFilterOn;
-            uniform sampler2D uPrev;
-            uniform float uTNR;
             uniform float uSharp;
+            uniform float uDenoise;
             uniform vec2 uTexel;
             varying vec2 vTex;
 
@@ -590,24 +513,26 @@ class GlRenderer(
             }
 
             void main() {
-                // Six input reads: the current pixel, its four neighbours (edge and detail), and the previous frame.
+                // Spatial-only pass: every sample comes from the current frame.
                 vec3 cur = texture2D(uCam, vTex).rgb;
-                vec3 prv = texture2D(uPrev, vTex).rgb;
                 vec3 right = texture2D(uCam, vTex + vec2(uTexel.x, 0.0)).rgb;
                 vec3 left  = texture2D(uCam, vTex - vec2(uTexel.x, 0.0)).rgb;
                 vec3 up    = texture2D(uCam, vTex + vec2(0.0, uTexel.y)).rgb;
                 vec3 down  = texture2D(uCam, vTex - vec2(0.0, uTexel.y)).rgb;
                 vec3 lw = vec3(0.2126, 0.7152, 0.0722);
-                float diff = abs(dot(cur - prv, lw));
-                // Local gradient. Strong edges are never averaged with the previous frame, which prevents smearing
-                // and ghosts. This is an edge-aware gate, not motion compensation.
+                float lc = dot(cur, lw);
                 float grad = abs(dot(right - left, lw)) + abs(dot(up - down, lw));
-                float edge = smoothstep(0.03, 0.12, grad);
-                float wPrev = uTNR * (1.0 - smoothstep(0.02, 0.08, diff)) * (1.0 - 0.8 * edge);
-                vec3 c = mix(cur, prv, wPrev);
-                // Detail only where there is real local contrast. Flat areas are mostly sensor noise and stay untouched.
-                vec3 detail = clamp(cur - (right + left + up + down) * 0.25, -0.05, 0.05);
-                c = c + uSharp * smoothstep(0.01, 0.06, grad) * detail;
+                float wr = exp(-abs(dot(right, lw) - lc) * 18.0);
+                float wl = exp(-abs(dot(left, lw) - lc) * 18.0);
+                float wu = exp(-abs(dot(up, lw) - lc) * 18.0);
+                float wd = exp(-abs(dot(down, lw) - lc) * 18.0);
+                vec3 spatial = (cur + right*wr + left*wl + up*wu + down*wd) / (1.0 + wr + wl + wu + wd);
+                float flat = 1.0 - smoothstep(0.025, 0.11, grad);
+                vec3 clean = mix(cur, spatial, uDenoise * flat);
+
+                // Detail is recovered only on real edges, not in flat noisy regions.
+                vec3 detail = clamp(cur - spatial, -0.05, 0.05);
+                vec3 c = clean + uSharp * smoothstep(0.01, 0.06, grad) * detail;
                 float b = max(texture2D(uBase, vTex).r, 0.02);
                 float g = clamp(mapBase(b) / b, 0.55, 1.8);
                 g = pow(g, uTone.w);
@@ -621,6 +546,3 @@ class GlRenderer(
         """
     }
 }
-
-
-private const val GL_PREVIEW_TAG = "TitanGlRenderer"

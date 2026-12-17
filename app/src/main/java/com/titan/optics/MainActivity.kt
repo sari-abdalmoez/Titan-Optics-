@@ -263,7 +263,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private fun createPreviewSurface(st: SurfaceTexture): Surface {
         if (!(prefs.gpuPreview || prefs.gpuVideo) || glFailed) {
             engine.ispGrading = true
-            engine.gpuPhotos = false
+            engine.gpuPhotos = true
             engine.videoGpu = null
             return Surface(st)
         }
@@ -281,7 +281,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             Log.w(PREVIEW_TAG, "GPU preview unavailable: ${e.message}")
             glFailed = true
             engine.ispGrading = true
-            engine.gpuPhotos = false
+            engine.gpuPhotos = true
             engine.videoGpu = null
             Surface(st)
         }
@@ -294,7 +294,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             gl = null
             glFailed = true
             engine.ispGrading = true
-            engine.gpuPhotos = false
+            engine.gpuPhotos = true
             engine.videoGpu = null
             Log.w(PREVIEW_TAG, "GPU preview stopped: $reason")
             val st = previewSt ?: return@runOnUiThread
@@ -322,7 +322,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         engine.photoGrade = grade
         val profile = VideoProfile.fromIndex(prefs.videoProfile)
         engine.videoProfile = profile
-        gl?.setProcessing(profile.temporalStrength, profile.sharpenAmount)
+        gl?.setProcessing(profile.sharpenAmount, profile.spatialDenoise)
     }
 
     override fun onExposureValue(ev: Float) {
@@ -423,19 +423,26 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     /** Preview ratio follows the mode: 16:9 for video, the photo ratio otherwise. */
     private fun applyPreviewLayout(): Boolean {
         val inf = info ?: return false
-        val ratio = Selection.photoRatio(ratio169 || settings.mode == Mode.VIDEO)
+        // In video mode, match the selected recording aspect (including 17:9, 4:3 and FHD+).
+        // Photo modes retain the user's 4:3 / 16:9 preference.
+        val ratio = if (settings.mode == Mode.VIDEO) {
+            settings.video.ratio
+        } else {
+            Selection.photoRatio(ratio169)
+        }
         val pd = Selection.previewSize(inf.previewSizes, ratio) ?: return false
         previewDim = pd
         engine.idleInputSize = pd
         val renderer = gl
         if (renderer != null) renderer.setBufferSize(pd.w, pd.h)
         else texture.surfaceTexture?.setDefaultBufferSize(pd.w, pd.h)
-        // The container's height follows the buffer's aspect; without this call it fills the whole screen
-        // and the picture is cropped or letterboxed incorrectly.
-        previewFrame.setHeightPerWidth(
-            if (previewRotation(inf) % 180 == 90) pd.h.toFloat() / pd.w
-            else pd.w.toFloat() / pd.h
-        )
+        // The container follows the displayed (rotated) buffer aspect, not the raw sensor-buffer aspect.
+        // A quarter-turn swaps width and height; this avoids a sideways/incorrectly proportioned preview.
+        val rotation = previewRotation(inf)
+        val quarterTurn = rotation == 90 || rotation == 270
+        val targetAspect = maxOf(ratio, 1.0 / ratio).toFloat()
+        // AspectFrameLayout expects displayed height / width. Rotation swaps the target axes.
+        previewFrame.setHeightPerWidth(if (quarterTurn) targetAspect else 1f / targetAspect)
         configureTransform()
         previewFrame.post { configureTransform() }
         return true
@@ -1228,7 +1235,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             })
             addSection(
                 "Video resolution",
-                videoOptions.map { Selection.videoLabel(it) },
+                videoOptions.map { "${Selection.videoLabel(it)}  ${it.w}×${it.h}" },
                 videoOptions.indexOf(settings.video).coerceAtLeast(0)
             ) { selected ->
                 videoIndex = selected
@@ -1240,6 +1247,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                     fps = fps
                 )
                 prefs.videoFps = settings.fps
+                applyPreviewLayout()
                 applySettings()
                 updateTopBar()
                 refresh()
@@ -1645,6 +1653,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 fps = fps
             )
             prefs.videoFps = settings.fps
+            applyPreviewLayout()
         }
         applySettings()
         updateAllUi()
@@ -1782,24 +1791,6 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         } else {
             "1/" + (1e9 / ns).roundToInt() + " s"
         }
-}
-
-
-/** Keeps the preview container aligned with the camera buffer aspect ratio. */
-private fun View.setHeightPerWidth(widthPerHeight: Float) {
-    if (!widthPerHeight.isFinite() || widthPerHeight <= 0f) return
-    val resize = Runnable {
-        val measuredWidth = width
-        val params = layoutParams
-        if (measuredWidth > 0 && params != null) {
-            val targetHeight = (measuredWidth / widthPerHeight).roundToInt().coerceAtLeast(1)
-            if (params.height != targetHeight) {
-                params.height = targetHeight
-                layoutParams = params
-            }
-        }
-    }
-    if (width > 0) resize.run() else post(resize)
 }
 
 private const val PREVIEW_TAG = "TitanPreview"

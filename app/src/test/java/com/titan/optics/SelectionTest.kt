@@ -19,16 +19,24 @@ class SelectionTest {
     }
 
     @Test
-    fun videoOptionsAreSixteenNineLargestFirst() {
-        val sizes = listOf(Dim(1280, 720), Dim(3840, 2160), Dim(1440, 1080), Dim(2560, 1440))
-        val options = Selection.videoOptions(sizes)
-        assertEquals(listOf(Dim(3840, 2160), Dim(2560, 1440), Dim(1280, 720)), options)
+    fun videoOptionsIncludeAllReportedAspectRatiosLargestFirst() {
+        val sizes = listOf(
+            Dim(1280, 720), Dim(3840, 2160), Dim(2048, 1080),
+            Dim(1920, 1440), Dim(2400, 1080), Dim(2560, 1440)
+        )
+        assertEquals(
+            listOf(
+                Dim(3840, 2160), Dim(2560, 1440), Dim(1920, 1440),
+                Dim(2400, 1080), Dim(2048, 1080), Dim(1280, 720)
+            ),
+            Selection.videoOptions(sizes)
+        )
     }
 
     @Test
-    fun videoChoicesKeepStandardResolutionsVisibleWhenCameraDoesNotReportThem() {
+    fun videoChoicesNeverInventUnreportedResolutions() {
         assertEquals(
-            listOf(Dim(3840, 2160), Dim(2560, 1440), Dim(1920, 1080), Dim(1280, 720)),
+            listOf(Dim(1920, 1080), Dim(1280, 720)),
             Selection.videoChoices(listOf(Dim(1280, 720), Dim(1920, 1080)))
         )
     }
@@ -180,10 +188,14 @@ class SelectionTest {
     }
 
     @Test
-    fun videoLabelsMatchResolution() {
-        assertEquals("2K", Selection.videoLabel(Dim(2560, 1440)))
-        assertEquals("4K", Selection.videoLabel(Dim(3840, 2160)))
-        assertEquals("1080p", Selection.videoLabel(Dim(1920, 1080)))
+    fun videoLabelsDistinguishCinemaAndPhoneFormats() {
+        assertEquals("QHD", Selection.videoLabel(Dim(2560, 1440)))
+        assertEquals("DCI 2K", Selection.videoLabel(Dim(2048, 1080)))
+        assertEquals("4:3 1440p", Selection.videoLabel(Dim(1920, 1440)))
+        assertEquals("FHD+", Selection.videoLabel(Dim(2400, 1080)))
+        assertEquals("Full HD", Selection.videoLabel(Dim(1920, 1080)))
+        assertEquals("4K UHD", Selection.videoLabel(Dim(3840, 2160)))
+        assertEquals("DCI 4K", Selection.videoLabel(Dim(4096, 2160)))
     }
 
     @Test

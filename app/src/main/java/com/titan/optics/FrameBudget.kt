@@ -1,9 +1,10 @@
 package com.titan.optics
 
 /**
- * Keeps the optional GPU passes (temporal denoising, detail) within the frame budget and the device's thermal state.
+ * Keeps the optional spatial-only GPU denoising/detail passes within the frame budget and thermal limits.
  *
- * Scale 1 runs them at full strength, 0.5 halves them, 0 turns them off. Load reduces the scale at once when frames run
+ * It never reads, stores or combines adjacent video frames. Scale 1 runs spatial passes at full strength,
+ * 0.5 halves them, and 0 disables optional spatial processing. Load reduces the scale at once when frames run
  * long; recovery to a higher scale needs [RECOVER_FRAMES] good frames, so the strength does not oscillate.
  * Thermal levels follow PowerManager's status values: 0 none, 1 light, 2 moderate, 3 severe, 4 critical and above.
  */

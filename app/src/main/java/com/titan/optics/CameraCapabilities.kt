@@ -53,14 +53,16 @@ object CameraCapabilities {
                 afModes = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
                     ?: intArrayOf(CameraMetadata.CONTROL_AF_MODE_OFF),
                 maxAfRegions = c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0,
+                maxAeRegions = c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0,
+                faceDetectModes = c.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES) ?: IntArray(0),
+                maxDetectedFaces = c.get(CameraCharacteristics.STATISTICS_INFO_MAX_FACE_COUNT) ?: 0,
                 activeArray = active,
                 manualSensor = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR),
                 manualPostProcessing = caps.contains(
                     CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING
                 ),
                 tonemapModes = c.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0),
-                // API 36 only; unavailable with compileSdk 34.
-                colorCorrectionModes = IntArray(0),
+                colorCorrectionModes = c.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_MODES) ?: IntArray(0),
                 isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
                 exposureRangeNs = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
                 photoSizes = map.getOutputSizes(ImageFormat.JPEG).toDims(),

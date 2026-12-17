@@ -23,20 +23,17 @@ object Selection {
         return matching.sortedByDescending { it.area }.distinctBy { it.megapixels }.take(4)
     }
 
-    /** 16:9 video sizes of at least 720p, largest first. */
-    fun videoOptions(sizes: List<Dim>): List<Dim> {
-        val wide = sizes.filter { isRatio(it, RATIO_16_9) }.ifEmpty { sizes }
-        return wide.filter { it.h >= 720 }.sortedByDescending { it.area }.distinct()
-    }
+    /**
+     * All landscape or portrait-normalized recording sizes reported for MediaRecorder, including 16:9,
+     * 17:9, 4:3 and phone-wide formats. Never synthesize a size that the camera did not report.
+     */
+    fun videoOptions(sizes: List<Dim>): List<Dim> =
+        sizes.filter { minOf(it.w, it.h) >= 720 }
+            .distinct()
+            .sortedByDescending { it.area }
 
-    /** Standard selector choices stay visible; runtime recording checks determine what the device can deliver. */
-    fun videoChoices(supportedSizes: List<Dim>): List<Dim> =
-        (videoOptions(supportedSizes) + listOf(
-            Dim(1280, 720),
-            Dim(1920, 1080),
-            Dim(2560, 1440),
-            Dim(3840, 2160)
-        )).distinct().sortedByDescending { it.area }
+    /** The selector is a truthful list of camera-reported recording outputs, not a wish-list of standards. */
+    fun videoChoices(supportedSizes: List<Dim>): List<Dim> = videoOptions(supportedSizes)
 
     fun videoFrameRates(): List<Int> = listOf(24, 30, 60)
 
@@ -172,11 +169,23 @@ object Selection {
     /** First preferred value the sensor reports, or null if none of them is available. */
     fun pickMode(available: IntArray, vararg preferred: Int): Int? = preferred.firstOrNull { available.contains(it) }
 
-    fun videoLabel(d: Dim): String = when {
-        d.h >= 2160 -> "4K"
-        d.h >= 1440 -> "2K"
-        d.h >= 1080 -> "1080p"
-        else -> "${d.h}p"
+    fun videoLabel(d: Dim): String {
+        val w = maxOf(d.w, d.h)
+        val h = minOf(d.w, d.h)
+        return when {
+            w == 4096 && h == 2160 -> "DCI 4K"
+            w == 3840 && h == 2160 -> "4K UHD"
+            w == 2560 && h == 1440 -> "QHD"
+            w == 2048 && h == 1080 -> "DCI 2K"
+            w == 1920 && h == 1440 -> "4:3 1440p"
+            w == 2400 && h == 1080 -> "FHD+"
+            w == 1920 && h == 1080 -> "Full HD"
+            w == 1280 && h == 720 -> "HD"
+            h >= 2160 -> "4K-class"
+            h >= 1440 -> "1440p-class"
+            h >= 1080 -> "1080p-class"
+            else -> "${h}p"
+        }
     }
 
     fun zoomLabel(v: Float, selected: Boolean): String {
