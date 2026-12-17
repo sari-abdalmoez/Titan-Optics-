@@ -12,11 +12,11 @@ import kotlin.math.roundToInt
 class HdrException(message: String) : Exception(message)
 
 /**
- * Multi-frame HDR from JPEG brackets.
+ * Five-frame constant-exposure computational burst from JPEG frames.
  *
- * 1. Every frame is decoded at a bounded working size (the merge itself needs little resolution).
- * 2. Frames are aligned to the reference by translation.
- * 3. Frames are fused by measured exposure, rejecting moving objects and clipped samples.
+ * 1. Every frame is decoded at a bounded working size.
+ * 2. Frames are aligned to a central reference by translation.
+ * 3. Frames are fused by measured exposure, rejecting inconsistent/moving samples.
  * 4. Tone mapping is anchored to the reference frame, so mid-tones keep its colour rendering.
  * 5. The result is applied to the full-resolution reference as an edge-aware gain map, so the saved
  *    photo keeps the camera's full resolution and fine detail instead of the small working size.
@@ -25,16 +25,15 @@ object HdrPipeline {
 
     /** Working size for alignment and fusion. Only the gain map is computed at this size. */
     const val WORK_LONG_EDGE = 1280
-    /** Brackets whose measured exposure spread is below this did not really bracket. */
-    const val MIN_EXPOSURE_SPREAD = 1.5f
     private const val STRIP_ROWS = 32
     private const val OUTPUT_QUALITY = 95
 
     private class Frame(val w: Int, val h: Int, val rgb: FloatArray)
 
     /**
-     * @param jpegs bracket frames, in capture order.
+     * @param jpegs burst frames, in capture order (the app requests five constant-EV frames).
      * @param exposures measured relative exposure per frame (exposure time x ISO), same order.
+     *                  Small AE variations are normalized; equal exposures are fully supported.
      * @param referenceIndex the frame whose geometry all others are aligned to, and which is the base photo.
      * @param cacheDir scratch folder used to write the EXIF orientation into the result.
      * @param stage receives a short name of the step being run, for the progress display.
@@ -51,9 +50,6 @@ object HdrPipeline {
         if (jpegs.size < 2 || jpegs.size != exposures.size) throw HdrException("Not enough frames for HDR")
         if (referenceIndex !in jpegs.indices) throw HdrException("Invalid reference frame")
         if (exposures.any { !it.isFinite() || it <= 0f }) throw HdrException("Exposure data is missing")
-        if (exposures.max() / exposures.min() < MIN_EXPOSURE_SPREAD) {
-            throw HdrException("This device did not change exposure between frames, so HDR cannot be built")
-        }
         fun check() {
             if (cancelled()) throw HdrException("HDR cancelled")
         }

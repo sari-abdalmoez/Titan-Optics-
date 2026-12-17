@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.view.View
 import android.widget.Switch
 import android.widget.TextView
+import android.util.Log
 
 /**
  * Camera settings in dark cards with toggles. Every control writes a preference that the camera reads
@@ -20,6 +21,21 @@ class SettingsActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        try {
+            initializeSettingsScreen()
+        } catch (e: Exception) {
+            Log.e("TitanSettings", "Settings screen initialization failed", e)
+            val message = TextView(this).apply {
+                text = "Settings could not be loaded. Return to the camera and try again.\\n\\n${e.javaClass.simpleName}: ${e.message ?: "unknown error"}"
+                setTextColor(Color.WHITE)
+                textSize = 16f
+                setPadding(32, 48, 32, 32)
+            }
+            setContentView(message)
+        }
+    }
+
+    private fun initializeSettingsScreen() {
         setContentView(R.layout.activity_settings)
         prefs = Prefs(this)
 

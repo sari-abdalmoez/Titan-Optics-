@@ -963,9 +963,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     }
 
     /**
-     * Captures a bracket: one JPEG per exposure-compensation step, in one burst. Auto exposure stays on so the
-     * device applies the compensation; the measured exposure of each frame is recorded from its capture result
-     * and used for the merge, so the bracket never relies on the requested values alone.
+     * Captures a computational burst (five frames are requested by the UI). Exposure compensation remains
+     * constant; AE stays enabled and measured exposure time/ISO are recorded for every frame. This avoids
+     * large bracket differences and lets robust fusion reject moving/inconsistent pixels. The camera's
+     * supported stream speed determines the actual burst duration; this API does not promise 20 fps.
      */
     fun captureHdr(evSteps: IntArray, referenceIndex: Int) {
         bg.post {

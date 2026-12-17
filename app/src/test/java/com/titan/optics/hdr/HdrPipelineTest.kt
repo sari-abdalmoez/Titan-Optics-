@@ -256,4 +256,25 @@ class HdrPipelineTest {
         val s = a.sorted()
         return s[s.size / 2]
     }
+    @Test
+    fun fiveConstantExposureFramesAreAcceptedAndReduceNoise() {
+        val truth = scene()
+        val exposure = 0.18f
+        val rnd = Random(91)
+        val frames = List(5) { capture(truth, exposure, rnd) }
+        val exposures = FloatArray(5) { exposure }
+        val merged = HdrFusion.fuse(frames, exposures, w, h, ghost = true)
+
+        var mergedError = 0.0
+        var singleError = 0.0
+        for (p in 0 until w * h) {
+            val expected = lumaOf(truth, p)
+            val actual = lumaOf(merged.radiance, p)
+            val one = lumaOf(FloatArray(3) { frames[2][p * 3 + it] }.let { it }, 0) / exposure
+            mergedError += abs(actual - expected).toDouble()
+            singleError += abs(one - expected).toDouble()
+        }
+        assertTrue("five-frame equal-exposure stack should reduce average noise", mergedError < singleError)
+    }
+
 }

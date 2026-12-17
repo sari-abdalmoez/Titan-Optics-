@@ -281,9 +281,7 @@ class GlRenderer(
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             drawMainPass(GlMath.displayMatrix(bufW, bufH, viewW, viewH, rotation, mirror))
-            check(EGL14.eglSwapBuffers(this.display, eglSurface)) {
-                "preview eglSwapBuffers failed: 0x${Integer.toHexString(EGL14.eglGetError())}"
-            }
+            EGL14.eglSwapBuffers(this.display, eglSurface)
             framesDrawn++
             drawEncoderFrame(st)
             budget.onFrame((System.nanoTime() - frameStart) / 1_000_000f)
@@ -347,7 +345,7 @@ class GlRenderer(
     private fun failEncoder(reason: String) {
         if (encoderBroken) return
         encoderBroken = true
-        Log.w(GL_PREVIEW_TAG, "GPU encoder failed: $reason")
+        Log.w(PREVIEW_TAG, "GPU encoder failed: $reason")
         encFailure?.invoke(reason)
     }
 
@@ -360,7 +358,7 @@ class GlRenderer(
             try {
                 result = block()
             } catch (e: Exception) {
-                Log.w(GL_PREVIEW_TAG, "GL task failed: ${e.message}")
+                Log.w(PREVIEW_TAG, "GL task failed: ${e.message}")
                 result = false
             } finally {
                 done.countDown()
@@ -431,7 +429,7 @@ class GlRenderer(
     private fun fail(message: String) {
         if (reported) return
         reported = true
-        // Let the fallback call release() and clean up EGL resources.
+        released = true
         onFailure(message)
     }
 
@@ -548,6 +546,3 @@ class GlRenderer(
         """
     }
 }
-
-
-private const val GL_PREVIEW_TAG = "TitanGlRenderer"

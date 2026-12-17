@@ -35,7 +35,6 @@ import android.view.TextureView
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.widget.CheckBox
-import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -65,7 +64,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private lateinit var media: MediaStoreSaver
 
     private lateinit var texture: TextureView
-    private lateinit var previewFrame: FrameLayout
+    private lateinit var previewFrame: AspectFrameLayout
     private lateinit var grid: GridOverlayView
     private lateinit var focusView: FocusView
     private lateinit var flashOverlay: View
@@ -692,7 +691,14 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         timerBtn.setOnClickListener { cycleTimer() }
         ratioBtn.setOnClickListener { toggleRatio() }
         resBtn.setOnClickListener { cycleResolution() }
-        settingsBtn.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
+        settingsBtn.setOnClickListener {
+            try {
+                startActivity(Intent(this, SettingsActivity::class.java))
+            } catch (e: Exception) {
+                Log.e(PREVIEW_TAG, "Could not open camera settings", e)
+                toast("Settings could not be opened: ${e.javaClass.simpleName}")
+            }
+        }
         filterBtn.setOnClickListener { showFilterDialog() }
         modePhoto.setOnClickListener { setMode(Mode.PHOTO) }
         modeVideo.setOnClickListener { setMode(Mode.VIDEO) }
@@ -823,29 +829,27 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
     }
 
-    /** One frame, or a bracket when HDR is on and the camera supports the bracket. */
+    /** Five-frame constant-exposure computational burst for still photos. */
     private fun captureStill() {
         val inf = info ?: return
         if (prefs.hdr && hdrSupported(inf)) {
             hdrRunning = true
             showHdrProgress(0, hdrEvSteps(inf).size)
-            engine.captureHdr(hdrEvSteps(inf), referenceIndex = 1)
+            engine.captureHdr(hdrEvSteps(inf), referenceIndex = 2)
         } else {
             takePhoto()
         }
     }
 
-    /** Bracket steps: -2 EV, 0, +2 EV, converted to this camera's exposure-compensation index. */
-    private fun hdrEvSteps(inf: CamInfo): IntArray {
-        val k = (2f / inf.evStep).roundToInt().coerceAtLeast(1)
-        return intArrayOf((-k).coerceAtLeast(inf.evMin), 0, k.coerceAtMost(inf.evMax))
-    }
+    /**
+     * Five identical, short AE-controlled exposures. This follows the core HDR+ burst principle:
+     * constant exposure makes alignment and robust fusion safer than a wide exposure bracket.
+     * The camera chooses exposure from the live scene; the capture engine records measured time/ISO.
+     */
+    private fun hdrEvSteps(inf: CamInfo): IntArray = IntArray(5) { 0 }
 
-    /** HDR is offered only when the camera can reach both an under- and an over-exposed step. */
-    private fun hdrSupported(inf: CamInfo): Boolean {
-        val steps = hdrEvSteps(inf)
-        return steps[0] < 0 && steps[2] > 0
-    }
+    /** Constant-exposure burst does not require exposure-compensation range. */
+    private fun hdrSupported(inf: CamInfo): Boolean = true
 
     private fun showHdrProgress(done: Int, total: Int) {
         evLabel.text = "HDR $done/$total"
@@ -1456,11 +1460,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     // ---- Engine callbacks: they arrive on background threads, so hop to the UI thread. ----
 
     override fun onCameraError(message: String) {
-        runOnUiThread {
-            running = false
-            showStatus("Camera error: $message")
-            toast(message)
-        }
+        runOnUiThread { toast(message) }
     }
 
     override fun onPhotoSaved(uri: Uri?, actual: Dim?) {
@@ -1795,21 +1795,6 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         } else {
             "1/" + (1e9 / ns).roundToInt() + " s"
         }
-}
-
-
-private fun FrameLayout.setHeightPerWidth(heightPerWidth: Float) {
-    if (!heightPerWidth.isFinite() || heightPerWidth <= 0f) return
-    post {
-        val availableWidth = (parent as? View)?.width ?: width
-        if (availableWidth <= 0) return@post
-        val params = layoutParams ?: return@post
-        val targetHeight = (availableWidth * heightPerWidth).roundToInt().coerceAtLeast(1)
-        if (params.height != targetHeight) {
-            params.height = targetHeight
-            layoutParams = params
-        }
-    }
 }
 
 private const val PREVIEW_TAG = "TitanPreview"
