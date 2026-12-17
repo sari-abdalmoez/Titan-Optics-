@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.text.SpannableString
 import android.text.style.ForegroundColorSpan
@@ -125,6 +126,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private var gl: GlRenderer? = null
     private var glFailed = false
     private var previewSt: SurfaceTexture? = null
+    private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
     private var videoProbing = false
     private var probeToken = 0
     private var orientationListener: OrientationEventListener? = null
@@ -138,6 +140,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         CrashLog.install(this)
+        // Thermal status limits the optional GPU passes. The listener is removed in onDestroy.
+        val thermal = PowerManager.OnThermalStatusChangedListener { status -> gl?.setThermalStatus(status) }
+        thermalListener = thermal
+        getSystemService(PowerManager::class.java)?.addThermalStatusListener(mainExecutor, thermal)
         setContentView(R.layout.activity_main)
         prefs = Prefs(this)
         media = MediaStoreSaver(this)
@@ -221,6 +227,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     override fun onDestroy() {
+        thermalListener?.let { getSystemService(PowerManager::class.java)?.removeThermalStatusListener(it) }
+        thermalListener = null
         super.onDestroy()
         engine.shutdown()
         io.shutdown()
@@ -253,7 +261,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
      * A watchdog switches back if no frame is drawn within 2.5 seconds, so a driver problem cannot blank the screen.
      */
     private fun createPreviewSurface(st: SurfaceTexture): Surface {
-        if (!prefs.gpuPreview || glFailed) {
+        if (!(prefs.gpuPreview || prefs.gpuVideo) || glFailed) {
             engine.ispGrading = true
             engine.gpuPhotos = false
             engine.videoGpu = null
@@ -312,6 +320,9 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         gl?.setGrade(settings.smartLighting, grade)
         engine.photoLevel = settings.smartLighting
         engine.photoGrade = grade
+        val profile = VideoProfile.fromIndex(prefs.videoProfile)
+        engine.videoProfile = profile
+        gl?.setProcessing(profile.temporalStrength, profile.sharpenAmount)
     }
 
     override fun onExposureValue(ev: Float) {
@@ -421,10 +432,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         else texture.surfaceTexture?.setDefaultBufferSize(pd.w, pd.h)
         // The container's height follows the buffer's aspect; without this call it fills the whole screen
         // and the picture is cropped or letterboxed incorrectly.
-        previewFrame.setHeightPerWidth(
-            if (previewRotation(inf) % 180 == 90) pd.h.toFloat() / pd.w
-            else pd.w.toFloat() / pd.h
-        )
+        previewFrame.setHeightPerWidth(pd.w.toFloat() / pd.h)
         configureTransform()
         previewFrame.post { configureTransform() }
         return true
@@ -1771,27 +1779,6 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         } else {
             "1/" + (1e9 / ns).roundToInt() + " s"
         }
-}
-
-
-/** Sizes the preview container using the displayed camera-buffer aspect ratio. */
-private fun View.setHeightPerWidth(widthPerHeight: Float) {
-    if (!widthPerHeight.isFinite() || widthPerHeight <= 0f) return
-
-    val resize = Runnable {
-        val measuredWidth = width
-        val params = layoutParams
-        if (measuredWidth > 0 && params != null) {
-            val targetHeight =
-                (measuredWidth / widthPerHeight).roundToInt().coerceAtLeast(1)
-            if (params.height != targetHeight) {
-                params.height = targetHeight
-                layoutParams = params
-            }
-        }
-    }
-
-    if (width > 0) resize.run() else post(resize)
 }
 
 private const val PREVIEW_TAG = "TitanPreview"

@@ -75,6 +75,16 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("gpuPreview", false)
         set(value) { sp.edit().putBoolean("gpuPreview", value).apply() }
 
+    /** GPU processing for recorded video (temporal denoising, detail, profile). On by default; falls back automatically. */
+    var gpuVideo: Boolean
+        get() = sp.getBoolean("gpuVideo", true)
+        set(value) { sp.edit().putBoolean("gpuVideo", value).apply() }
+
+    /** Index into VideoProfile: 0 = Maximum, 1 = Smart balanced, 2 = Low light, 3 = Pro video. */
+    var videoProfile: Int
+        get() = sp.getInt("videoProfile", 1).coerceIn(0, 3)
+        set(value) { sp.edit().putInt("videoProfile", value.coerceIn(0, 3)).apply() }
+
     /** Smart lighting level: 0 = off, 1 = medium, 2 = strong auto. */
     var smartLighting: Int
         get() = sp.getInt("smartLighting", 0).coerceIn(0, 2)

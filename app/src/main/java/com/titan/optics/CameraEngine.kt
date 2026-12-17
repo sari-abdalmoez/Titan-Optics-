@@ -100,6 +100,21 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     @Volatile var videoGpu: VideoGpuSink? = null
     /** Preview-sized camera input, restored after a GPU recording. Set by the UI. */
     @Volatile var idleInputSize: Dim? = null
+    /** Quality profile: bitrate on both paths, temporal and detail strengths on the GPU path. Set by the UI. */
+    @Volatile var videoProfile: VideoProfile = VideoProfile.SMART_BALANCED
+
+    // Diagnostics: the values the camera actually used, logged when a recording starts.
+    private var lastIso: Int? = null
+    private var lastExposureNs: Long? = null
+    private var lastFrameDurationNs: Long? = null
+    private var lastNoiseMode: Int? = null
+    private var lastEdgeMode: Int? = null
+
+    private fun recordCaptureStats(result: TotalCaptureResult) {
+        lastIso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+        lastExposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+        lastFrameDurationNs = result.get(CaptureResult.SENSOR_FRAME_DURATION)
+    }
     private var gpuRecording = false
     private var gpuFailureReason: String? = null
     /** Why the last recording attempt failed, shown to the user instead of silently changing the size. */
@@ -368,15 +383,24 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
 
         // Avoid camera noise reduction and prefer its highest available edge enhancement for detail.
-        Selection.pickMode(inf.noiseModes, CameraMetadata.NOISE_REDUCTION_MODE_OFF, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
-            ?.let { set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
-        Selection.pickMode(
-            inf.edgeModes,
-            CameraMetadata.EDGE_MODE_HIGH_QUALITY,
-            CameraMetadata.EDGE_MODE_FAST,
-            CameraMetadata.EDGE_MODE_OFF
-        )
-            ?.let { set(CaptureRequest.EDGE_MODE, it) }
+        // Video needs modes that keep the frame rate: FAST first. OFF would remove the camera's own denoising and leave
+        // noisy footage. Photos use HIGH_QUALITY first. Pro video keeps edges untouched: OFF first, then FAST.
+        val nrPref = if (videoish) intArrayOf(CameraMetadata.NOISE_REDUCTION_MODE_FAST, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
+        else intArrayOf(CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY, CameraMetadata.NOISE_REDUCTION_MODE_FAST,
+            CameraMetadata.NOISE_REDUCTION_MODE_OFF)
+        Selection.pickMode(inf.noiseModes, *nrPref)?.let {
+            set(CaptureRequest.NOISE_REDUCTION_MODE, it)
+            lastNoiseMode = it
+        }
+        val edgePref = when {
+            videoish && videoProfile == VideoProfile.PRO_VIDEO -> intArrayOf(CameraMetadata.EDGE_MODE_OFF, CameraMetadata.EDGE_MODE_FAST)
+            videoish -> intArrayOf(CameraMetadata.EDGE_MODE_FAST, CameraMetadata.EDGE_MODE_OFF)
+            else -> intArrayOf(CameraMetadata.EDGE_MODE_HIGH_QUALITY, CameraMetadata.EDGE_MODE_FAST, CameraMetadata.EDGE_MODE_OFF)
+        }
+        Selection.pickMode(inf.edgeModes, *edgePref)?.let {
+            set(CaptureRequest.EDGE_MODE, it)
+            lastEdgeMode = it
+        }
 
         // Tone and colour grading. One curve is shared by red, green and blue, so no channel clips first (the
         // cause of pink edges). Smart lighting is applied before the cinematic curve.
@@ -493,6 +517,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             result: TotalCaptureResult
         ) {
             result.get(CaptureResult.SCALER_CROP_REGION)?.let { lastCrop = Rect(it) }
+            recordCaptureStats(result)
             if (cfg.smartLighting == SmartLighting.STRONG_AUTO) trackExposureValue(result)
         }
     }
@@ -667,6 +692,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         recording = true
         var attemptFinished = false
 
+        Log.i(PROBE_TAG, "recording ${size.w}x${size.h}@${attempt.fps} profile=${videoProfile.name} " +
+            "iso=$lastIso exposureNs=$lastExposureNs frameDurationNs=$lastFrameDurationNs " +
+            "noiseMode=$lastNoiseMode edgeMode=$lastEdgeMode")
+
         // GPU path only when the camera can output this exact size to the GL input. Otherwise the standard path is
         // used and the UI is told so; the GPU is never claimed for a recording it did not process.
         gpuRecording = false
@@ -749,7 +778,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             }
             rec.setVideoSize(size.w, size.h)
             rec.setVideoFrameRate(fps)
-            rec.setVideoEncodingBitRate(Selection.bitrate(size, fps))
+            rec.setVideoEncodingBitRate(videoProfile.bitrate(Selection.bitrate(size, fps)))
             rec.setOrientationHint(mediaOrientation(inf))
             rec.setOutputFile(pfd.fileDescriptor)
             rec.setOnErrorListener { _, _, _ -> bg.post { finishRecording(restart = true) } }
@@ -994,7 +1023,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             rec.setVideoEncoder(if (hevc) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264)
             rec.setVideoSize(size.w, size.h)
             rec.setVideoFrameRate(fps)
-            rec.setVideoEncodingBitRate(Selection.bitrate(size, fps))
+            rec.setVideoEncodingBitRate(videoProfile.bitrate(Selection.bitrate(size, fps)))
             rec.setOutputFile(file.absolutePath)
             rec.prepare()
         } catch (e: Exception) {

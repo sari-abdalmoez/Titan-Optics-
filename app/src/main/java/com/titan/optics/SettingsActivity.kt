@@ -16,6 +16,7 @@ class SettingsActivity : Activity() {
 
     private lateinit var prefs: Prefs
     private lateinit var segments: List<TextView>
+    private lateinit var profileSegments: List<TextView>
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -33,6 +34,16 @@ class SettingsActivity : Activity() {
         }
         paintSegments()
 
+        profileSegments = listOf(R.id.seg_vq_max, R.id.seg_vq_smart, R.id.seg_vq_low, R.id.seg_vq_pro)
+            .map { findViewById<TextView>(it) }
+        profileSegments.forEachIndexed { index, tv ->
+            tv.setOnClickListener {
+                prefs.videoProfile = index
+                paintGroup(profileSegments, prefs.videoProfile)
+            }
+        }
+        paintGroup(profileSegments, prefs.videoProfile)
+
         showCrashLog()
         findViewById<View>(R.id.crash_clear).setOnClickListener {
             CrashLog.clear(this)
@@ -40,6 +51,7 @@ class SettingsActivity : Activity() {
         }
 
         bindSwitch(R.id.sw_gpu, prefs.gpuPreview) { prefs.gpuPreview = it }
+        bindSwitch(R.id.sw_gpu_video, prefs.gpuVideo) { prefs.gpuVideo = it }
         bindSwitch(R.id.sw_grid, prefs.grid) { prefs.grid = it }
         bindSwitch(R.id.sw_ois, prefs.ois) { prefs.ois = it }
         bindSwitch(R.id.sw_eis, prefs.eis) { prefs.eis = it }
@@ -58,10 +70,11 @@ class SettingsActivity : Activity() {
     }
 
     /** Selected level is shown in yellow on a raised pill; the others stay grey. */
-    private fun paintSegments() {
-        val selected = prefs.smartLighting
+    private fun paintSegments() = paintGroup(segments, prefs.smartLighting)
+
+    private fun paintGroup(group: List<TextView>, selected: Int) {
         val radius = 12f * resources.displayMetrics.density
-        segments.forEachIndexed { index, tv ->
+        group.forEachIndexed { index, tv ->
             val on = index == selected
             tv.setTextColor(if (on) Color.parseColor("#FFD60A") else Color.parseColor("#D1D1D6"))
             tv.background = GradientDrawable().apply {
