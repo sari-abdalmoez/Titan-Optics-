@@ -32,8 +32,8 @@ import kotlin.math.min
  */
 object TitanAiSceneAnalyzer {
     private const val TAG = "TitanAiScene"
-    const val MASK_W = 64
-    const val MASK_H = 48
+    const val MASK_W = 128
+    const val MASK_H = 96
     private const val MIDRANGE_ANALYSIS_EDGE = 720
     private const val HIGHEND_ANALYSIS_EDGE = 1080
     private const val TASK_TIMEOUT_MS = 1_500L
@@ -44,6 +44,7 @@ object TitanAiSceneAnalyzer {
 
     data class Result(
         val faceMask: Bitmap,
+        val hairMask: Bitmap,
         val personMask: Bitmap,
         val scene: Scene,
         val faceCount: Int,
@@ -134,10 +135,13 @@ object TitanAiSceneAnalyzer {
                 ?.let { runCatching { it.result }.getOrNull() }
 
             val faceMask = buildFaceMask(rotation, analysisWidth, analysisHeight, faces)
+            // Hair protection covers the upper/side halo around detected faces. It is intersected
+            // with the person foreground mask in the photo shader, avoiding protection of background.
+            val hairMask = buildHairMask(rotation, analysisWidth, analysisHeight, faces)
             val personMask = buildPersonMask(rotation, segmentation)
             val names = labels.map { it.text.lowercase(Locale.ROOT) }
             val scene = classifyScene(names, faces.size)
-            return Result(faceMask, personMask, scene, faces.size, names)
+            return Result(faceMask, hairMask, personMask, scene, faces.size, names)
         } catch (e: OutOfMemoryError) {
             Log.w(TAG, "AI scene analysis skipped by memory pressure")
             return null
@@ -198,6 +202,51 @@ object TitanAiSceneAnalyzer {
                 val distance = kotlin.math.sqrt(nx * nx + ny * ny)
                 val soft = 1f - smoothStep(0.86f, 1.12f, distance)
                 alpha = max(alpha, soft)
+            }
+            val a = (alpha * 255f).toInt().coerceIn(0, 255)
+            pixels[y * MASK_W + x] = Color.argb(a, a, a, a)
+        }
+        return grayMask(pixels)
+    }
+
+    /**
+     * Soft hair-region prior around the upper and lateral face boundary. ML Kit face boxes do not
+     * provide a hair matte, so this conservative prior is combined with the person mask below;
+     * it protects likely hair pixels without claiming strand-level hair segmentation.
+     */
+    private fun buildHairMask(
+        rotation: Int,
+        uprightW: Int,
+        uprightH: Int,
+        faces: List<Face>
+    ): Bitmap {
+        val boxes = faces.mapNotNull { face ->
+            val b = RectF(face.boundingBox)
+            if (b.width() < 2f || b.height() < 2f) null else RectF(
+                (b.left / uprightW).coerceIn(0f, 1f),
+                (b.top / uprightH).coerceIn(0f, 1f),
+                (b.right / uprightW).coerceIn(0f, 1f),
+                (b.bottom / uprightH).coerceIn(0f, 1f)
+            )
+        }
+        val pixels = IntArray(MASK_W * MASK_H)
+        if (boxes.isEmpty()) return grayMask(pixels)
+        for (y in 0 until MASK_H) for (x in 0 until MASK_W) {
+            val (u, v) = rawToUpright((x + 0.5f) / MASK_W, (y + 0.5f) / MASK_H, rotation)
+            var alpha = 0f
+            for (box in boxes) {
+                val cx = (box.left + box.right) * 0.5f
+                val rx = max(box.width() * 0.82f, 1e-4f)
+                val top = box.top - box.height() * 0.52f
+                val bottom = box.top + box.height() * 0.12f
+                if (v <= bottom && v >= top) {
+                    val cy = (top + bottom) * 0.5f
+                    val ry = max((bottom - top) * 0.5f, 1e-4f)
+                    val nx = (u - cx) / rx
+                    val ny = (v - cy) / ry
+                    val distance = kotlin.math.sqrt(nx * nx + ny * ny)
+                    alpha = max(alpha, 1f - smoothStep(0.78f, 1.18f, distance))
+                }
             }
             val a = (alpha * 255f).toInt().coerceIn(0, 255)
             pixels[y * MASK_W + x] = Color.argb(a, a, a, a)

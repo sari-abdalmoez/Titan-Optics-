@@ -1,0 +1,10 @@
+NAFNet-SIDD width32 LiteRT FP16 model
+Asset: nafnet_sidd_width32_fp16.tflite
+Source: https://huggingface.co/litert-community/NAFNet-SIDD-width32-LiteRT
+License: MIT (verify upstream license before redistribution outside this project)
+Size: 62,454,048 bytes
+SHA-256: f8fbaa422411683c53e802cf7cc7cf9be0a0de00886ad4af057232e26b172a0c
+Input/output contract: RGB float [0,1], NCHW, fixed 1x3x256x256
+Runtime: LiteRT CompiledModel GPU accelerator only
+Task: SIDD image denoising; not super-resolution, deblurring, or general low-light relighting.
+The app loads this bundled asset locally and does not download weights at runtime.

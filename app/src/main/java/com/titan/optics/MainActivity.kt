@@ -125,6 +125,21 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private var gl: GlRenderer? = null
     private var glFailed = false
     private var previewSt: SurfaceTexture? = null
+    private var lastPreviewFrameMs = 0L
+    private var previewFallbackTried = false
+    private var previewSizeOverride: Dim? = null
+    private val previewWatchdog = Runnable {
+        if (!running || !texture.isAvailable || isFinishing || isDestroyed) return@Runnable
+        val age = if (lastPreviewFrameMs == 0L) Long.MAX_VALUE
+            else SystemClock.elapsedRealtime() - lastPreviewFrameMs
+        if (age > PREVIEW_FRAME_TIMEOUT_MS) {
+            if (!previewFallbackTried) retryPreviewAtSafeSize()
+            else {
+                Log.e(PREVIEW_TAG, "Camera session is active but TextureView received no frames")
+                showStatus("Camera opened but no preview frames arrived. Tap here to retry.")
+            }
+        }
+    }
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
     private var videoProbing = false
     private var probeToken = 0
@@ -212,7 +227,12 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             showPermissionPrompt()
             return
         }
-        if (texture.isAvailable) startCamera()
+        if (texture.isAvailable) {
+            previewFallbackTried = false
+            previewSizeOverride = null
+            lastPreviewFrameMs = 0L
+            startCamera()
+        }
     }
 
     override fun onPause() {
@@ -221,7 +241,9 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         probeToken++          // a video test interrupted by leaving the app must not record false failures
         cancelCountdown()
         ui.removeCallbacks(tick)
+        ui.removeCallbacks(previewWatchdog)
         running = false
+        lastPreviewFrameMs = 0L
         engine.stop()
     }
 
@@ -236,7 +258,32 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private val textureListener = object : TextureView.SurfaceTextureListener {
         override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
             previewSt = st
-            surface = createPreviewSurface(st)
+            previewFallbackTried = false
+            previewSizeOverride = null
+            lastPreviewFrameMs = 0L
+            // Configure a camera-advertised buffer size BEFORE wrapping the SurfaceTexture in a Surface.
+            // Several vendor camera HALs silently produce a black/invalid stream when the default 640x480
+            // buffer is wrapped first and resized only afterwards.
+            try {
+                val mgr = getSystemService(CameraManager::class.java)
+                if (cameras.isEmpty()) cameras = CameraCapabilities.list(mgr)
+                val cam = (if (preferBack) CameraCapabilities.pickBack(cameras) else CameraCapabilities.pickFront(cameras))
+                    ?: CameraCapabilities.pickBack(cameras)
+                val wantedRatio = Selection.photoRatio(ratio169)
+                val initial = cam?.let { Selection.previewSize(it.previewSizes, wantedRatio) }
+                if (initial != null) st.setDefaultBufferSize(initial.w, initial.h)
+                else st.setDefaultBufferSize(1280, 720)
+            } catch (e: Exception) {
+                Log.e(PREVIEW_TAG, "Could not configure preview buffer", e)
+                st.setDefaultBufferSize(1280, 720)
+            }
+            // Start with the direct TextureView path. Optional GL preview can be enabled later only after
+            // a real frame has been observed; persisted settings must never black-screen app startup.
+            gl = null
+            engine.ispGrading = true
+            engine.gpuPhotos = true
+            engine.videoGpu = null
+            surface = Surface(st)
             if (cameraGranted()) startCamera()
         }
 
@@ -245,6 +292,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
 
         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+            ui.removeCallbacks(previewWatchdog)
+            lastPreviewFrameMs = 0L
             running = false
             val old = surface
             surface = null
@@ -252,7 +301,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             return true
         }
 
-        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+            lastPreviewFrameMs = SystemClock.elapsedRealtime()
+            // A real TextureView update proves the camera stream reached the display surface.
+            if (statusText.visibility == View.VISIBLE && running) hideStatus()
+        }
     }
 
     /**
@@ -260,7 +313,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
      * A watchdog switches back if no frame is drawn within 2.5 seconds, so a driver problem cannot blank the screen.
      */
     private fun createPreviewSurface(st: SurfaceTexture): Surface {
-        if (!(prefs.gpuPreview || prefs.gpuVideo) || glFailed) {
+        // Kept for explicit opt-in experiments; normal startup always uses the direct TextureView path.
+        if (!prefs.gpuPreview || glFailed) {
             engine.ispGrading = true
             engine.gpuPhotos = true
             engine.videoGpu = null
@@ -411,11 +465,57 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             return
         }
         running = true
+        lastPreviewFrameMs = 0L
+        ui.removeCallbacks(previewWatchdog)
         engine.start(cam, surf, settings)
+        ui.postDelayed(previewWatchdog, PREVIEW_FRAME_TIMEOUT_MS)
         pushGrade()
         updateAllUi()
         if (!cam.manualPostProcessing && prefs.filter != CinematicFilter.ORIGINAL) {
             toast("Cinematic filters are not supported by this camera")
+        }
+    }
+
+    /**
+     * Some camera HALs accept a preview session but fail to deliver TextureView buffers at the
+     * selected size. Retry once with another size reported by that camera. Manual retry restores
+     * the normal selector, preventing a bad fallback from becoming a permanent preference.
+     */
+    private fun retryPreviewAtSafeSize() {
+        if (previewFallbackTried || !running) return
+        val cam = info ?: return
+        val st = previewSt ?: return
+        val oldSurface = surface ?: return
+        val current = previewDim
+        val fallback = cam.previewSizes.asSequence()
+            .filter { it != current && abs(it.ratio - current.ratio) < 0.035 }
+            .minByOrNull { kotlin.math.abs(it.area - 1280L * 720L) }
+            ?: cam.previewSizes.asSequence()
+                .filter { it != current }
+                .minByOrNull { it.area }
+        if (fallback == null) {
+            previewFallbackTried = true
+            showStatus("Camera opened but no preview stream was received. Tap here to retry.")
+            return
+        }
+        previewFallbackTried = true
+        previewSizeOverride = fallback
+        running = false
+        ui.removeCallbacks(previewWatchdog)
+        showStatus("Restarting camera preview at ${fallback.w}×${fallback.h}…")
+        Log.w(PREVIEW_TAG, "No preview buffers received; retrying at ${fallback.w}x${fallback.h}")
+        engine.stop {
+            ui.post {
+                oldSurface.release()
+                try {
+                    st.setDefaultBufferSize(fallback.w, fallback.h)
+                    surface = Surface(st)
+                    startCamera()
+                } catch (e: Exception) {
+                    Log.e(PREVIEW_TAG, "Safe-size preview retry failed", e)
+                    showStatus("Preview restart failed: ${e.message ?: e.javaClass.simpleName}. Tap to retry.")
+                }
+            }
         }
     }
 
@@ -429,7 +529,9 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         } else {
             Selection.photoRatio(ratio169)
         }
-        val pd = Selection.previewSize(inf.previewSizes, ratio) ?: return false
+        val pd = previewSizeOverride?.takeIf { it in inf.previewSizes }
+            ?: Selection.previewSize(inf.previewSizes, ratio)
+            ?: return false
         previewDim = pd
         engine.idleInputSize = pd
         val renderer = gl
@@ -711,7 +813,18 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         proWhiteBalance.setOnClickListener { selectProParam(ProParam.WHITE_BALANCE) }
         proChip.setOnClickListener { enterPro() }
         pauseBtn.setOnClickListener { togglePause() }
-        statusText.setOnClickListener { if (!cameraGranted()) requestPermissions() }
+        statusText.setOnClickListener {
+            if (!cameraGranted()) requestPermissions()
+            else if (texture.isAvailable && surface != null) {
+                running = false
+                previewFallbackTried = false
+                previewSizeOverride = null
+                lastPreviewFrameMs = 0L
+                ui.removeCallbacks(previewWatchdog)
+                hideStatus()
+                startCamera()
+            }
+        }
     }
 
     /** Pinch zooms, a single tap focuses, and a vertical drag changes exposure compensation. */
@@ -862,7 +975,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private fun toggleHdr() {
         prefs.hdr = !prefs.hdr
-        toast(if (prefs.hdr) "HDR on: three exposures are merged" else "HDR off")
+        toast(if (prefs.hdr) "HDR on: five-frame computational burst" else "HDR off")
     }
 
     private fun takePhoto() {
@@ -1408,6 +1521,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val other = if (preferBack) CameraCapabilities.pickFront(cameras) else CameraCapabilities.pickBack(cameras)
         if (other == null) return
         running = false
+        ui.removeCallbacks(previewWatchdog)
+        previewFallbackTried = false
+        previewSizeOverride = null
+        lastPreviewFrameMs = 0L
         preferBack = !preferBack
         engine.stop { ui.post { startCamera() } }
     }
@@ -1460,7 +1577,12 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     // ---- Engine callbacks: they arrive on background threads, so hop to the UI thread. ----
 
     override fun onCameraError(message: String) {
-        runOnUiThread { toast(message) }
+        runOnUiThread {
+            running = false
+            Log.e(PREVIEW_TAG, "Camera pipeline error: $message")
+            showStatus("Camera could not start: $message\nTap here to retry")
+            toast(message)
+        }
     }
 
     override fun onPhotoSaved(uri: Uri?, actual: Dim?) {
@@ -1798,3 +1920,4 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 }
 
 private const val PREVIEW_TAG = "TitanPreview"
+private const val PREVIEW_FRAME_TIMEOUT_MS = 4_500L

@@ -143,6 +143,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     /** Opens [cam] on [surface] with the given settings. */
     fun start(cam: CamInfo, surface: Surface, settings: CaptureSettings) {
         bg.post {
+            // A retry after a failed/partially configured session must close the old device first.
+            // Otherwise CameraDevice.onOpened may reject the new instance because device is still non-null.
+            closeCamera()
             info = cam
             this.surface = surface
             cfg = clamp(cam, settings)
@@ -643,7 +646,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         val processingGrade = if (ispAlreadyApplied) GradeParams.NONE else photoGrade
         io.execute {
             // GPU processing returns null on any failure; the original JPEG is then saved unchanged.
-            val output = if (gpuPhotos) GlPhotoProcessor.process(bytes, processingLevel, processingGrade, app.cacheDir) ?: bytes
+            val output = if (gpuPhotos) GlPhotoProcessor.process(app, bytes, processingLevel, processingGrade, app.cacheDir) ?: bytes
             else bytes
             val uri = media.savePhoto(output)
             val actual = uri?.let { media.probeImage(it) }
@@ -1254,7 +1257,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                     cancelled = { hdrCancel }
                 )
                 val enhanced = if (gpuPhotos) {
-                    GlPhotoProcessor.process(bytes, SmartLighting.OFF, GradeParams.NONE, app.cacheDir) ?: bytes
+                    GlPhotoProcessor.process(app, bytes, SmartLighting.OFF, GradeParams.NONE, app.cacheDir) ?: bytes
                 } else bytes
                 val uri = media.savePhoto(enhanced)
                 listener.onHdrDone(uri, if (uri == null) "HDR photo could not be saved" else null)

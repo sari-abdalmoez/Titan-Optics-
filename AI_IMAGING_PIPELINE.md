@@ -1,28 +1,31 @@
 # Titan Optics AI imaging pipeline
 
-## Automatic flow
-1. Capture the image through Camera2 and preserve its original JPEG.
-2. Decode a bounded working copy only after checking dimensions and heap budget.
-3. Run a small, offline ML Kit analysis proxy:
-   - accurate face detection;
-   - bundled default image labels (global labels);
-   - single-image person segmentation on higher-resource devices only.
-4. Use the AI hints as conservative controls, not as synthetic replacement pixels:
-   - protect face texture against excessive denoising;
-   - slightly lift detected face/person shadows;
-   - adjust denoise/detail strengths from the global scene class.
-5. Run full-resolution spatial processing on OpenGL ES: edge-aware bilateral smoothing, gradient-gated detail recovery and Smart Lighting.
-6. Save the result. Any optional-stage failure returns the original capture.
+## Still-photo flow
+1. Capture with Camera2 and retain the original JPEG as the lossless fallback if an optional processing step fails.
+2. Check dimensions and heap headroom before decoding a working bitmap.
+3. Run bundled/local ML Kit analysis on a scaled proxy: face boxes, global scene labels, and single-image person foreground segmentation on sufficiently capable devices.
+4. Build a soft face-protection mask and a conservative upper/side hair-region prior from face boxes. The hair prior is not a strand-accurate hair matte; it is combined with local image content and is only used to reduce over-smoothing.
+5. Use person/background segmentation plus scene labels (portrait, architecture, vegetation, landscape, general) to guide restrained local treatment. This is foreground/background segmentation and scene classification, not full multi-class semantic segmentation of every object.
+6. For dark still photos only, run the bundled NAFNet-SIDD width32 LiteRT GPU model when the device has sufficient memory/CPU/GPU support. It uses independent 256x256 spatial tiles with overlap blending and retains more of the captured pixels in face/hair regions. There is no CPU fallback for this GPU-specific graph.
+6. Apply the existing full-resolution OpenGL ES spatial pass: edge-aware smoothing, gradient-gated local detail, Smart Lighting and the selected grade.
+7. Save the processed image, or the original JPEG when any optional stage fails.
+
+### NAFNet asset status
+The 62.45 MB FP16 model is bundled at `app/src/main/assets/nafnet_sidd_width32_fp16.tflite`. Its SHA-256 was verified against the published file fingerprint: `f8fbaa422411683c53e802cf7cc7cf9be0a0de00886ad4af057232e26b172a0c`. The asset manifest records source, license, tensor contract and task. The app loads it locally; no runtime download is used.
+
+NAFNet-SIDD is a denoising model, not a super-resolution, deblurring or general low-light relighting model. No unvalidated SR/low-light weights are included. A separate model should be selected only after verifying its actual task, Android graph compatibility, weight license, device performance and output quality.
+
+## HDR stills
+- The HDR button requests five JPEG stills using a constant zero-EV compensation, records each frame's measured exposure time and ISO, aligns frames at reduced working resolution, rejects inconsistent/moving samples, fuses radiance and applies an exposure-anchored tone map to the reference JPEG.
+- This is a computational JPEG burst, not Google's proprietary HDR+ pipeline and not RAW Bayer fusion. Alignment is translation-based; large rotations, parallax and independently moving subjects remain limitations.
+- RAW is not enabled by default. Raw sensor data is not inherently noisier; it simply exposes the sensor noise before the camera ISP's denoising. It can be used internally and exported as JPEG/HEIF, but requires more memory and device support.
 
 ## Video rule
-The video pipeline is intentionally spatial-only. It never stores or samples a previous frame and does not perform temporal denoising, optical flow, motion-compensated fusion, interpolation or frame blending. ML Kit image analysis is not invoked in the video path.
+The video path is spatial-only. It never stores or samples a previous frame and does not perform temporal denoising, optical flow, motion-compensated fusion, interpolation or frame blending. NAFNet and ML Kit still-photo analysis are not in the video path.
 
 ## Device adaptation
-- Face detection and global image labels are available as bundled models.
-- Person segmentation is gated by heap and CPU characteristics; it is skipped on lower-resource phones.
-- Histogram work uses at most four CPU workers and reserves one logical CPU where possible.
-- Video spatial effects are reduced or disabled when frame processing time or Android thermal status exceeds the budget.
-- Large/unsupported or memory-heavy photos are retained unprocessed rather than risking a lost capture.
-
-## Scope honesty
-The package includes offline AI scene understanding, not neural image restoration. It does not ship NAFNet, a neural super-resolution model, a neural deblurring model, or a neural low-light enhancement model. Those require compatible trained model weights, preprocessing/postprocessing, device validation and licensing review; merely adding a LiteRT dependency without the matching validated model would not make them functional.
+- Face, hair-region prior and scene analysis work on a small proxy, never the full-resolution raster.
+- Person/background segmentation and NAFNet are gated by heap/CPU/resource checks; NAFNet is additionally GPU-only and skips on unsupported devices.
+- Histogram work uses a bounded CPU pool (up to four workers, reserving one logical CPU where possible).
+- Video spatial effects reduce or stop when frame time or Android thermal status exceeds the budget.
+- Large/unsupported or memory-heavy photos are kept as the original rather than risking a lost capture.
