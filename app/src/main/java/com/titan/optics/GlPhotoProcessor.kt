@@ -172,8 +172,11 @@ object GlPhotoProcessor {
                             context, sourceTile, tileFace, tileHair
                         ) else null
                         val renderSource = restored ?: sourceTile
+                        val baseTile = tileBase ?: requireNotNull(sourceTile) {
+                            "Source tile unavailable at $x,$y"
+                        }
                         val draw = GlOffscreen(renderSource.width, renderSource.height).use { gl ->
-                            gl.draw(renderSource, tileBase, tileFace, tileHair, tilePerson, tone, grade, tuning)
+                            gl.draw(renderSource, baseTile, tileFace, tileHair, tilePerson, tone, grade, tuning)
                         }
 
                         // Only the core is copied. The 24px context border lets the spatial filter
