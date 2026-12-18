@@ -175,7 +175,12 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         previewFrame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> configureTransform() }
         orientationListener = object : OrientationEventListener(this) {
             override fun onOrientationChanged(degrees: Int) {
-                if (degrees != ORIENTATION_UNKNOWN) engine.setDeviceRotation(degrees)
+                if (degrees != ORIENTATION_UNKNOWN) {
+                    engine.setDeviceRotation(degrees)
+                    // Recalculate the live view transform as soon as the device turns;
+                    // do not wait for a layout callback that some devices never issue.
+                    configureTransform()
+                }
             }
         }
         refreshThumb()
@@ -236,24 +241,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             previewFallbackTried = false
             previewSizeOverride = null
             lastPreviewFrameMs = 0L
-            val st = texture.surfaceTexture
-            val shouldUseGpu = prefs.gpuPreview && !glFailed
-            if (st != null && shouldUseGpu != (gl != null)) {
-                // The GPU preview preference is applied on return from Settings without requiring a process restart.
-                val previousGl = gl
-                val previousSurface = surface
-                gl = null
-                surface = null
-                engine.stop {
-                    ui.post {
-                        if (previousGl != null) previousGl.release() else previousSurface?.release()
-                        surface = createPreviewSurface(st)
-                        startCamera()
-                    }
-                }
-            } else {
-                startCamera()
-            }
+            startCamera()
         }
     }
 
@@ -301,9 +289,13 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 Log.e(PREVIEW_TAG, "Could not configure preview buffer", e)
                 st.setDefaultBufferSize(1280, 720)
             }
-            // Keep direct TextureView as the default for startup reliability. When the user explicitly
-            // enables GPU preview, createPreviewSurface installs the GL renderer with a watchdog fallback.
+            // Respect the GPU-preview switch. The direct TextureView path remains the safe default;
+            // when GL is explicitly enabled, its first-frame watchdog falls back to TextureView on failure.
+            gl?.release()
             gl = null
+            engine.ispGrading = true
+            engine.gpuPhotos = true
+            engine.videoGpu = null
             surface = createPreviewSurface(st)
             if (cameraGranted()) startCamera()
         }
@@ -320,11 +312,13 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             lastPreviewFrameMs = 0L
             running = false
             val old = surface
-            val oldGl = gl
+            val oldRenderer = gl
             surface = null
             gl = null
+            engine.videoGpu = null
             engine.stop {
-                if (oldGl != null) oldGl.release() else old?.release()
+                old?.release()
+                oldRenderer?.release()
             }
             return true
         }
@@ -342,7 +336,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
      * A watchdog switches back if no frame is drawn within 2.5 seconds, so a driver problem cannot blank the screen.
      */
     private fun createPreviewSurface(st: SurfaceTexture): Surface {
-        // The preference is opt-in; the default direct path avoids depending on vendor EGL drivers at startup.
+        // GPU is opt-in because some vendor drivers fail EGL surface creation; the watchdog
+        // returns to the direct TextureView path without leaving a permanently black preview.
         if (!prefs.gpuPreview || glFailed) {
             engine.ispGrading = true
             engine.gpuPhotos = true
@@ -1683,6 +1678,15 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             running = false
             Log.e(PREVIEW_TAG, "Camera pipeline error: $message")
             showStatus("Camera could not start: $message\nTap here to retry")
+            toast(message)
+        }
+    }
+
+    override fun onPhotoCaptureError(message: String) {
+        runOnUiThread {
+            // A still-photo failure must not set running=false or replace a working preview
+            // with the camera-start retry overlay.
+            Log.w(PREVIEW_TAG, "Still photo request: $message")
             toast(message)
         }
     }

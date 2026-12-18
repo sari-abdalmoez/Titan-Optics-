@@ -35,8 +35,6 @@ class FrameBudget(private val targetMs: Float = 1000f / 30f) {
 
     private fun recompute() {
         val average = if (count == 0) 0f else window.take(count).average().toFloat()
-        // Degrade optional shader strength gradually instead of abruptly disabling all processing.
-        // The base camera/encoder path remains untouched, so frame delivery takes priority under load.
         val load = when {
             average > targetMs * 1.6f -> 0f
             average > targetMs * 1.15f -> 0.5f

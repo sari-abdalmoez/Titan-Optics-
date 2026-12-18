@@ -69,15 +69,18 @@ class GlRenderer(
     private var encFailure: ((String) -> Unit)? = null
     @Volatile private var encoderBroken = false
 
+    // Smart Lighting state, GL thread only. Each target is derived from the current frame's base layer.
+    private val baseReadback = ByteBuffer.allocateDirect(BASE_W * BASE_H * 4).order(ByteOrder.nativeOrder())
+    @Volatile private var adaptiveTone = ToneParams(0f, 0f, 1f, 0f)
+
     // Spatial-only video enhancement. No previous-frame storage, sampling, blending or motion compensation exists.
     @Volatile private var sharpenAmount = 0f
     @Volatile private var spatialDenoise = 0f
-    @Volatile private var faceRect = floatArrayOf(0f, 0f, 0f, 0f)
-    @Volatile private var faceRegionEnabled = false
-    @Volatile private var faceGeometry = floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f)
-    @Volatile private var faceGeometryEnabled = false
-    @Volatile private var ispSmartToneApplied = false
-    @Volatile private var ispColorGradeApplied = false
+    @Volatile private var faceLeft = 0f
+    @Volatile private var faceTop = 0f
+    @Volatile private var faceRight = 0f
+    @Volatile private var faceBottom = 0f
+    @Volatile private var faceEnabled = false
     private val budget = FrameBudget()
 
     // GL state, touched only on the GL thread.
@@ -229,6 +232,22 @@ class GlRenderer(
         }
     }
 
+    /**
+     * Reads the 64x48 base layer (still bound to the framebuffer) and derives the tone target from its luminance
+     * histogram. The base holds local averages, so clipping is measured on those averages; it is a conservative estimate.
+     */
+    private fun readBaseAndAnalyse() {
+        baseReadback.clear()
+        GLES20.glReadPixels(0, 0, BASE_W, BASE_H, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, baseReadback)
+        val hist = IntArray(256)
+        for (i in 0 until BASE_W * BASE_H) {
+            hist[baseReadback.get(i * 4).toInt() and 0xFF]++
+        }
+        val target = SmartLightingAnalyzer.target(SmartLightingAnalyzer.stats(hist), smartLevel)
+        // Use only the currently sampled frame's statistics. No previous-frame tone smoothing/history.
+        adaptiveTone = target
+    }
+
     private fun clampedFilter(target: Int) {
         GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
@@ -257,6 +276,7 @@ class GlRenderer(
             GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(progBase, "uDisplay"), 1, false, identity, 0)
             GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(progBase, "uSt"), 1, false, stMatrix, 0)
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            if (smartLevel != SmartLighting.OFF) readBaseAndAnalyse()
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
 
             // Pass 2: the frame on screen. The encoder, if attached, gets the same frame afterwards.
@@ -279,23 +299,17 @@ class GlRenderer(
         spatialDenoise = denoise.coerceIn(0f, 1f)
     }
 
+    /** Small shadow lift inside the current HAL face box; no face pixels are temporally blended. */
     override fun setFaceRegion(left: Float, top: Float, right: Float, bottom: Float, enabled: Boolean) {
-        faceRect = floatArrayOf(left.coerceIn(0f, 1f), top.coerceIn(0f, 1f), right.coerceIn(0f, 1f), bottom.coerceIn(0f, 1f))
-        faceRegionEnabled = enabled && right > left && bottom > top
-    }
-
-    override fun setFaceGeometry(leftEyeX: Float, leftEyeY: Float, rightEyeX: Float, rightEyeY: Float, mouthX: Float, mouthY: Float, enabled: Boolean) {
-        faceGeometry = floatArrayOf(
-            leftEyeX.coerceIn(0f, 1f), leftEyeY.coerceIn(0f, 1f),
-            rightEyeX.coerceIn(0f, 1f), rightEyeY.coerceIn(0f, 1f),
-            mouthX.coerceIn(0f, 1f), mouthY.coerceIn(0f, 1f)
-        )
-        faceGeometryEnabled = enabled
-    }
-
-    override fun setIspPostProcessing(smartToneApplied: Boolean, colorGradeApplied: Boolean) {
-        ispSmartToneApplied = smartToneApplied
-        ispColorGradeApplied = colorGradeApplied
+        val l = left.coerceIn(0f, 1f)
+        val t = top.coerceIn(0f, 1f)
+        val r = right.coerceIn(0f, 1f)
+        val b = bottom.coerceIn(0f, 1f)
+        faceLeft = l
+        faceTop = t
+        faceRight = r
+        faceBottom = b
+        faceEnabled = enabled && r > l && b > t
     }
 
     /** The grade pass, shared by the preview and the encoder so both show the same picture. */
@@ -308,24 +322,18 @@ class GlRenderer(
         GLES20.glUniform1i(GLES20.glGetUniformLocation(progMain, "uBase"), 1)
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(progMain, "uDisplay"), 1, false, matrix, 0)
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(progMain, "uSt"), 1, false, stMatrix, 0)
-        val tone = if (ispSmartToneApplied) ToneParams(0f, 0f, 1f, 0f)
-            else SmartLightingAnalyzer.targetFromExposure(smartLevel, ev)
+        val tone = if (smartLevel == SmartLighting.OFF) ToneParams(0f, 0f, 1f, 0f) else adaptiveTone
         GLES20.glUniform4f(GLES20.glGetUniformLocation(progMain, "uTone"), tone.lift, tone.highlight, tone.knee, tone.strength)
         val g = grade
         GLES20.glUniform3f(GLES20.glGetUniformLocation(progMain, "uGain"), g.gains[0], g.gains[1], g.gains[2])
         GLES20.glUniform2f(GLES20.glGetUniformLocation(progMain, "uContrastLift"), g.contrast, g.lift)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uFilterOn"), if (g.filterActive && !ispColorGradeApplied) 1f else 0f)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uFilterOn"), if (g.filterActive) 1f else 0f)
         val scale = budget.scale()
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uSharp"), sharpenAmount * scale)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uDenoise"), spatialDenoise * scale)
         GLES20.glUniform2f(GLES20.glGetUniformLocation(progMain, "uTexel"), 1f / maxOf(bufW, 1), 1f / maxOf(bufH, 1))
-        val fr = faceRect
-        GLES20.glUniform4f(GLES20.glGetUniformLocation(progMain, "uFaceRect"), fr[0], fr[1], fr[2], fr[3])
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uFaceOn"), if (faceRegionEnabled) 1f else 0f)
-        val fg = faceGeometry
-        GLES20.glUniform4f(GLES20.glGetUniformLocation(progMain, "uFaceEyes"), fg[0], fg[1], fg[2], fg[3])
-        GLES20.glUniform2f(GLES20.glGetUniformLocation(progMain, "uFaceMouth"), fg[4], fg[5])
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uFaceGeometryOn"), if (faceGeometryEnabled) 1f else 0f)
+        GLES20.glUniform4f(GLES20.glGetUniformLocation(progMain, "uFaceRect"), faceLeft, faceTop, faceRight, faceBottom)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uFaceOn"), if (faceEnabled) 1f else 0f)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
     }
 
@@ -355,7 +363,7 @@ class GlRenderer(
     private fun failEncoder(reason: String) {
         if (encoderBroken) return
         encoderBroken = true
-        Log.w(GL_PREVIEW_TAG, "GPU encoder failed: $reason")
+        Log.w(PREVIEW_TAG, "GPU encoder failed: $reason")
         encFailure?.invoke(reason)
     }
 
@@ -368,7 +376,7 @@ class GlRenderer(
             try {
                 result = block()
             } catch (e: Exception) {
-                Log.w(GL_PREVIEW_TAG, "GL task failed: ${e.message}")
+                Log.w(PREVIEW_TAG, "GL task failed: ${e.message}")
                 result = false
             } finally {
                 done.countDown()
@@ -476,10 +484,10 @@ class GlRenderer(
             uniform mat4 uDisplay;
             uniform mat4 uSt;
             varying vec2 vTex;
-            varying vec2 vSensorTex;
+            varying vec2 vRaw;
             void main() {
                 gl_Position = uDisplay * vec4(aPos, 0.0, 1.0);
-                vSensorTex = aTex;
+                vRaw = aTex;
                 vTex = (uSt * vec4(aTex, 0.0, 1.0)).xy;
             }
         """
@@ -512,15 +520,10 @@ class GlRenderer(
             uniform float uSharp;
             uniform float uDenoise;
             uniform vec2 uTexel;
+            varying vec2 vTex;
+            varying vec2 vRaw;
             uniform vec4 uFaceRect;
             uniform float uFaceOn;
-            uniform vec4 uFaceEyes;
-            uniform vec2 uFaceMouth;
-            uniform float uFaceGeometryOn;
-            varying vec2 vTex;
-            varying vec2 vSensorTex;
-
-            float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
             // Same curve as LocalTone.mapBase / SmartLighting.curve.
             float mapBase(float b) {
@@ -546,60 +549,20 @@ class GlRenderer(
                 float wu = exp(-abs(dot(up, lw) - lc) * 18.0);
                 float wd = exp(-abs(dot(down, lw) - lc) * 18.0);
                 vec3 spatial = (cur + right*wr + left*wl + up*wu + down*wd) / (1.0 + wr + wl + wu + wd);
-                // Keep denoising deliberately restrained: texture with weak local gradients must survive.
-                // The edge gate protects hair, fabric, foliage and skin pores from being averaged away.
-                float flatGate = 1.0 - smoothstep(0.018, 0.075, grad);
-                float denoiseGate = flatGate * (1.0 - smoothstep(0.10, 0.22, grad));
-                vec3 clean = mix(cur, spatial, uDenoise * denoiseGate * 0.38);
-                // Camera2 face bounds are sensor-space, top-left-origin coordinates. Preserve the untransformed
-                // camera UV separately from SurfaceTexture's sampling matrix so cropping/flipping cannot misplace it.
-                vec2 sensorUv = vec2(vSensorTex.x, 1.0 - vSensorTex.y);
-                vec2 faceSize = max(uFaceRect.zw - uFaceRect.xy, vec2(0.001));
-                vec2 faceLocal = (sensorUv - uFaceRect.xy) / faceSize;
-                float rectInside = step(0.0, faceLocal.x) * step(0.0, faceLocal.y) *
-                    step(faceLocal.x, 1.0) * step(faceLocal.y, 1.0) * uFaceOn;
-                float faceEdge = min(min(faceLocal.x, 1.0 - faceLocal.x), min(faceLocal.y, 1.0 - faceLocal.y));
-                float inFace = rectInside * smoothstep(0.015, 0.12, faceEdge);
-                vec3 cr = texture2D(uCam, vTex + vec2(uTexel.x * 1.5, 0.0)).rgb;
-                vec3 cl = texture2D(uCam, vTex - vec2(uTexel.x * 1.5, 0.0)).rgb;
-                vec3 cu = texture2D(uCam, vTex + vec2(0.0, uTexel.y * 1.5)).rgb;
-                vec3 cd = texture2D(uCam, vTex - vec2(0.0, uTexel.y * 1.5)).rgb;
-                float y0 = dot(cur, lw);
-                float cr0 = cur.r - y0;
-                float cb0 = cur.b - y0;
-                float yr = dot(cr, lw); float yl = dot(cl, lw);
-                float yu = dot(cu, lw); float yd = dot(cd, lw);
-                float avgCr = ((cr.r - yr) + (cl.r - yl) + (cu.r - yu) + (cd.r - yd)) * 0.25;
-                float avgCb = ((cr.b - yr) + (cl.b - yl) + (cu.b - yu) + (cd.b - yd)) * 0.25;
-                float chromaMix = inFace * uDenoise * (1.0 - smoothstep(0.06, 0.18, grad)) * 0.22;
-                float cr1 = mix(cr0, avgCr, chromaMix);
-                float cb1 = mix(cb0, avgCb, chromaMix);
-                vec3 chromaClean = vec3(y0 + 1.402 * cr1, y0 - 0.344 * cb1 - 0.714 * cr1, y0 + 1.772 * cb1);
-                clean = mix(clean, chromaClean, chromaMix);
+                float flat = 1.0 - smoothstep(0.025, 0.11, grad);
+                vec3 clean = mix(cur, spatial, uDenoise * flat);
 
-                // Subtle geometry-guided relighting. Camera2 eye/mouth landmarks anchor cheek and nose planes;
-                // when the HAL omits them, conservative positions are derived from the face rectangle.
-                vec2 eyeL = mix(uFaceRect.xy + vec2(faceSize.x * 0.32, faceSize.y * 0.38), uFaceEyes.xy, uFaceGeometryOn);
-                vec2 eyeR = mix(uFaceRect.xy + vec2(faceSize.x * 0.68, faceSize.y * 0.38), uFaceEyes.zw, uFaceGeometryOn);
-                vec2 mouth = mix(uFaceRect.xy + vec2(faceSize.x * 0.50, faceSize.y * 0.72), uFaceMouth, uFaceGeometryOn);
-                vec2 eyeMid = (eyeL + eyeR) * 0.5;
-                vec2 cheekL = eyeL + vec2(-faceSize.x * 0.015, faceSize.y * 0.28);
-                vec2 cheekR = eyeR + vec2(faceSize.x * 0.015, faceSize.y * 0.28);
-                float cheekA = exp(-dot((sensorUv - cheekL) / max(faceSize * vec2(0.18, 0.22), vec2(0.001)),
-                                         (sensorUv - cheekL) / max(faceSize * vec2(0.18, 0.22), vec2(0.001))) * 1.25);
-                float cheekB = exp(-dot((sensorUv - cheekR) / max(faceSize * vec2(0.18, 0.22), vec2(0.001)),
-                                         (sensorUv - cheekR) / max(faceSize * vec2(0.18, 0.22), vec2(0.001))) * 1.25);
-                float nose = exp(-dot((sensorUv - (eyeMid + vec2(0.0, faceSize.y * 0.22))) / max(faceSize * vec2(0.11, 0.25), vec2(0.001)),
-                                       (sensorUv - (eyeMid + vec2(0.0, faceSize.y * 0.22))) / max(faceSize * vec2(0.11, 0.25), vec2(0.001))) * 1.2);
-                float lowerFace = smoothstep(mouth.y + faceSize.y * 0.04, uFaceRect.w, sensorUv.y);
-                float faceShape = (0.24 * (cheekA + cheekB) + 0.20 * nose - 0.12 * lowerFace) * inFace;
-                float faceShadow = (1.0 - smoothstep(0.28, 0.68, luma(clean))) * (1.0 - smoothstep(0.72, 0.94, luma(clean)));
-                clean *= 1.0 + clamp(faceShape * faceShadow * 0.12, -0.025, 0.055);
-
-                // Spatial unsharp detail is derived from this frame only; no temporal history is used.
-                vec3 detail = clamp(cur - spatial, -0.08, 0.08);
-                float edgeGate = smoothstep(0.008, 0.045, grad);
-                vec3 c = clean + uSharp * edgeGate * detail;
+                // Detail is recovered only on real edges, not in flat noisy regions.
+                vec3 detail = clamp(cur - spatial, -0.05, 0.05);
+                vec3 c = clean + uSharp * smoothstep(0.01, 0.06, grad) * detail;
+                // Camera2 face metadata guides a restrained, feathered shadow lift. The face
+                // rectangle is expressed in the original unrotated texture coordinates.
+                float fx = smoothstep(uFaceRect.x - 0.045, uFaceRect.x + 0.012, vRaw.x) *
+                    (1.0 - smoothstep(uFaceRect.z - 0.012, uFaceRect.z + 0.045, vRaw.x));
+                float fy = smoothstep(uFaceRect.y - 0.045, uFaceRect.y + 0.012, vRaw.y) *
+                    (1.0 - smoothstep(uFaceRect.w - 0.012, uFaceRect.w + 0.045, vRaw.y));
+                float faceShadow = fx * fy * uFaceOn * (1.0 - smoothstep(0.30, 0.78, lc));
+                c += vec3(0.050, 0.047, 0.043) * faceShadow;
                 float b = max(texture2D(uBase, vTex).r, 0.02);
                 float g = clamp(mapBase(b) / b, 0.55, 1.8);
                 g = pow(g, uTone.w);
@@ -613,5 +576,3 @@ class GlRenderer(
         """
     }
 }
-
-private const val GL_PREVIEW_TAG = "TitanGL"

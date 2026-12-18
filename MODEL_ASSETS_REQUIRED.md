@@ -1,30 +1,39 @@
-# Titan Optics v26 — model inventory and remaining assets
+# Titan Optics v21 — Optional segmentation model assets
 
-## Bundled and used
+The v20 source already bundles NAFNet. Two additional model weights are required before strand-level hair matting and pixel-wise scene classes can run offline. They are intentionally not replaced with empty files or approximated models.
 
-| Asset | Purpose | Active path |
-|---|---|---|
-| `face_landmarker.task` | Dense face landmarks and relative facial-surface Z | Still-photo analysis |
-| `selfie_multiclass_256.tflite` | Hair, face-skin, body-skin, clothes, others and background masks | Still-photo analysis |
-| `hair_segmenter.tflite` | Dedicated hair matte | Still-photo analysis |
-| `nafnet_sidd_width32_fp16.tflite` | Image denoising | Optional dark still-photo path only |
+## 1) Hair matting
 
-## Still missing: full-scene depth
+- Asset name: `hair_segmenter.tflite`
+- Destination: `app/src/main/assets/hair_segmenter.tflite`
+- Upstream: Google MediaPipe Hair Segmenter, Apache-2.0
+- Size: 781,618 bytes (about 782 KB)
+- SHA-256: `2628cf3ce5f695f604cbea2841e00befcaa3624bf80caf3664bef2656d59bf84`
+- Direct download: https://storage.googleapis.com/mediapipe-models/image_segmenter/hair_segmenter/float32/latest/hair_segmenter.tflite
+- Model card: https://huggingface.co/litert-community/MediaPipe-ImageSegmenter-Hair
+- Input: 512x512x4 float32; MediaPipe ImageSegmenter supplies its task-specific prior channel.
+- Output: two per-pixel confidence channels: background and hair.
+- It is a hair-region matte, not a guaranteed physically accurate reconstruction of every individual strand in motion or occlusion.
 
-A general object/background depth model is not currently bundled. The supplied `model.tflite` is the six-class selfie segmentation model, not a depth estimator. Face Landmarker Z values only provide a relative facial-surface cue.
+## 2) Scene semantic segmentation
 
-A candidate LiteRT export of Depth Anything V2 Small was inspected:
-
-- Input: `[1,3,518,686]` normalized RGB NCHW.
-- Output: `[1,518,686]` relative depth; not metric distance.
-- Candidate size: about 27.7 MB for the dynamic INT8 weights / FP32 interface export.
-- Its documented Android runtime path uses the newer `CompiledModel` API. Titan currently uses LiteRT 2.3.0 for its NAFNet path.
-
-This model is not copied into the APK or activated until the runtime graph is validated, the NAFNet path remains compatible, and performance is measured on the target phone. Do not replace the existing LiteRT runtime or add an unverified binary just to claim depth support.
+- Asset name: `pidnet_s.tflite`
+- Destination: `app/src/main/assets/pidnet_s.tflite`
+- Upstream conversion: PIDNet-S Cityscapes LiteRT, MIT
+- Size: about 30.6 MB
+- SHA-256: `9f11e66b223eefb9a35ca70bf1451b6a0104623e4c178e422f7cf3eb72eace26`
+- Direct download: https://huggingface.co/litert-community/PIDNet-S-Cityscapes-LiteRT/resolve/main/pidnet_s.tflite
+- Model card: https://huggingface.co/litert-community/PIDNet-S-Cityscapes-LiteRT
+- Input: `[1,3,1024,1024]` NCHW RGB, ImageNet mean/std normalization.
+- Output: `[1,19,128,128]` class logits. Cityscapes classes include building (2), vegetation (8), sky (10), person (11), and vehicles.
+- Important limitation: class 8 is vegetation, not a tree-only class. The model is optimized for road/outdoor scenes, not general indoor or arbitrary landscape segmentation.
 
 ## Device policy
 
-- Keep segmentation and NAFNet out of camera startup and out of the per-frame video path.
-- Run optional still-image models lazily on scaled proxies and skip safely under memory or thermal pressure.
-- Preserve the original camera capture whenever optional processing fails.
-- Video processing remains spatial and current-frame-only. No temporal denoising, frame blending or optical flow.
+Both are optional still-photo analysis stages. They must be loaded lazily, gated by available memory/thermal state, and skipped safely when unsupported. They must not run in the camera startup path or on every video frame. A missing model must never prevent camera preview, capture, or saving the original JPEG.
+
+## Source references
+
+- MediaPipe Hair Segmenter model card and tensor details: https://huggingface.co/litert-community/MediaPipe-ImageSegmenter-Hair
+- PIDNet-S model shape, classes, preprocessing and MIT license: https://huggingface.co/litert-community/PIDNet-S-Cityscapes-LiteRT
+- Android Camera2 continuous-video AF semantics: https://developer.android.com/reference/android/hardware/camera2/CameraMetadata#CONTROL_AF_MODE_CONTINUOUS_VIDEO

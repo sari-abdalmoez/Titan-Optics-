@@ -4,11 +4,6 @@ import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.ContentValues
 import android.graphics.BitmapFactory
-import android.graphics.Bitmap
-import androidx.exifinterface.media.ExifInterface
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
-import java.io.File
 import android.media.MediaMetadataRetriever
 import android.content.Context
 import android.net.Uri
@@ -27,84 +22,59 @@ import java.util.Locale
 class MediaStoreSaver(context: Context) {
 
     private val appContext: Context = context.applicationContext
-    private val resolver: ContentResolver = context.contentResolver
+    private val resolver: ContentResolver = appContext.contentResolver
+
+    init {
+        cleanupStaleTitanCache()
+    }
+
+    /** Remove only Titan-owned crash leftovers; never touch gallery files or active recent work. */
+    private fun cleanupStaleTitanCache() {
+        val cutoff = System.currentTimeMillis() - 6L * 60L * 60L * 1000L
+        appContext.cacheDir.listFiles()?.forEach { file ->
+            val ownedTemp = file.isFile && (
+                file.name.startsWith("gl_") ||
+                file.name.startsWith("hdr_") ||
+                file.name.startsWith("probe_")
+            )
+            if (ownedTemp && file.lastModified() < cutoff) {
+                runCatching { file.delete() }
+            }
+        }
+    }
 
     private fun stamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
     /**
-     * PNG is the default gallery format. Already-encoded PNG data is passed through unchanged;
-     * JPEG fallback captures are losslessly re-encoded to PNG when memory permits. If conversion
-     * fails, the original JPEG is retained rather than losing a captured photo.
+     * Saves the camera JPEG bytes unchanged. Keeping the sensor JPEG avoids a full decode/re-encode
+     * copy, preserves the camera's native JPEG quantization and sharply reduces peak heap and storage.
      */
     fun savePhoto(bytes: ByteArray): Uri? {
-        val pngBytes = normalisePhotoToPng(bytes)
-        val isPng = pngBytes != null
-        val payload = pngBytes ?: bytes
-        val extension = if (isPng) "png" else "jpg"
-        val mime = if (isPng) "image/png" else "image/jpeg"
+        if (!isJpeg(bytes)) {
+            android.util.Log.w("TitanMediaStore", "Rejected non-JPEG photo payload; refusing to mislabel it")
+            return null
+        }
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "TitanOptics_${stamp()}.$extension")
-            put(MediaStore.Images.Media.MIME_TYPE, mime)
+            put(MediaStore.Images.Media.DISPLAY_NAME, "TitanOptics_${stamp()}.jpg")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/TitanOptics")
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
         return try {
-            val stream = resolver.openOutputStream(uri) ?: throw IOException("no output stream")
-            stream.use { it.write(payload) }
+            resolver.openOutputStream(uri)?.use { stream -> stream.write(bytes) }
+                ?: throw IOException("no output stream")
             publish(uri)
             uri
-        } catch (e: IOException) {
+        } catch (e: Exception) {
+            android.util.Log.e("TitanMediaStore", "JPEG save failed", e)
             resolver.delete(uri, null, null)
             null
         }
     }
 
-
-    private fun normalisePhotoToPng(bytes: ByteArray): ByteArray? {
-        if (bytes.size >= 8 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
-            bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte() &&
-            bytes[4] == 0x0D.toByte() && bytes[5] == 0x0A.toByte() &&
-            bytes[6] == 0x1A.toByte() && bytes[7] == 0x0A.toByte()) return bytes
-
-        var bitmap: Bitmap? = null
-        var temp: File? = null
-        return try {
-            temp = File.createTempFile("titan_png_", ".png", appContext.cacheDir)
-            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-                inScaled = false
-            }) ?: return null
-            bitmap = decoded
-            val out = ByteArrayOutputStream()
-            if (!decoded.compress(Bitmap.CompressFormat.PNG, 100, out)) return null
-            var encoded = out.toByteArray()
-
-            // Keep the source orientation tag on the PNG. AndroidX ExifInterface supports PNG
-            // eXIf chunks; if a device build cannot rewrite it, the PNG pixels remain intact.
-            runCatching {
-                val orientation = ExifInterface(ByteArrayInputStream(bytes)).getAttribute(ExifInterface.TAG_ORIENTATION)
-                if (!orientation.isNullOrBlank()) {
-                    val exifFile = temp ?: return@runCatching
-                    exifFile.writeBytes(encoded)
-                    val exif = ExifInterface(exifFile.absolutePath)
-                    exif.setAttribute(ExifInterface.TAG_ORIENTATION, orientation)
-                    exif.saveAttributes()
-                    encoded = exifFile.readBytes()
-                }
-            }
-            encoded
-        } catch (e: OutOfMemoryError) {
-            android.util.Log.w("TitanMediaStore", "PNG conversion skipped by memory pressure; preserving original JPEG")
-            null
-        } catch (e: Exception) {
-            android.util.Log.w("TitanMediaStore", "PNG conversion failed; preserving original JPEG", e)
-            null
-        } finally {
-            bitmap?.recycle()
-            temp?.delete()
-        }
-    }
+    private fun isJpeg(bytes: ByteArray): Boolean =
+        bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()
 
     /** Creates a pending video entry and returns it with a writable descriptor, or null. */
     fun createPendingVideo(): Pair<Uri, ParcelFileDescriptor>? {

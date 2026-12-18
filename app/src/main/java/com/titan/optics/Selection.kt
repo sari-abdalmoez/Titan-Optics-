@@ -17,6 +17,13 @@ object Selection {
 
     fun photoRatio(ratio169: Boolean): Double = if (ratio169) RATIO_16_9 else RATIO_4_3
 
+    /** Android JPEG/MediaRecorder orientation hint: back = sensor - device, front = sensor + device. */
+    fun mediaOrientation(sensorOrientation: Int, isFront: Boolean, deviceRotation: Int): Int {
+        val sensor = ((sensorOrientation % 360) + 360) % 360
+        val device = ((deviceRotation % 360) + 360) % 360
+        return ((sensor + if (isFront) device else -device) % 360 + 360) % 360
+    }
+
     /** Up to four distinct megapixel options for the chosen aspect ratio, largest first. */
     fun photoOptions(sizes: List<Dim>, ratio169: Boolean): List<Dim> {
         val matching = sizes.filter { isRatio(it, photoRatio(ratio169)) }.ifEmpty { sizes }
@@ -59,13 +66,13 @@ object Selection {
 
     fun megapixelText(d: Dim): String = String.format(java.util.Locale.US, "%.1f MP", d.area / 1e6)
 
-    /** Quality-first default: prefer 1080p to keep sustained recording fast and cool; expose larger modes separately. */
+    /** Index of 2560x1440 when offered; otherwise the largest option not wider than 2560. */
     fun defaultVideoIndex(options: List<Dim>): Int {
         if (options.isEmpty()) return 0
-        val exact1080 = options.indexOfFirst { maxOf(it.w, it.h) == 1920 && minOf(it.w, it.h) == 1080 }
-        if (exact1080 >= 0) return exact1080
-        val belowOrEqual1080 = options.indexOfFirst { maxOf(it.w, it.h) <= 1920 }
-        return if (belowOrEqual1080 >= 0) belowOrEqual1080 else options.lastIndex
+        val exact = options.indexOfFirst { it.w == 2560 && it.h == 1440 }
+        if (exact >= 0) return exact
+        val below = options.indexOfFirst { it.w <= 2560 }
+        return if (below >= 0) below else options.lastIndex
     }
 
     /** Preview buffer: match either orientation and prefer a supported size no larger than Full HD. */
@@ -159,8 +166,7 @@ object Selection {
     }
 
     /**
-     * Encoder bitrate: 0.30 bits per pixel per frame, bounded to avoid starving HD detail or overloading
-     * common mobile encoders. VideoProfile applies its own device-safe final clamp.
+     * Encoder bitrate: 0.30 bits per pixel per frame, between 15 and 100 Mbps, to retain detail at 2K/4K.
      */
     fun bitrate(d: Dim, fps: Int): Int {
         val bits = d.area * fps * 0.30

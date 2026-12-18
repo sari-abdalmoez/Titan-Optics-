@@ -7,14 +7,14 @@ import org.junit.Test
 class SelectionTest {
 
     @Test
-    fun videoDefaultsToFullHdWhenOffered() {
+    fun videoDefaultsToTwoKWhenOffered() {
         val options = listOf(Dim(3840, 2160), Dim(2560, 1440), Dim(1920, 1080))
-        assertEquals(2, Selection.defaultVideoIndex(options))
+        assertEquals(1, Selection.defaultVideoIndex(options))
     }
 
     @Test
-    fun videoFallsBackTo720pWhenFullHdIsUnavailable() {
-        val options = listOf(Dim(3840, 2160), Dim(1280, 720))
+    fun videoFallsBackToLargestNotAboveTwoKWhenNoTwoKExists() {
+        val options = listOf(Dim(3840, 2160), Dim(1920, 1080), Dim(1280, 720))
         assertEquals(1, Selection.defaultVideoIndex(options))
     }
 
@@ -242,5 +242,14 @@ class SelectionTest {
                 android.hardware.camera2.CameraMetadata.EDGE_MODE_OFF
             )
         )
+    }
+
+    @Test
+    fun mediaOrientationMatchesFrontAndBackCameraConventions() {
+        assertEquals(90, Selection.mediaOrientation(90, false, 0))
+        assertEquals(0, Selection.mediaOrientation(90, false, 90))
+        assertEquals(270, Selection.mediaOrientation(270, true, 0))
+        assertEquals(0, Selection.mediaOrientation(270, true, 90))
+        assertEquals(180, Selection.mediaOrientation(90, false, 270))
     }
 }

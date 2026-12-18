@@ -1,52 +1,48 @@
-# Titan Optics v26 — AI imaging and rendering pipeline
+# Titan Optics v24 AI imaging pipeline
 
-## What v26 changes
+## Still-photo flow
+1. Camera2 captures a JPEG and keeps that original as the fallback if optional processing fails.
+2. Dimensions and available heap are checked before processing. A small analysis proxy is decoded once; full-resolution pixels are decoded from JPEG in bounded overlapping tiles. The final output bitmap is still full-size, so the processor skips enhancement when the heap budget is unsafe.
+3. Bundled ML Kit models run locally on a scaled proxy: optional face boxes, global image labels, and person foreground segmentation when device resources allow.
+4. A soft face mask protects detected face regions. A conservative hair-region prior is estimated around the upper and side face boundary and intersected with the foreground mask. This is not strand-level hair segmentation.
+5. Person/background masks and global scene labels (portrait, architecture, vegetation, sky, animal, landscape and general) guide conservative scene-aware treatment. The labeler classifies the image as a whole; it does not create independent pixel-accurate masks for every semantic class.
+6. Dark still photos may use the bundled NAFNet-SIDD width32 LiteRT FP16 GPU model. The model works on independent overlapping 256x256 tiles and preserves more of the original pixel contribution in face/hair regions. It is optional and skips on unsupported GPU/runtime, memory/core budget failure or severe thermal pressure. There is no general CPU fallback.
+7. Each tile is processed by a bounded OpenGL ES spatial pass using the full-frame exposure analysis and matching crops of the semantic masks. Tile cores are assembled into one output raster, with overlapping context to reduce seams.
+8. The processed image is encoded as high-quality JPEG and saved as `image/jpeg`. If processing is unavailable or the memory guard rejects it, the original camera JPEG bytes are saved unchanged.
 
-- Corrects EV100 calculation: ISO compensation is subtracted, so increasing ISO for a dim scene lowers EV100 instead of incorrectly making the scene appear brighter. Invalid camera metadata is ignored.
-- Camera2 ISP processing is used only when the required tone-map/color-matrix modes are advertised; the GPU pass skips an operation already applied by ISP to avoid double grading.
-- Still photographs combine the luminance histogram with camera exposure metadata. Soft face/person masks estimate subject brightness independently of the whole-frame average and drive a bounded shadow lift.
-- Face Landmarker now supplies dense facial landmarks. A small relative facial-surface depth guide is interpolated from landmark Z values and used only inside the face mask for restrained cheek/nose/jaw contour lighting.
-- The video renderer now uses the stored EV100 value in its tone curve. Its former synchronous `glReadPixels` readback of the 64x48 base image has been removed from the per-frame path.
-- Camera2 face metadata can provide the video face rectangle and optional eye/mouth anchor points. The shared preview/encoder shader applies feathered, spatial face-aware chroma cleanup and subtle facial contour lighting. Fallback face anchors are used when the HAL supplies only a rectangle.
-- Preview and GPU encoder continue to use the same shader. Video filtering remains spatial-only and samples the current frame; it does not keep previous frames.
+## NAFNet asset
+The 62.45 MB FP16 model is bundled at `app/src/main/assets/nafnet_sidd_width32_fp16.tflite`. SHA-256: `f8fbaa422411683c53e802cf7cc7cf9be0a0de00886ad4af057232e26b172a0c`.
 
-## Still-photo path
+NAFNet-SIDD is an image-denoising model. It is not a super-resolution, deblurring or general low-light relighting model. No unvalidated SR/low-light weights are included. Additional models require task-specific validation, a compatible Android graph/delegate, licensing review and device benchmarks before inclusion.
 
-1. Camera2 captures JPEG. The original bytes remain the fallback if an optional stage fails.
-2. A 256px long-edge proxy supplies a global luminance histogram.
-3. The Face Landmarker, ML Kit fallback, six-class selfie segmenter and dedicated hair segmenter run on scaled still-image analysis inputs. They produce soft face, hair and person masks.
-4. MediaPipe landmark Z values are rasterized into a 128x96 *relative facial-surface guide*. It is not a whole-scene depth map and is not metric distance.
-5. Subject luminance is measured under the face/person masks. Bounded face and person shadow gains adapt to their own brightness rather than blindly lifting the entire image.
-6. NAFNet-SIDD can remove noise on dark stills when its LiteRT/GPU, memory and thermal checks pass. It is a denoiser, not a super-resolution or general relighting model.
-7. Full-resolution OpenGL ES processing performs edge-aware spatial denoising, restrained detail recovery, global tone mapping, subject-aware shadow lift, and face-surface contour lighting.
-8. Output is PNG. The original JPEG remains the fallback if decoding, memory or GPU processing fails. PNG preserves processed pixels; it cannot recreate sensor detail that was never captured.
+## HDR stills
+- The HDR button requests a three- or five-image JPEG burst from the actual camera exposure-compensation range and step, centred on zero EV. The reference image is selected from the zero-EV sample.
+- Each frame's measured exposure time and ISO are used for exposure normalization.
+- Registration estimates translation and then a bounded similarity transform for small in-plane rotation and uniform scale. It is not a projective homography, dense optical flow, rolling-shutter correction or depth/parallax solution.
+- Fusion uses exposure-aware weights, per-pixel radiance consensus and conservative outlier rejection. Very fast movement, parallax or low-texture areas may still produce ghosting or fall back towards the reference image.
+- The working raster is 1280px on its long edge by default, or 1600px only with clear heap headroom. The gain map is then applied to the full-resolution zero-EV reference JPEG in strips. Thus the output remains full resolution, but the full high-frequency detail of every source frame is not fused at native sensor resolution.
+- This is a computational JPEG burst, not proprietary Google HDR+ and not RAW Bayer fusion. RAW is not required for the normal output path.
 
-## Video path
+## Still-photo execution order
+1. Camera2 autofocus, exposure and white balance settle before capture.
+2. Optional exposure-bracket frames are registered and fused by the HDR pipeline.
+3. A scaled still-image proxy is analyzed: face detection, global labels, person segmentation, and the dedicated hair matte run as independent tasks where available.
+4. The resulting soft masks guide NAFNet denoising, which is optional and only enabled under its GPU/runtime/memory/thermal checks.
+5. The full-resolution spatial GL pass performs restrained detail recovery, local lighting and colour grading.
+6. The final still is encoded as high-quality JPEG. JPEG is the consistent output for normal and HDR captures.
 
-- Camera2 exposure metadata drives Strong Auto through EV100; the value is actually consumed by the video shader in v26.
-- Camera2 HAL face bounds and (when available) left-eye, right-eye and mouth positions drive a feathered face region and approximate facial planes on the optional GPU preview/encoder path. The GPU path is now actually wired to the existing setting; it remains opt-in by default because direct TextureView is the safer startup path.
-- Each frame is processed independently with the existing OpenGL ES pass. Spatial edge-aware denoising and detail recovery remain available and are not disabled.
-- There is no NAFNet, no still-photo ML segmentation, no full-scene depth inference, no temporal denoising, no frame blending, no optical flow, no interpolation and no motion-compensated fusion in video.
-- The 64x48 GPU base luminance texture remains available to the shader, but the CPU readback was removed from the per-frame path to avoid a synchronous GPU/CPU stall.
-- Effects are still bounded by the frame/thermal budget. When Camera2 does not deliver face metadata, the face-specific video effect is disabled safely.
+## Video rule
+The video path is spatial-only. Each optional denoise/detail sample comes from the current frame; the renderer does not retain or blend prior image frames. There is no temporal denoising, optical flow, motion-compensated fusion, interpolation or frame blending. Smart Lighting derives its tone target from the current frame's base luminance sample. NAFNet and ML Kit still-photo analysis are not in the video path.
 
-## Important depth limitation
+## Device adaptation
+- Face, hair-region prior and scene analysis work on a small proxy, not the full-resolution raster.
+- Person/background segmentation and NAFNet are gated by memory/CPU/resource checks; NAFNet is additionally GPU-only and skips under severe thermal pressure.
+- Histogram work uses a bounded CPU pool (up to four workers, reserving one logical CPU where possible).
+- Video spatial effects reduce or stop when frame time or Android thermal status exceeds the budget. Strong Auto uses the ISO-100-normalized scene EV (`log2(N²/t) - log2(ISO/100)`) so high ISO does not make a dark scene appear brighter than it is.
+- Large/unsupported or memory-heavy optional photo processing falls back to the original capture rather than risking a lost photo.
 
-The user-supplied `model.tflite` is the six-class selfie segmentation model, not a depth estimator. The current v26 facial depth guide comes from Face Landmarker Z values and applies to facial surface geometry only. There is still no general object/background depth model in the package.
-
-A separately exported Depth Anything V2 Small LiteRT model was identified, but it is not included or activated: the available LiteRT runtime in this project is 2.3.0, while the candidate model's published Android example targets the newer CompiledModel API. The model uses a fixed 1x3x518x686 input and produces relative (not metric) depth; it needs a compatible runtime/graph validation and Galaxy A06 performance test before it is safe to integrate. Do not interpret the face guide as whole-scene depth.
-
-## Existing model assets
-
-- `face_landmarker.task` — supplied MediaPipe Face Landmarker bundle.
-- `selfie_multiclass_256.tflite` — supplied six-class segmentation model.
-- `hair_segmenter.tflite` — dedicated hair segmentation model.
-- `nafnet_sidd_width32_fp16.tflite` — still-photo denoising model.
-
-Models initialize lazily. Optional AI failures should not prevent the original photo from being saved.
-
-## Validation status
-
-- Source-level checks and standalone Kotlin tests for EV100 and tone-target behavior were run.
-- Archive integrity and model asset presence/hashes are checked at packaging time.
-- Full Android compilation, APK generation, MediaPipe/LiteRT delegate execution, shader compilation on device, camera orientation calibration, thermal tests and Galaxy A06 runtime tests remain unverified because this environment has no Android SDK, Gradle executable/wrapper, emulator or attached phone.
+## Current professional controls
+- Pro mode exposes the camera-supported ISO, shutter time, EV compensation, manual focus and AWB preset modes.
+- Optional live Pro overlays provide a preview-derived histogram, coarse highlight warning and edge-based focus-peaking guide. These are estimates from a tiny rendered preview sample, not calibrated raw-sensor scopes.
+- Colour looks remain selectable from the built-in presets with adjustable strength.
+- Kelvin white-balance tuning, explicit persistent AE/AF lock controls, calibrated raw scopes, dedicated semantic masks for sky/foliage/buildings, and validated low-light/SR models are not part of v20.

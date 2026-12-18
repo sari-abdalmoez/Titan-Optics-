@@ -42,6 +42,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
     interface Listener {
         fun onCameraError(message: String)
+        /** A still-photo error; it must not tear down an otherwise healthy live preview. */
+        fun onPhotoCaptureError(message: String)
         /** [actual] is the size read back from the saved file, or null if it could not be read. */
         fun onPhotoSaved(uri: Uri?, actual: Dim?)
         /** [gpu] is true only when the GPU actually produced the frames of this recording. */
@@ -76,6 +78,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var recordUri: Uri? = null
     private var recordPfd: ParcelFileDescriptor? = null
     private var recording = false
+    /** Camera-thread-only gate: never queue an unbounded number of full-resolution still-photo jobs. */
+    private var photoCaptureInProgress = false
+    private var photoImageReceived = false
+    private var photoCaptureToken = 0L
     private var activeVideoAttempt: VideoAttempt? = null
     private var lastCrop: Rect? = null
     private var afRegion: MeteringRectangle? = null
@@ -161,13 +167,11 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
     /**
      * Orientation stored in photos and videos so they play upright however the phone is held. This is the
-     * formula from the Android documentation for SENSOR_ORIENTATION: the device rotation is reversed for the
-     * front camera and combined with the sensor orientation.
+     * Android's front/back convention: subtract device rotation for the rear camera and add it for
+     * the front camera, then normalize to a right angle.
      */
-    private fun mediaOrientation(inf: CamInfo): Int {
-        val rot = if (inf.isFront) -deviceRotation else deviceRotation
-        return (inf.sensorOrientation + rot + 360) % 360
-    }
+    private fun mediaOrientation(inf: CamInfo): Int =
+        Selection.mediaOrientation(inf.sensorOrientation, inf.isFront, deviceRotation)
 
     /** Coalesces rapid UI changes to one camera request per display frame. */
     fun update(next: CaptureSettings) {
@@ -347,6 +351,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         imageReader?.close()
         imageReader = null
         readerSize = null
+        photoCaptureInProgress = false
+        photoImageReceived = false
+        photoCaptureToken++
         lastCrop = null
         afRegion = null
         autoFaceRegion = null
@@ -399,9 +406,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, cfg.ev)
         }
 
-        // Keep the HAL's fast spatial noise reduction for video: disabling it made footage noisier on tested devices.
-        // FAST preserves throughput; the GL pass then applies only restrained, edge-gated cleanup.
-        // Photos use HIGH_QUALITY first. Video edge enhancement stays FAST to avoid both blur and oversharpen halos.
+        // Avoid camera noise reduction and prefer its highest available edge enhancement for detail.
+        // Video needs modes that keep the frame rate: FAST first. OFF would remove the camera's own denoising and leave
+        // noisy footage. Photos use HIGH_QUALITY first. Pro video keeps edges untouched: OFF first, then FAST.
         val nrPref = if (videoish) intArrayOf(CameraMetadata.NOISE_REDUCTION_MODE_FAST, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
         else intArrayOf(CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY, CameraMetadata.NOISE_REDUCTION_MODE_FAST,
             CameraMetadata.NOISE_REDUCTION_MODE_OFF)
@@ -421,15 +428,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
         // Tone and colour grading. One curve is shared by red, green and blue, so no channel clips first (the
         // cause of pink edges). Smart lighting is applied before the cinematic curve.
-        val supportsIspToneCurve = inf.manualPostProcessing &&
-            inf.tonemapModes.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
-        val supportsIspColourMatrix = inf.manualPostProcessing &&
-            inf.colorCorrectionModes.contains(CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-        val grading = ispGrading && cfg.filter != CinematicFilter.ORIGINAL &&
-            supportsIspToneCurve && supportsIspColourMatrix
-        val smart = ispGrading && cfg.smartLighting != SmartLighting.OFF && supportsIspToneCurve
-        // The GL preview/encoder must not apply the same ISP tone or colour grade a second time.
-        videoGpu?.setIspPostProcessing(smart, grading)
+        val grading = ispGrading && cfg.filter != CinematicFilter.ORIGINAL && inf.manualPostProcessing
+        val smart = ispGrading && cfg.smartLighting != SmartLighting.OFF && inf.manualPostProcessing
         if (grading || smart) {
             var curve = if (smart) SmartLighting.curve(cfg.smartLighting, lastEvApplied)
             else CinematicGrade.identityCurve()
@@ -563,60 +563,37 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
     }
 
-
-    /**
-     * Uses Camera2 HAL face metadata as the low-cost live-video face locator. This runs on capture results,
-     * not by copying frames to the CPU. The same face-aware spatial shader is used for preview and encoder.
-     */
-    private fun updateVideoFaceRegion(result: TotalCaptureResult, inf: CamInfo?) {
-        val sink = videoGpu
-        if (!recording || !gpuRecording || sink == null || inf == null || inf.maxDetectedFaces <= 0) {
-            sink?.setFaceRegion(0f, 0f, 0f, 0f, false)
-            sink?.setFaceGeometry(0f, 0f, 0f, 0f, 0f, 0f, false)
-            return
-        }
-        val faces = result.get(CaptureResult.STATISTICS_FACES).orEmpty()
-        val face = faces.maxByOrNull { it.bounds.width().toLong() * it.bounds.height().toLong() }
-        val crop = result.get(CaptureResult.SCALER_CROP_REGION) ?: lastCrop ?: inf.activeArray
-        if (face == null || crop.width() <= 0 || crop.height() <= 0) {
-            sink.setFaceRegion(0f, 0f, 0f, 0f, false)
-            sink.setFaceGeometry(0f, 0f, 0f, 0f, 0f, 0f, false)
-            return
-        }
-        val b = Rect(face.bounds)
-        if (!b.intersect(crop)) {
-            sink.setFaceRegion(0f, 0f, 0f, 0f, false)
-            sink.setFaceGeometry(0f, 0f, 0f, 0f, 0f, 0f, false)
-            return
-        }
-        val l = ((b.left - crop.left).toFloat() / crop.width()).coerceIn(0f, 1f)
-        val t = ((b.top - crop.top).toFloat() / crop.height()).coerceIn(0f, 1f)
-        val r = ((b.right - crop.left).toFloat() / crop.width()).coerceIn(0f, 1f)
-        val bottom = ((b.bottom - crop.top).toFloat() / crop.height()).coerceIn(0f, 1f)
-        val valid = r > l && bottom > t
-        sink.setFaceRegion(l, t, r, bottom, valid)
-        // Camera2 FULL face metadata may include approximate eye/mouth landmarks. They are optional;
-        // the shader derives conservative anchors from the face box when the HAL omits them.
-        fun norm(point: android.graphics.Point?): Pair<Float, Float>? = point?.let {
-            Pair(((it.x - crop.left).toFloat() / crop.width()).coerceIn(0f, 1f),
-                ((it.y - crop.top).toFloat() / crop.height()).coerceIn(0f, 1f))
-        }
-        val leftEye = norm(face.leftEyePosition)
-        val rightEye = norm(face.rightEyePosition)
-        val mouth = norm(face.mouthPosition)
-        val haveLandmarks = leftEye != null && rightEye != null && mouth != null
-        sink.setFaceGeometry(
-            leftEye?.first ?: 0f, leftEye?.second ?: 0f,
-            rightEye?.first ?: 0f, rightEye?.second ?: 0f,
-            mouth?.first ?: 0f, mouth?.second ?: 0f,
-            valid && haveLandmarks
-        )
-    }
-
     /**
      * Strong Auto follows the scene's exposure value from each frame. The request is rebuilt only when the value
      * moves by half a stop, so the preview is not reconfigured on every frame.
      */
+    /**
+     * Shares the largest current Camera2 face box with the GPU preview/encoder. The rectangle is
+     * normalized against the active crop and converted to GL texture coordinates; missing HAL
+     * detections disable the local lift immediately rather than leaving a stale face mask active.
+     */
+    private fun updateVideoFaceRegion(result: TotalCaptureResult, inf: CamInfo?) {
+        val sink = videoGpu ?: return
+        if (inf == null || inf.maxDetectedFaces <= 0) {
+            sink.setFaceRegion(0f, 0f, 0f, 0f, false)
+            return
+        }
+        val crop = lastCrop ?: inf.activeArray
+        val selected = result.get(CaptureResult.STATISTICS_FACES).orEmpty()
+            .maxByOrNull { it.bounds.width().toLong() * it.bounds.height().toLong() }
+        val bounds = selected?.bounds?.let { Rect(it) }
+        if (bounds == null || !bounds.intersect(crop) || crop.width() <= 0 || crop.height() <= 0) {
+            sink.setFaceRegion(0f, 0f, 0f, 0f, false)
+            return
+        }
+        val left = ((bounds.left - crop.left).toFloat() / crop.width()).coerceIn(0f, 1f)
+        val right = ((bounds.right - crop.left).toFloat() / crop.width()).coerceIn(0f, 1f)
+        val top = ((bounds.top - crop.top).toFloat() / crop.height()).coerceIn(0f, 1f)
+        val bottom = ((bounds.bottom - crop.top).toFloat() / crop.height()).coerceIn(0f, 1f)
+        // SurfaceTexture quad coordinates have their top edge at v=1.
+        sink.setFaceRegion(left, 1f - bottom, right, 1f - top, true)
+    }
+
     /**
      * Uses HAL face rectangles to guide AE/AF on supported devices. A user tap has priority for 3.5 seconds;
      * region updates are rate-limited and ignored when the face box barely moves to avoid request churn.
@@ -683,7 +660,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         if (time <= 0L || iso <= 0) return
         val aperture = result.get(CaptureResult.LENS_APERTURE) ?: 1.8f
         val ev = SmartLighting.ev100(aperture, time / 1e9, iso)
-        if (!ev.isFinite()) return
         listener.onExposureValue(ev)
         val applied = lastEvApplied
         if (applied == null || abs(ev - applied) >= 0.5f) {
@@ -706,11 +682,36 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     }
 
     private fun onPhotoImage(reader: ImageReader) {
-        val image: Image = (if (hdrActive || hdrDraining()) reader.acquireNextImage() else reader.acquireLatestImage())
+        val inHdr = hdrActive || hdrDraining()
+        val image: Image = (if (inHdr) reader.acquireNextImage() else reader.acquireLatestImage())
             ?: return
+        // Drop stale frames after a failed/timed-out request. Do not mistake them for a new shutter press.
+        if (!inHdr && !photoCaptureInProgress) {
+            image.close()
+            Log.w("TitanPhoto", "Discarded an unrequested JPEG from ImageReader")
+            return
+        }
         val bytes = try {
             val buffer = image.planes[0].buffer
             ByteArray(buffer.remaining()).also { buffer.get(it) }
+        } catch (e: OutOfMemoryError) {
+            if (!hdrActive && !hdrDraining()) {
+                photoCaptureInProgress = false
+                photoImageReceived = false
+                photoCaptureToken++
+            }
+            Log.e("TitanPhoto", "Not enough memory to copy the camera JPEG", e)
+            listener.onPhotoCaptureError("Not enough memory to receive the photo")
+            return
+        } catch (e: RuntimeException) {
+            if (!hdrActive && !hdrDraining()) {
+                photoCaptureInProgress = false
+                photoImageReceived = false
+                photoCaptureToken++
+            }
+            Log.e("TitanPhoto", "Could not read the camera JPEG", e)
+            listener.onPhotoCaptureError("Could not read the captured photo")
+            return
         } finally {
             image.close()
         }
@@ -727,28 +728,38 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
         // Snapshot ISP ownership before leaving the camera thread. AI analysis and the still-photo GPU pass
         // also run when preview falls back to the plain TextureView surface.
-        val photoInfo = info
-        val ispToneApplied = ispGrading && photoInfo != null && photoLevel != SmartLighting.OFF &&
-            photoInfo.manualPostProcessing && photoInfo.tonemapModes.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
-        val ispGradeApplied = ispGrading && photoInfo != null && photoGrade.filterActive &&
-            photoInfo.manualPostProcessing &&
-            photoInfo.tonemapModes.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE) &&
-            photoInfo.colorCorrectionModes.contains(CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-        val processingLevel = if (ispToneApplied) SmartLighting.OFF else photoLevel
-        val processingGrade = if (ispGradeApplied) GradeParams.NONE else photoGrade
+        val ispAlreadyApplied = ispGrading && (info?.manualPostProcessing == true)
+        val processingLevel = if (ispAlreadyApplied) SmartLighting.OFF else photoLevel
+        val processingGrade = if (ispAlreadyApplied) GradeParams.NONE else photoGrade
+        photoImageReceived = true
+        val token = photoCaptureToken
         io.execute {
-            // GPU processing returns null on any failure; the original JPEG is then saved unchanged.
-            val photoPrefs = Prefs(app)
-            val output = if (gpuPhotos) GlPhotoProcessor.process(
-                app, bytes, processingLevel, processingGrade, app.cacheDir,
-                faceAware = photoPrefs.faceAwareAi,
-                sceneSegmentation = photoPrefs.sceneSegmentation,
-                nafNetEnabled = photoPrefs.nafNetEnabled,
-                ev100 = lastEvApplied
-            ) ?: bytes else bytes
-            val uri = media.savePhoto(output)
-            val actual = uri?.let { media.probeImage(it) }
-            listener.onPhotoSaved(uri, actual)
+            try {
+                // GPU processing returns null on any failure; the original sensor JPEG is then saved unchanged.
+                val photoPrefs = Prefs(app)
+                val output = if (gpuPhotos) GlPhotoProcessor.process(
+                    app, bytes, processingLevel, processingGrade, app.cacheDir,
+                    faceAware = photoPrefs.faceAwareAi,
+                    sceneSegmentation = photoPrefs.sceneSegmentation,
+                    nafNetEnabled = photoPrefs.nafNetEnabled
+                ) ?: bytes else bytes
+                val uri = media.savePhoto(output)
+                val actual = uri?.let { media.probeImage(it) }
+                listener.onPhotoSaved(uri, actual)
+            } catch (e: OutOfMemoryError) {
+                Log.e("TitanPhoto", "Photo pipeline ran out of memory; saving was aborted safely", e)
+                listener.onPhotoSaved(null, null)
+            } catch (e: Exception) {
+                Log.e("TitanPhoto", "Photo processing/save failed", e)
+                listener.onPhotoSaved(null, null)
+            } finally {
+                bg.post {
+                    if (token == photoCaptureToken) {
+                        photoCaptureInProgress = false
+                        photoImageReceived = false
+                    }
+                }
+            }
         }
     }
 
@@ -758,14 +769,56 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             val inf = info ?: return@post
             val s = session ?: return@post
             if (cfg.mode == Mode.VIDEO || recording) return@post
+            if (photoCaptureInProgress || hdrProcessing || hdrActive) {
+                listener.onPhotoCaptureError("Previous photo is still being processed")
+                return@post
+            }
+            photoCaptureInProgress = true
+            photoImageReceived = false
+            val token = ++photoCaptureToken
             try {
                 val b = buildRequest(cam, inf, CameraDevice.TEMPLATE_STILL_CAPTURE, still = true)
                 b.set(CaptureRequest.JPEG_ORIENTATION, mediaOrientation(inf))
                 b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
-                s.capture(b.build(), null, bg)
+                s.capture(b.build(), stillCaptureCallback, bg)
+                // Backup timeout in case the device never reports either capture completion or failure.
+                bg.postDelayed({
+                    if (photoCaptureInProgress && !photoImageReceived && token == photoCaptureToken) {
+                        photoCaptureInProgress = false
+                        photoCaptureToken++
+                        Log.w("TitanPhoto", "Still capture request timed out before an image arrived")
+                    }
+                }, 20_000L)
             } catch (e: CameraAccessException) {
-                listener.onCameraError("Capture failed (reason ${e.reason})")
+                photoCaptureInProgress = false
+                photoImageReceived = false
+                photoCaptureToken++
+                listener.onPhotoCaptureError("Capture failed (reason ${e.reason})")
+            } catch (e: RuntimeException) {
+                photoCaptureInProgress = false
+                photoImageReceived = false
+                photoCaptureToken++
+                listener.onPhotoCaptureError("Capture failed: ${e.message ?: e.javaClass.simpleName}")
             }
+        }
+    }
+
+    private val stillCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureFailed(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            failure: CaptureFailure
+        ) {
+            photoCaptureInProgress = false
+            photoImageReceived = false
+            photoCaptureToken++
+            listener.onPhotoCaptureError("Photo capture failed")
+        }
+
+        override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) {
+            photoCaptureInProgress = false
+            photoImageReceived = false
+            photoCaptureToken++
         }
     }
 
