@@ -83,6 +83,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var lastAutoFaceSeenMs = 0L
     private var lastAutoFaceRequestMs = 0L
     private var userFocusUntilMs = 0L
+    private var userTapRegion: MeteringRectangle? = null
+    private var focusCancelToken = 0L
     /** Exposure value last used for Strong Auto smart lighting. Only touched on the camera thread. */
     @Volatile private var lastEvApplied: Float? = null
 
@@ -104,7 +106,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     @Volatile var videoGpu: VideoGpuSink? = null
     /** Preview-sized camera input, restored after a GPU recording. Set by the UI. */
     @Volatile var idleInputSize: Dim? = null
-    /** Quality profile: bitrate on both paths, temporal and detail strengths on the GPU path. Set by the UI. */
+    /** Quality profile: bitrate on both paths, spatial denoise and detail strengths on the GPU path. Set by the UI. */
     @Volatile var videoProfile: VideoProfile = VideoProfile.SMART_BALANCED
 
     // Diagnostics: the values the camera actually used, logged when a recording starts.
@@ -351,6 +353,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         lastAutoFaceSeenMs = 0L
         lastAutoFaceRequestMs = 0L
         userFocusUntilMs = 0L
+        userTapRegion = null
+        focusCancelToken++
     }
 
     private fun currentTemplate(): Int =
@@ -395,9 +399,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, cfg.ev)
         }
 
-        // Avoid camera noise reduction and prefer its highest available edge enhancement for detail.
-        // Video needs modes that keep the frame rate: FAST first. OFF would remove the camera's own denoising and leave
-        // noisy footage. Photos use HIGH_QUALITY first. Pro video keeps edges untouched: OFF first, then FAST.
+        // Keep the HAL's fast spatial noise reduction for video: disabling it made footage noisier on tested devices.
+        // FAST preserves throughput; the GL pass then applies only restrained, edge-gated cleanup.
+        // Photos use HIGH_QUALITY first. Video edge enhancement stays FAST to avoid both blur and oversharpen halos.
         val nrPref = if (videoish) intArrayOf(CameraMetadata.NOISE_REDUCTION_MODE_FAST, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
         else intArrayOf(CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY, CameraMetadata.NOISE_REDUCTION_MODE_FAST,
             CameraMetadata.NOISE_REDUCTION_MODE_OFF)
@@ -417,8 +421,15 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
         // Tone and colour grading. One curve is shared by red, green and blue, so no channel clips first (the
         // cause of pink edges). Smart lighting is applied before the cinematic curve.
-        val grading = ispGrading && cfg.filter != CinematicFilter.ORIGINAL && inf.manualPostProcessing
-        val smart = ispGrading && cfg.smartLighting != SmartLighting.OFF && inf.manualPostProcessing
+        val supportsIspToneCurve = inf.manualPostProcessing &&
+            inf.tonemapModes.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
+        val supportsIspColourMatrix = inf.manualPostProcessing &&
+            inf.colorCorrectionModes.contains(CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+        val grading = ispGrading && cfg.filter != CinematicFilter.ORIGINAL &&
+            supportsIspToneCurve && supportsIspColourMatrix
+        val smart = ispGrading && cfg.smartLighting != SmartLighting.OFF && supportsIspToneCurve
+        // The GL preview/encoder must not apply the same ISP tone or colour grade a second time.
+        videoGpu?.setIspPostProcessing(smart, grading)
         if (grading || smart) {
             var curve = if (smart) SmartLighting.curve(cfg.smartLighting, lastEvApplied)
             else CinematicGrade.identityCurve()
@@ -442,7 +453,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             if (torch) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF
         )
         val focus = cfg.proFocus
-        if (focus != null && inf.minFocusDistance > 0f && inf.afModes.contains(CameraMetadata.CONTROL_AF_MODE_OFF)) {
+        // Manual lens distance must never silently override continuous autofocus while recording.
+        // In video, preserve the HAL video-AF path unless a future explicit manual-video mode is selected.
+        if (focus != null && !recording && inf.minFocusDistance > 0f && inf.afModes.contains(CameraMetadata.CONTROL_AF_MODE_OFF)) {
             set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
             set(CaptureRequest.LENS_FOCUS_DISTANCE, focus.coerceIn(0f, inf.minFocusDistance))
         } else {
@@ -545,8 +558,59 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             result.get(CaptureResult.SCALER_CROP_REGION)?.let { lastCrop = Rect(it) }
             recordCaptureStats(result)
             if (cfg.smartLighting == SmartLighting.STRONG_AUTO) trackExposureValue(result)
+            updateVideoFaceRegion(result, info)
             updateFaceMetering(result, info)
         }
+    }
+
+
+    /**
+     * Uses Camera2 HAL face metadata as the low-cost live-video face locator. This runs on capture results,
+     * not by copying frames to the CPU. The same face-aware spatial shader is used for preview and encoder.
+     */
+    private fun updateVideoFaceRegion(result: TotalCaptureResult, inf: CamInfo?) {
+        val sink = videoGpu
+        if (!recording || !gpuRecording || sink == null || inf == null || inf.maxDetectedFaces <= 0) {
+            sink?.setFaceRegion(0f, 0f, 0f, 0f, false)
+            sink?.setFaceGeometry(0f, 0f, 0f, 0f, 0f, 0f, false)
+            return
+        }
+        val faces = result.get(CaptureResult.STATISTICS_FACES).orEmpty()
+        val face = faces.maxByOrNull { it.bounds.width().toLong() * it.bounds.height().toLong() }
+        val crop = result.get(CaptureResult.SCALER_CROP_REGION) ?: lastCrop ?: inf.activeArray
+        if (face == null || crop.width() <= 0 || crop.height() <= 0) {
+            sink.setFaceRegion(0f, 0f, 0f, 0f, false)
+            sink.setFaceGeometry(0f, 0f, 0f, 0f, 0f, 0f, false)
+            return
+        }
+        val b = Rect(face.bounds)
+        if (!b.intersect(crop)) {
+            sink.setFaceRegion(0f, 0f, 0f, 0f, false)
+            sink.setFaceGeometry(0f, 0f, 0f, 0f, 0f, 0f, false)
+            return
+        }
+        val l = ((b.left - crop.left).toFloat() / crop.width()).coerceIn(0f, 1f)
+        val t = ((b.top - crop.top).toFloat() / crop.height()).coerceIn(0f, 1f)
+        val r = ((b.right - crop.left).toFloat() / crop.width()).coerceIn(0f, 1f)
+        val bottom = ((b.bottom - crop.top).toFloat() / crop.height()).coerceIn(0f, 1f)
+        val valid = r > l && bottom > t
+        sink.setFaceRegion(l, t, r, bottom, valid)
+        // Camera2 FULL face metadata may include approximate eye/mouth landmarks. They are optional;
+        // the shader derives conservative anchors from the face box when the HAL omits them.
+        fun norm(point: android.graphics.Point?): Pair<Float, Float>? = point?.let {
+            Pair(((it.x - crop.left).toFloat() / crop.width()).coerceIn(0f, 1f),
+                ((it.y - crop.top).toFloat() / crop.height()).coerceIn(0f, 1f))
+        }
+        val leftEye = norm(face.leftEyePosition)
+        val rightEye = norm(face.rightEyePosition)
+        val mouth = norm(face.mouthPosition)
+        val haveLandmarks = leftEye != null && rightEye != null && mouth != null
+        sink.setFaceGeometry(
+            leftEye?.first ?: 0f, leftEye?.second ?: 0f,
+            rightEye?.first ?: 0f, rightEye?.second ?: 0f,
+            mouth?.first ?: 0f, mouth?.second ?: 0f,
+            valid && haveLandmarks
+        )
     }
 
     /**
@@ -559,35 +623,56 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
      */
     private fun updateFaceMetering(result: TotalCaptureResult, inf: CamInfo?) {
         if (inf == null || inf.maxDetectedFaces <= 0 ||
-            (inf.maxAfRegions <= 0 && inf.maxAeRegions <= 0) || cfg.proFocus != null) return
+            (inf.maxAfRegions <= 0 && inf.maxAeRegions <= 0) || cfg.proFocus != null && !recording) return
         val now = nowMs()
         if (now < userFocusUntilMs) return
-        val faces = result.get(CaptureResult.STATISTICS_FACES)
-        val largest = faces?.maxByOrNull { it.bounds.width().toLong() * it.bounds.height().toLong() }
-        if (largest == null) {
-            if (autoFaceRegion != null && now - lastAutoFaceSeenMs > 1_200L && now - lastAutoFaceRequestMs > 900L) {
-                if (afRegion === autoFaceRegion || afRegion == autoFaceRegion) afRegion = null
+        val faces = result.get(CaptureResult.STATISTICS_FACES).orEmpty()
+        val previous = autoFaceRegion
+        val selected = if (previous != null && faces.isNotEmpty()) {
+            val old = previous.rect
+            val nearest = faces.minByOrNull { face ->
+                val b = face.bounds
+                val dx = b.centerX() - old.centerX()
+                val dy = b.centerY() - old.centerY()
+                dx * dx + dy * dy
+            }
+            val near = nearest?.bounds?.let { b ->
+                val dx = (b.centerX() - old.centerX()) / inf.activeArray.width().toFloat()
+                val dy = (b.centerY() - old.centerY()) / inf.activeArray.height().toFloat()
+                if (dx * dx + dy * dy < 0.035f * 0.035f) nearest else null
+            }
+            val largest = faces.maxByOrNull { it.bounds.width().toLong() * it.bounds.height().toLong() }
+            // Hysteresis: do not jump to another face unless it is substantially larger.
+            if (near != null && largest != null &&
+                largest.bounds.width().toLong() * largest.bounds.height() >
+                near.bounds.width().toLong() * near.bounds.height() * 1.65f) largest else near ?: largest
+        } else faces.maxByOrNull { it.bounds.width().toLong() * it.bounds.height() }
+
+        if (selected == null) {
+            if (previous != null && now - lastAutoFaceSeenMs > 1_400L && now - lastAutoFaceRequestMs > 1_000L) {
                 autoFaceRegion = null
+                if (afRegion == previous) afRegion = null
                 lastAutoFaceRequestMs = now
                 updateRepeating(inf)
             }
             return
         }
         lastAutoFaceSeenMs = now
-        if (now - lastAutoFaceRequestMs < 450L) return
-        val bounds = android.graphics.Rect(largest.bounds)
+        // Rate-limit HAL region changes; frequent request churn can cause visible focus pumping.
+        if (now - lastAutoFaceRequestMs < 850L) return
+        val bounds = Rect(selected.bounds)
         if (!bounds.intersect(inf.activeArray)) return
-        val minArea = inf.activeArray.width().toLong() * inf.activeArray.height().toLong() / 500L
-        if (bounds.width().toLong() * bounds.height().toLong() < minArea) return
-        val candidate = MeteringRectangle(bounds, MeteringRectangle.METERING_WEIGHT_MAX)
-        val previous = autoFaceRegion
-        val movedEnough = previous == null || afRegion != autoFaceRegion ||
-            kotlin.math.abs(previous.rect.centerX() - bounds.centerX()) > inf.activeArray.width() * 0.035f ||
-            kotlin.math.abs(previous.rect.centerY() - bounds.centerY()) > inf.activeArray.height() * 0.035f ||
-            kotlin.math.abs(previous.rect.width() - bounds.width()) > inf.activeArray.width() * 0.06f
+        val minArea = inf.activeArray.width().toLong() * inf.activeArray.height().toLong() / 650L
+        if (bounds.width().toLong() * bounds.height() < minArea) return
+        val candidate = MeteringRectangle(bounds, MeteringRectangle.METERING_WEIGHT_MAX - 80)
+        val movedEnough = previous == null ||
+            kotlin.math.abs(previous.rect.centerX() - bounds.centerX()) > inf.activeArray.width() * 0.055f ||
+            kotlin.math.abs(previous.rect.centerY() - bounds.centerY()) > inf.activeArray.height() * 0.055f ||
+            kotlin.math.abs(previous.rect.width() - bounds.width()) > inf.activeArray.width() * 0.085f
         if (!movedEnough) return
         autoFaceRegion = candidate
-        afRegion = candidate
+        // A user tap has priority. Outside that short lock, face tracking supplies a gentle AF/AE bias.
+        afRegion = userTapRegion ?: candidate
         lastAutoFaceRequestMs = now
         updateRepeating(inf)
     }
@@ -598,6 +683,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         if (time <= 0L || iso <= 0) return
         val aperture = result.get(CaptureResult.LENS_APERTURE) ?: 1.8f
         val ev = SmartLighting.ev100(aperture, time / 1e9, iso)
+        if (!ev.isFinite()) return
         listener.onExposureValue(ev)
         val applied = lastEvApplied
         if (applied == null || abs(ev - applied) >= 0.5f) {
@@ -641,13 +727,25 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
         // Snapshot ISP ownership before leaving the camera thread. AI analysis and the still-photo GPU pass
         // also run when preview falls back to the plain TextureView surface.
-        val ispAlreadyApplied = ispGrading && (info?.manualPostProcessing == true)
-        val processingLevel = if (ispAlreadyApplied) SmartLighting.OFF else photoLevel
-        val processingGrade = if (ispAlreadyApplied) GradeParams.NONE else photoGrade
+        val photoInfo = info
+        val ispToneApplied = ispGrading && photoInfo != null && photoLevel != SmartLighting.OFF &&
+            photoInfo.manualPostProcessing && photoInfo.tonemapModes.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
+        val ispGradeApplied = ispGrading && photoInfo != null && photoGrade.filterActive &&
+            photoInfo.manualPostProcessing &&
+            photoInfo.tonemapModes.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE) &&
+            photoInfo.colorCorrectionModes.contains(CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+        val processingLevel = if (ispToneApplied) SmartLighting.OFF else photoLevel
+        val processingGrade = if (ispGradeApplied) GradeParams.NONE else photoGrade
         io.execute {
             // GPU processing returns null on any failure; the original JPEG is then saved unchanged.
-            val output = if (gpuPhotos) GlPhotoProcessor.process(app, bytes, processingLevel, processingGrade, app.cacheDir) ?: bytes
-            else bytes
+            val photoPrefs = Prefs(app)
+            val output = if (gpuPhotos) GlPhotoProcessor.process(
+                app, bytes, processingLevel, processingGrade, app.cacheDir,
+                faceAware = photoPrefs.faceAwareAi,
+                sceneSegmentation = photoPrefs.sceneSegmentation,
+                nafNetEnabled = photoPrefs.nafNetEnabled,
+                ev100 = lastEvApplied
+            ) ?: bytes else bytes
             val uri = media.savePhoto(output)
             val actual = uri?.let { media.probeImage(it) }
             listener.onPhotoSaved(uri, actual)
@@ -686,10 +784,27 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 (sx + half).toInt(), (sy + half).toInt()
             )
             if (!r.intersect(inf.activeArray)) return@post
-            afRegion = MeteringRectangle(r, MeteringRectangle.METERING_WEIGHT_MAX - 1)
-            userFocusUntilMs = nowMs() + 3_500L
+            val tapped = MeteringRectangle(r, MeteringRectangle.METERING_WEIGHT_MAX)
+            userTapRegion = tapped
+            afRegion = tapped
+            userFocusUntilMs = nowMs() + 3_000L
+            val token = ++focusCancelToken
             updateRepeating(inf)
             triggerAf(inf)
+            // AF_START in CONTINUOUS_VIDEO intentionally locks the current focus. Always send
+            // AF_CANCEL after the short tap lock, otherwise continuous tracking can remain frozen.
+            bg.postDelayed({
+                if (token != focusCancelToken || device == null || session == null) return@postDelayed
+                userTapRegion = null
+                userFocusUntilMs = 0L
+                afRegion = autoFaceRegion
+                try {
+                    val cancel = buildRequest(device!!, inf, currentTemplate(), still = false)
+                    cancel.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+                    session?.capture(cancel.build(), null, bg)
+                } catch (_: Exception) { }
+                updateRepeating(inf)
+            }, 3_000L)
         }
     }
 
@@ -966,10 +1081,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     }
 
     /**
-     * Captures a computational burst (five frames are requested by the UI). Exposure compensation remains
-     * constant; AE stays enabled and measured exposure time/ISO are recorded for every frame. This avoids
-     * large bracket differences and lets robust fusion reject moving/inconsistent pixels. The camera's
-     * supported stream speed determines the actual burst duration; this API does not promise 20 fps.
+     * Captures a computational exposure bracket. Each requested compensation value is applied through
+     * Camera2 AE; measured exposure time/ISO are recorded for every frame and used by the radiance merge.
+     * The UI supplies distinct values supported by the camera and keeps a zero-EV reference in the set.
+     * The camera's supported stream speed determines actual burst duration; this API does not promise 20 fps.
      */
     fun captureHdr(evSteps: IntArray, referenceIndex: Int) {
         bg.post {
@@ -1257,7 +1372,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                     cancelled = { hdrCancel }
                 )
                 val enhanced = if (gpuPhotos) {
-                    GlPhotoProcessor.process(app, bytes, SmartLighting.OFF, GradeParams.NONE, app.cacheDir) ?: bytes
+                    GlPhotoProcessor.process(app, bytes, SmartLighting.OFF, GradeParams.NONE, app.cacheDir, Prefs(app).faceAwareAi, Prefs(app).sceneSegmentation, Prefs(app).nafNetEnabled) ?: bytes
                 } else bytes
                 val uri = media.savePhoto(enhanced)
                 listener.onHdrDone(uri, if (uri == null) "HDR photo could not be saved" else null)

@@ -4,6 +4,11 @@ import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.ContentValues
 import android.graphics.BitmapFactory
+import android.graphics.Bitmap
+import androidx.exifinterface.media.ExifInterface
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
 import android.media.MediaMetadataRetriever
 import android.content.Context
 import android.net.Uri
@@ -26,22 +31,78 @@ class MediaStoreSaver(context: Context) {
 
     private fun stamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
+    /**
+     * PNG is the default gallery format. Already-encoded PNG data is passed through unchanged;
+     * JPEG fallback captures are losslessly re-encoded to PNG when memory permits. If conversion
+     * fails, the original JPEG is retained rather than losing a captured photo.
+     */
     fun savePhoto(bytes: ByteArray): Uri? {
+        val pngBytes = normalisePhotoToPng(bytes)
+        val isPng = pngBytes != null
+        val payload = pngBytes ?: bytes
+        val extension = if (isPng) "png" else "jpg"
+        val mime = if (isPng) "image/png" else "image/jpeg"
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "TitanOptics_${stamp()}.jpg")
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.DISPLAY_NAME, "TitanOptics_${stamp()}.$extension")
+            put(MediaStore.Images.Media.MIME_TYPE, mime)
             put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/TitanOptics")
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
         return try {
             val stream = resolver.openOutputStream(uri) ?: throw IOException("no output stream")
-            stream.use { it.write(bytes) }
+            stream.use { it.write(payload) }
             publish(uri)
             uri
         } catch (e: IOException) {
             resolver.delete(uri, null, null)
             null
+        }
+    }
+
+
+    private fun normalisePhotoToPng(bytes: ByteArray): ByteArray? {
+        if (bytes.size >= 8 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte() &&
+            bytes[4] == 0x0D.toByte() && bytes[5] == 0x0A.toByte() &&
+            bytes[6] == 0x1A.toByte() && bytes[7] == 0x0A.toByte()) return bytes
+
+        var bitmap: Bitmap? = null
+        var temp: File? = null
+        return try {
+            temp = File.createTempFile("titan_png_", ".png", appContext.cacheDir)
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inScaled = false
+            }) ?: return null
+            bitmap = decoded
+            val out = ByteArrayOutputStream()
+            if (!decoded.compress(Bitmap.CompressFormat.PNG, 100, out)) return null
+            var encoded = out.toByteArray()
+
+            // Keep the source orientation tag on the PNG. AndroidX ExifInterface supports PNG
+            // eXIf chunks; if a device build cannot rewrite it, the PNG pixels remain intact.
+            runCatching {
+                val orientation = ExifInterface(ByteArrayInputStream(bytes)).getAttribute(ExifInterface.TAG_ORIENTATION)
+                if (!orientation.isNullOrBlank()) {
+                    val exifFile = temp ?: return@runCatching
+                    exifFile.writeBytes(encoded)
+                    val exif = ExifInterface(exifFile.absolutePath)
+                    exif.setAttribute(ExifInterface.TAG_ORIENTATION, orientation)
+                    exif.saveAttributes()
+                    encoded = exifFile.readBytes()
+                }
+            }
+            encoded
+        } catch (e: OutOfMemoryError) {
+            android.util.Log.w("TitanMediaStore", "PNG conversion skipped by memory pressure; preserving original JPEG")
+            null
+        } catch (e: Exception) {
+            android.util.Log.w("TitanMediaStore", "PNG conversion failed; preserving original JPEG", e)
+            null
+        } finally {
+            bitmap?.recycle()
+            temp?.delete()
         }
     }
 

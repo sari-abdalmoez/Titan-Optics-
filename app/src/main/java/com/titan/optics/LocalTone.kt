@@ -47,7 +47,7 @@ object LocalTone {
     fun params(level: Int, ev: Float?): ToneParams = when (level) {
         SmartLighting.MEDIUM -> ToneParams(0.03f, 1.0f, 0.70f, 0.8f)
         SmartLighting.STRONG_AUTO -> {
-            val e = ev ?: 8f
+            val e = ev?.takeIf { it.isFinite() } ?: 8f
             val dark = ((12f - e) / 8f).coerceIn(0f, 1f)
             val bright = ((e - 10f) / 6f).coerceIn(0f, 1f)
             ToneParams(0.03f + 0.07f * dark, 1.0f + 0.5f * bright, 0.70f - 0.05f * bright, 1f)

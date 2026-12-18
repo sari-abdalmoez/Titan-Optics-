@@ -7,14 +7,14 @@ import org.junit.Test
 class SelectionTest {
 
     @Test
-    fun videoDefaultsToTwoKWhenOffered() {
+    fun videoDefaultsToFullHdWhenOffered() {
         val options = listOf(Dim(3840, 2160), Dim(2560, 1440), Dim(1920, 1080))
-        assertEquals(1, Selection.defaultVideoIndex(options))
+        assertEquals(2, Selection.defaultVideoIndex(options))
     }
 
     @Test
-    fun videoFallsBackToLargestNotAboveTwoKWhenNoTwoKExists() {
-        val options = listOf(Dim(3840, 2160), Dim(1920, 1080), Dim(1280, 720))
+    fun videoFallsBackTo720pWhenFullHdIsUnavailable() {
+        val options = listOf(Dim(3840, 2160), Dim(1280, 720))
         assertEquals(1, Selection.defaultVideoIndex(options))
     }
 

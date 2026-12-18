@@ -67,6 +67,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private lateinit var previewFrame: AspectFrameLayout
     private lateinit var grid: GridOverlayView
     private lateinit var focusView: FocusView
+    private lateinit var proScopes: ProScopesView
     private lateinit var flashOverlay: View
     private lateinit var statusText: TextView
     private lateinit var recTimer: TextView
@@ -141,6 +142,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
     }
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
+    private var scopesSamplePending = false
+    private val scopesSampler = Runnable { sampleProScopes() }
     private var videoProbing = false
     private var probeToken = 0
     private var orientationListener: OrientationEventListener? = null
@@ -184,6 +187,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         previewFrame = findViewById(R.id.preview_frame)
         grid = findViewById(R.id.grid_overlay)
         focusView = findViewById(R.id.focus_view)
+        proScopes = findViewById(R.id.pro_scopes)
         flashOverlay = findViewById(R.id.flash_overlay)
         statusText = findViewById(R.id.status_text)
         recTimer = findViewById(R.id.rec_timer)
@@ -223,6 +227,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         super.onResume()
         orientationListener?.enable()
         grid.visibility = if (prefs.grid) View.VISIBLE else View.GONE
+        updateProPanel() // Refresh Pro scope toggles after returning from Settings.
         if (!cameraGranted()) {
             showPermissionPrompt()
             return
@@ -231,7 +236,24 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             previewFallbackTried = false
             previewSizeOverride = null
             lastPreviewFrameMs = 0L
-            startCamera()
+            val st = texture.surfaceTexture
+            val shouldUseGpu = prefs.gpuPreview && !glFailed
+            if (st != null && shouldUseGpu != (gl != null)) {
+                // The GPU preview preference is applied on return from Settings without requiring a process restart.
+                val previousGl = gl
+                val previousSurface = surface
+                gl = null
+                surface = null
+                engine.stop {
+                    ui.post {
+                        if (previousGl != null) previousGl.release() else previousSurface?.release()
+                        surface = createPreviewSurface(st)
+                        startCamera()
+                    }
+                }
+            } else {
+                startCamera()
+            }
         }
     }
 
@@ -242,6 +264,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         cancelCountdown()
         ui.removeCallbacks(tick)
         ui.removeCallbacks(previewWatchdog)
+        ui.removeCallbacks(scopesSampler)
+        scopesSamplePending = false
         running = false
         lastPreviewFrameMs = 0L
         engine.stop()
@@ -277,13 +301,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 Log.e(PREVIEW_TAG, "Could not configure preview buffer", e)
                 st.setDefaultBufferSize(1280, 720)
             }
-            // Start with the direct TextureView path. Optional GL preview can be enabled later only after
-            // a real frame has been observed; persisted settings must never black-screen app startup.
+            // Keep direct TextureView as the default for startup reliability. When the user explicitly
+            // enables GPU preview, createPreviewSurface installs the GL renderer with a watchdog fallback.
             gl = null
-            engine.ispGrading = true
-            engine.gpuPhotos = true
-            engine.videoGpu = null
-            surface = Surface(st)
+            surface = createPreviewSurface(st)
             if (cameraGranted()) startCamera()
         }
 
@@ -293,11 +314,18 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
             ui.removeCallbacks(previewWatchdog)
+            ui.removeCallbacks(scopesSampler)
+            scopesSamplePending = false
+            proScopes.clear()
             lastPreviewFrameMs = 0L
             running = false
             val old = surface
+            val oldGl = gl
             surface = null
-            engine.stop { old?.release() }
+            gl = null
+            engine.stop {
+                if (oldGl != null) oldGl.release() else old?.release()
+            }
             return true
         }
 
@@ -305,6 +333,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             lastPreviewFrameMs = SystemClock.elapsedRealtime()
             // A real TextureView update proves the camera stream reached the display surface.
             if (statusText.visibility == View.VISIBLE && running) hideStatus()
+            requestProScopesSample()
         }
     }
 
@@ -313,7 +342,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
      * A watchdog switches back if no frame is drawn within 2.5 seconds, so a driver problem cannot blank the screen.
      */
     private fun createPreviewSurface(st: SurfaceTexture): Surface {
-        // Kept for explicit opt-in experiments; normal startup always uses the direct TextureView path.
+        // The preference is opt-in; the default direct path avoids depending on vendor EGL drivers at startup.
         if (!prefs.gpuPreview || glFailed) {
             engine.ispGrading = true
             engine.gpuPhotos = true
@@ -537,13 +566,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val renderer = gl
         if (renderer != null) renderer.setBufferSize(pd.w, pd.h)
         else texture.surfaceTexture?.setDefaultBufferSize(pd.w, pd.h)
-        // The container follows the displayed (rotated) buffer aspect, not the raw sensor-buffer aspect.
-        // A quarter-turn swaps width and height; this avoids a sideways/incorrectly proportioned preview.
-        val rotation = previewRotation(inf)
-        val quarterTurn = rotation == 90 || rotation == 270
-        val targetAspect = maxOf(ratio, 1.0 / ratio).toFloat()
-        // AspectFrameLayout expects displayed height / width. Rotation swaps the target axes.
-        previewFrame.setHeightPerWidth(if (quarterTurn) targetAspect else 1f / targetAspect)
+        // The viewport fills the available display area. configureTransform() below applies
+        // the selected stream ratio with a centered crop rather than shrinking the preview view.
         configureTransform()
         previewFrame.post { configureTransform() }
         return true
@@ -942,27 +966,28 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
     }
 
-    /** Five-frame constant-exposure computational burst for still photos. */
+    /** Multi-frame bracketed computational HDR for still photos. */
     private fun captureStill() {
         val inf = info ?: return
         if (prefs.hdr && hdrSupported(inf)) {
             hdrRunning = true
-            showHdrProgress(0, hdrEvSteps(inf).size)
-            engine.captureHdr(hdrEvSteps(inf), referenceIndex = 2)
+            val bracket = hdrEvSteps(inf)
+            showHdrProgress(0, bracket.size)
+            engine.captureHdr(bracket, referenceIndex = bracket.indexOf(0).coerceAtLeast(0))
         } else {
             takePhoto()
         }
     }
 
     /**
-     * Five identical, short AE-controlled exposures. This follows the core HDR+ burst principle:
-     * constant exposure makes alignment and robust fusion safer than a wide exposure bracket.
-     * The camera chooses exposure from the live scene; the capture engine records measured time/ISO.
+     * Exposure-compensation samples centred on zero EV. Each index is clamped to this camera's
+     * range; narrow ranges reduce the burst to three distinct samples.
      */
-    private fun hdrEvSteps(inf: CamInfo): IntArray = IntArray(5) { 0 }
+    private fun hdrEvSteps(inf: CamInfo): IntArray =
+        com.titan.optics.hdr.HdrBracket.steps(inf.evMin, inf.evMax, inf.evStep)
 
-    /** Constant-exposure burst does not require exposure-compensation range. */
-    private fun hdrSupported(inf: CamInfo): Boolean = true
+    /** HDR needs a real bracket; cameras without both positive and negative compensation use a normal photo. */
+    private fun hdrSupported(inf: CamInfo): Boolean = hdrEvSteps(inf).size >= 3
 
     private fun showHdrProgress(done: Int, total: Int) {
         evLabel.text = "HDR $done/$total"
@@ -1022,6 +1047,76 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     // ---- PRO mode: the same settings as the normal camera, in one row like the reference ------------
+
+    private fun requestProScopesSample() {
+        if (scopesSamplePending || !::texture.isInitialized || !texture.isAvailable) return
+        if (settings.mode != Mode.PRO || !(prefs.showHistogram || prefs.showZebra || prefs.showFocusPeaking)) return
+        scopesSamplePending = true
+        ui.postDelayed(scopesSampler, 700L)
+    }
+
+    /**
+     * A 96x54 snapshot is used only for optional Pro overlays at low frequency. The scope path is
+     * isolated from Camera2 capture and recording, and is automatically slowed under thermal load.
+     */
+    private fun sampleProScopes() {
+        scopesSamplePending = false
+        if (settings.mode != Mode.PRO || !texture.isAvailable || !(prefs.showHistogram || prefs.showZebra || prefs.showFocusPeaking)) {
+            proScopes.clear()
+            return
+        }
+        try {
+            val w = 96
+            val h = 54
+            val bitmap = texture.getBitmap(w, h)
+            if (bitmap != null) {
+                try {
+                    val pixels = IntArray(w * h)
+                    bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+                    val luminance = FloatArray(pixels.size)
+                    val histogram = FloatArray(32)
+                    val zebra = BooleanArray(pixels.size)
+                    for (i in pixels.indices) {
+                        val c = pixels[i]
+                        val r = ((c shr 16) and 0xFF) / 255f
+                        val g = ((c shr 8) and 0xFF) / 255f
+                        val b = (c and 0xFF) / 255f
+                        val l = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                        luminance[i] = l
+                        histogram[(l * 31f).toInt().coerceIn(0, 31)]++
+                        zebra[i] = l >= 0.96f
+                    }
+                    val focus = BooleanArray(pixels.size)
+                    for (y in 1 until h - 1) for (x in 1 until w - 1) {
+                        val i = y * w + x
+                        val gx = -luminance[i - w - 1] - 2f * luminance[i - 1] - luminance[i + w - 1] +
+                            luminance[i - w + 1] + 2f * luminance[i + 1] + luminance[i + w + 1]
+                        val gy = -luminance[i - w - 1] - 2f * luminance[i - w] - luminance[i - w + 1] +
+                            luminance[i + w - 1] + 2f * luminance[i + w] + luminance[i + w + 1]
+                        focus[i] = gx * gx + gy * gy > 0.20f
+                    }
+                    proScopes.update(
+                        histogram, zebra, focus, w, h,
+                        prefs.showHistogram, prefs.showZebra, prefs.showFocusPeaking
+                    )
+                } finally {
+                    bitmap.recycle()
+                }
+            }
+        } catch (e: OutOfMemoryError) {
+            Log.w(PREVIEW_TAG, "Pro scopes paused by memory pressure")
+            proScopes.clear()
+        } catch (e: RuntimeException) {
+            Log.w(PREVIEW_TAG, "Pro scopes unavailable: ${e.message}")
+            proScopes.clear()
+        }
+        val thermal = getSystemService(PowerManager::class.java)?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
+        val nextDelay = if (thermal >= PowerManager.THERMAL_STATUS_MODERATE) 1800L else 900L
+        if (settings.mode == Mode.PRO && (prefs.showHistogram || prefs.showZebra || prefs.showFocusPeaking)) {
+            scopesSamplePending = true
+            ui.postDelayed(scopesSampler, nextDelay)
+        }
+    }
 
     private enum class ProParam { ISO, SPEED, EV, FOCUS, WHITE_BALANCE }
     private var proParam = ProParam.ISO
@@ -1098,6 +1193,13 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val inf = info
         val show = settings.mode == Mode.PRO && inf != null
         proPanel.visibility = if (show) View.VISIBLE else View.GONE
+        val scopesEnabled = prefs.showHistogram || prefs.showZebra || prefs.showFocusPeaking
+        proScopes.visibility = if (settings.mode == Mode.PRO && scopesEnabled) View.VISIBLE else View.GONE
+        if (settings.mode != Mode.PRO || !scopesEnabled) {
+            ui.removeCallbacks(scopesSampler)
+            scopesSamplePending = false
+            proScopes.clear()
+        } else requestProScopesSample()
         if (!show || inf == null) return
 
         val manualOk = inf.manualSensor && inf.isoRange != null && inf.exposureRangeNs != null
@@ -1700,7 +1802,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         items += "Grid lines: " + (if (prefs.grid) "On" else "Off")
         actions += { toggleGrid() }
         if (!recording && hdrSupported(inf)) {
-            items += "HDR (3 exposures): " + (if (prefs.hdr) "On" else "Off")
+            items += "HDR bracket (3–5 exposures): " + (if (prefs.hdr) "On" else "Off")
             actions += { toggleHdr() }
         }
         items += "Cinematic filter: ${settings.filter.label}"

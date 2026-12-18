@@ -24,6 +24,15 @@ interface VideoGpuSink {
         onFailure: (String) -> Unit
     ): Boolean
 
+    /** Supplies a camera-space face rectangle for spatial-only skin-aware video processing. */
+    fun setFaceRegion(left: Float, top: Float, right: Float, bottom: Float, enabled: Boolean)
+
+    /** Optional Camera2 eye/mouth anchor points in normalized sensor coordinates (top-left origin). */
+    fun setFaceGeometry(leftEyeX: Float, leftEyeY: Float, rightEyeX: Float, rightEyeY: Float, mouthX: Float, mouthY: Float, enabled: Boolean)
+
+    /** Prevents the GL pass from repeating tone/color processing already applied by the camera ISP. */
+    fun setIspPostProcessing(smartToneApplied: Boolean, colorGradeApplied: Boolean)
+
     /** Stops drawing into the encoder and destroys its EGL surface. Safe to call when nothing is attached. */
     fun detachEncoder()
 }

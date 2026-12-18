@@ -1,8 +1,8 @@
 package com.titan.optics
 
 /**
- * Scene analysis for Titan Smart Lighting. It works from a luminance histogram (256 bins, display-referred),
- * which the GPU preview reads back from its 64x48 base layer and the photo path computes from a downscaled copy.
+ * Scene analysis for Titan Smart Lighting. Still photos use a 256-bin display-referred histogram computed
+ * from a downscaled copy. Live video uses Camera2 exposure metadata directly to avoid a synchronous GPU readback.
  *
  * Rules, all bounded:
  * - Lift the shadows only when the scene is actually dark, and in proportion to how many pixels are dark.
@@ -50,49 +50,36 @@ object SmartLightingAnalyzer {
         )
     }
 
-    /** Target tone for one analysis step. [level] is SmartLighting.OFF, MEDIUM or STRONG_AUTO. */
-    fun target(s: Stats, level: Int): ToneParams {
+    /** Target tone for one still-image analysis step. [ev100] is an optional camera-meter estimate. */
+    fun target(s: Stats, level: Int, ev100: Float? = null): ToneParams {
         if (level == SmartLighting.OFF) return ToneParams(0f, 0f, 1f, 0f)
-        val strength = if (level == SmartLighting.STRONG_AUTO) 1f else 0.6f
+        val strength = if (level == SmartLighting.STRONG_AUTO) 1f else 0.62f
         val mid = s.p50 / 255f
-        // 1 for a dark scene, 0 at or above mid-grey. A bright scene therefore gets no lift.
-        val darkness = ((0.45f - mid) / 0.35f).coerceIn(0f, 1f)
-        val lift = (0.10f * darkness * (0.5f + s.shadows) * strength).coerceIn(0f, 0.10f)
-        val needHighlight = ((s.clipped - 0.01f) / 0.08f).coerceIn(0f, 1f)
-        val knee = 0.70f - 0.10f * needHighlight * strength
-        val highlight = 1.0f + 0.5f * needHighlight * strength
+        val histogramDarkness = ((0.45f - mid) / 0.35f).coerceIn(0f, 1f)
+        // EV100 adds a useful low-light cue when auto-exposure has already lifted the preview histogram.
+        // It is deliberately blended rather than allowed to override image statistics.
+        val exposureDarkness = ev100?.takeIf { it.isFinite() }?.let {
+            ((10.5f - it) / 7.0f).coerceIn(0f, 1f)
+        } ?: histogramDarkness
+        val darkness = (histogramDarkness * 0.72f + exposureDarkness * 0.28f).coerceIn(0f, 1f)
+        val lift = (0.105f * darkness * (0.48f + s.shadows.coerceIn(0f, 1f)) * strength).coerceIn(0f, 0.105f)
+        val needHighlight = ((s.clipped - 0.008f) / 0.075f).coerceIn(0f, 1f)
+        val exposureBright = ev100?.takeIf { it.isFinite() }?.let { ((it - 12.0f) / 4.0f).coerceIn(0f, 1f) } ?: 0f
+        val highlightNeed = maxOf(needHighlight, exposureBright * 0.35f)
+        val knee = 0.73f - 0.08f * highlightNeed * strength
+        val highlight = 1.0f + 0.55f * highlightNeed * strength
         return ToneParams(lift, highlight, knee, 1f)
     }
-}
 
-/**
- * Temporal smoothing of the tone target, so the picture does not flicker from frame to frame.
- * Each step moves a fraction [alpha] of the way to the target, and no parameter moves more than [maxStep].
- */
-class ToneSmoother(private val alpha: Float = 0.15f, private val maxStep: Float = 0.02f) {
-    private var current: ToneParams? = null
-
-    fun step(target: ToneParams): ToneParams {
-        val c = current
-        if (c == null) {
-            current = target
-            return target
-        }
-        fun move(from: Float, to: Float): Float {
-            val delta = (alpha * (to - from)).coerceIn(-maxStep, maxStep)
-            return from + delta
-        }
-        val next = ToneParams(
-            lift = move(c.lift, target.lift),
-            highlight = move(c.highlight, target.highlight),
-            knee = move(c.knee, target.knee),
-            strength = target.strength
-        )
-        current = next
-        return next
+    /** Video tone target from current Camera2 metadata; avoids a synchronous GPU readback every frame. */
+    fun targetFromExposure(level: Int, ev100: Float?): ToneParams {
+        if (level == SmartLighting.OFF) return ToneParams(0f, 0f, 1f, 0f)
+        if (level == SmartLighting.MEDIUM) return ToneParams(0.025f, 1.0f, 0.74f, 0.72f)
+        val e = ev100?.takeIf { it.isFinite() } ?: 7.5f
+        val dark = ((10.5f - e) / 7.0f).coerceIn(0f, 1f)
+        val bright = ((e - 12.0f) / 4.0f).coerceIn(0f, 1f)
+        val lift = 0.018f + 0.082f * dark
+        return ToneParams(lift, 1.0f + 0.5f * bright, 0.74f - 0.055f * bright, 1f)
     }
 
-    fun reset() {
-        current = null
-    }
 }

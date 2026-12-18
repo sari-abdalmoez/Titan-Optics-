@@ -35,14 +35,17 @@ class FrameBudget(private val targetMs: Float = 1000f / 30f) {
 
     private fun recompute() {
         val average = if (count == 0) 0f else window.take(count).average().toFloat()
+        // Degrade optional shader strength gradually instead of abruptly disabling all processing.
+        // The base camera/encoder path remains untouched, so frame delivery takes priority under load.
         val load = when {
-            average > targetMs * 1.6f -> 0f
-            average > targetMs * 1.15f -> 0.5f
+            average > targetMs * 1.6f -> 0.25f
+            average > targetMs * 1.15f -> 0.45f
             else -> 1f
         }
         val thermalCap = when {
-            thermal >= 3 -> 0f
-            thermal == 2 -> 0.5f
+            thermal >= 4 -> 0f
+            thermal >= 3 -> 0.25f
+            thermal == 2 -> 0.45f
             else -> 1f
         }
         val wanted = minOf(load, thermalCap)

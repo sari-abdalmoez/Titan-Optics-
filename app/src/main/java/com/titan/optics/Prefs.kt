@@ -90,9 +90,37 @@ class Prefs(context: Context) {
         get() = sp.getInt("smartLighting", 2).coerceIn(0, 2)
         set(value) { sp.edit().putInt("smartLighting", value.coerceIn(0, 2)).apply() }
 
+
+    /** Optional still-photo AI stages. Each can be disabled independently on slower devices. */
+    var faceAwareAi: Boolean
+        get() = sp.getBoolean("faceAwareAi", true)
+        set(value) { sp.edit().putBoolean("faceAwareAi", value).apply() }
+
+    var sceneSegmentation: Boolean
+        get() = sp.getBoolean("sceneSegmentation", true)
+        set(value) { sp.edit().putBoolean("sceneSegmentation", value).apply() }
+
+    var nafNetEnabled: Boolean
+        get() = sp.getBoolean("nafNetEnabled", true)
+        set(value) { sp.edit().putBoolean("nafNetEnabled", value).apply() }
+
     var hevc: Boolean
         get() = sp.getBoolean("hevc", false)
         set(value) { sp.edit().putBoolean("hevc", value).apply() }
+
+
+    /** Optional live Pro-mode tools sampled from a tiny preview bitmap; never affect capture output. */
+    var showHistogram: Boolean
+        get() = sp.getBoolean("showHistogram", false)
+        set(value) { sp.edit().putBoolean("showHistogram", value).apply() }
+
+    var showZebra: Boolean
+        get() = sp.getBoolean("showZebra", false)
+        set(value) { sp.edit().putBoolean("showZebra", value).apply() }
+
+    var showFocusPeaking: Boolean
+        get() = sp.getBoolean("showFocusPeaking", false)
+        set(value) { sp.edit().putBoolean("showFocusPeaking", value).apply() }
 
     var filter: CinematicFilter
         get() = CinematicFilter.values().getOrElse(sp.getInt("cinematic_filter", 0)) {

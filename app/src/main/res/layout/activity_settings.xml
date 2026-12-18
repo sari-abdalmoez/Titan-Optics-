@@ -42,6 +42,8 @@
 
         <!-- Smart features -->
         <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
             style="@style/SettingsSection"
             android:text="SMART FEATURES" />
 
@@ -105,10 +107,35 @@
                     android:textSize="13sp"
                     android:textStyle="bold" />
             </LinearLayout>
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:layout_marginTop="12dp"
+                android:layout_marginBottom="12dp"
+                android:background="#2C2C2E" />
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Computational HDR bracket (3–5 sensor-supported exposures)"
+                    android:textColor="#FFFFFF"
+                    android:textSize="15sp" />
+                <Switch
+                    android:id="@+id/sw_hdr"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+            </LinearLayout>
         </LinearLayout>
 
         <!-- Display -->
         <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
             style="@style/SettingsSection"
             android:text="DISPLAY" />
 
@@ -134,6 +161,76 @@
                 android:id="@+id/sw_grid"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Live histogram (Pro mode)"
+                    android:textColor="#FFFFFF"
+                    android:textSize="15sp" />
+                <Switch
+                    android:id="@+id/sw_histogram"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+            </LinearLayout>
+            <View android:layout_width="match_parent" android:layout_height="1dp" android:layout_marginTop="10dp" android:layout_marginBottom="10dp" android:background="#2C2C2E" />
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Highlight warning (zebra estimate)"
+                    android:textColor="#FFFFFF"
+                    android:textSize="15sp" />
+                <Switch
+                    android:id="@+id/sw_zebra"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+            </LinearLayout>
+            <View android:layout_width="match_parent" android:layout_height="1dp" android:layout_marginTop="10dp" android:layout_marginBottom="10dp" android:background="#2C2C2E" />
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Focus peaking (edge guide)"
+                    android:textColor="#FFFFFF"
+                    android:textSize="15sp" />
+                <Switch
+                    android:id="@+id/sw_focus_peaking"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+            </LinearLayout>
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="These optional guides sample a small preview image in Pro mode. They do not change captured photos or video."
+                android:textColor="#8E8E93"
+                android:textSize="12sp" />
         </LinearLayout>
 
         <LinearLayout
@@ -182,8 +279,89 @@
                 android:layout_height="wrap_content" />
         </LinearLayout>
 
+        <!-- On-device photo AI controls -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            style="@style/SettingsSection"
+            android:text="PHOTO AI" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Face detail protection + soft hair-region estimate"
+                    android:textColor="#FFFFFF"
+                    android:textSize="15sp" />
+                <Switch
+                    android:id="@+id/sw_face_ai"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+            </LinearLayout>
+
+            <View android:layout_width="match_parent" android:layout_height="1dp" android:layout_marginTop="10dp" android:layout_marginBottom="10dp" android:background="#2C2C2E" />
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Scene analysis + person/background mask"
+                    android:textColor="#FFFFFF"
+                    android:textSize="15sp" />
+                <Switch
+                    android:id="@+id/sw_scene_segmentation"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+            </LinearLayout>
+
+            <View android:layout_width="match_parent" android:layout_height="1dp" android:layout_marginTop="10dp" android:layout_marginBottom="10dp" android:background="#2C2C2E" />
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="NAFNet neural denoising (dark photos, GPU only)"
+                    android:textColor="#FFFFFF"
+                    android:textSize="15sp" />
+                <Switch
+                    android:id="@+id/sw_nafnet"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+            </LinearLayout>
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="AI runs locally on still photos. Person/background is pixel-masked; scene categories use image labels, not separate sky/tree/building masks. Hair protection is approximate, not individual-strand segmentation. Unsupported models or low memory fall back safely."
+                android:textColor="#8E8E93"
+                android:textSize="12sp" />
+        </LinearLayout>
+
         <!-- Stabilisation: each switch is shown as a real option; the camera applies it only if it exists -->
         <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
             style="@style/SettingsSection"
             android:text="STABILIZATION" />
 
@@ -245,6 +423,8 @@
 
         <!-- Diagnostics: the last crash, so a closing screen can be explained -->
         <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
             style="@style/SettingsSection"
             android:text="DIAGNOSTICS" />
 
@@ -277,6 +457,8 @@
 
         <!-- Video quality profile -->
         <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
             style="@style/SettingsSection"
             android:text="VIDEO QUALITY" />
 
@@ -291,7 +473,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Temporal noise reduction and detail apply to the GPU path (preview and video). The standard path keeps the camera's own processing."
+                android:text="Spatial noise reduction and detail are applied independently to each video frame. No previous-frame blending is used."
                 android:textColor="#8E8E93"
                 android:textSize="12sp" />
 
@@ -345,6 +527,8 @@
 
         <!-- Video -->
         <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
             style="@style/SettingsSection"
             android:text="VIDEO" />
 

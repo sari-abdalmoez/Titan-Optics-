@@ -5,14 +5,14 @@ plugins {
 
 android {
     namespace = "com.titan.optics"
-    compileSdk = 35
+    compileSdk = 34
 
     defaultConfig {
         applicationId = "com.titan.optics"
         minSdk = 30
         targetSdk = 34
-        versionCode = 18
-        versionName = "18.0"
+        versionCode = 26
+        versionName = "26.0"
     }
 
     compileOptions {
@@ -20,15 +20,13 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    kotlinOptions {
+        jvmTarget = "17"
+    }
 
     androidResources {
         noCompress += "tflite"
-    }
-}
-
-kotlin {
-    compilerOptions {
-        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.fromTarget("17")
+        noCompress += "task"
     }
 }
 
@@ -46,6 +44,9 @@ dependencies {
     implementation("com.google.mlkit:face-detection:16.1.7")
     implementation("com.google.mlkit:image-labeling:17.0.9")
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
+
+    // Offline single-image hair matte from the bundled MediaPipe Image Segmenter model.
+    implementation("com.google.mediapipe:tasks-vision:0.10.14")
 
     testImplementation("junit:junit:4.13.2")
 }

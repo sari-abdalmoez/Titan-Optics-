@@ -129,3 +129,103 @@ class ShutterView @JvmOverloads constructor(
         }
     }
 }
+
+
+/**
+ * Lightweight Pro-mode scopes. It consumes a tiny, periodic preview sample (not the video pipeline),
+ * so zebra and focus-peaking guides never alter the saved image or recorded frames.
+ */
+class ProScopesView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null
+) : View(context, attrs) {
+    private val density = resources.displayMetrics.density
+    private var histogram = FloatArray(32)
+    private var overexposed = BooleanArray(0)
+    private var focusEdges = BooleanArray(0)
+    private var sampleWidth = 0
+    private var sampleHeight = 0
+    private var showHistogram = false
+    private var showZebra = false
+    private var showFocusPeaking = false
+
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.25f * density
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+
+    fun update(
+        bins: FloatArray,
+        zebra: BooleanArray,
+        focus: BooleanArray,
+        width: Int,
+        height: Int,
+        histogramEnabled: Boolean,
+        zebraEnabled: Boolean,
+        focusEnabled: Boolean
+    ) {
+        histogram = bins.copyOf()
+        overexposed = zebra
+        focusEdges = focus
+        sampleWidth = width
+        sampleHeight = height
+        showHistogram = histogramEnabled
+        showZebra = zebraEnabled
+        showFocusPeaking = focusEnabled
+        visibility = if (histogramEnabled || zebraEnabled || focusEnabled) View.VISIBLE else View.GONE
+        invalidate()
+    }
+
+    fun clear() {
+        histogram = FloatArray(32)
+        overexposed = BooleanArray(0)
+        focusEdges = BooleanArray(0)
+        visibility = View.GONE
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (sampleWidth <= 0 || sampleHeight <= 0) return
+        val cellW = width.toFloat() / sampleWidth
+        val cellH = height.toFloat() / sampleHeight
+        if (showZebra && overexposed.size == sampleWidth * sampleHeight) {
+            linePaint.color = Color.WHITE
+            for (i in overexposed.indices) if (overexposed[i]) {
+                val x = (i % sampleWidth) * cellW
+                val y = (i / sampleWidth) * cellH
+                canvas.drawLine(x, y + cellH, x + cellW, y, linePaint)
+            }
+        }
+        if (showFocusPeaking && focusEdges.size == sampleWidth * sampleHeight) {
+            fillPaint.color = Color.argb(215, 0, 230, 170)
+            for (i in focusEdges.indices) if (focusEdges[i]) {
+                val x = (i % sampleWidth) * cellW
+                val y = (i / sampleWidth) * cellH
+                canvas.drawCircle(x + cellW * 0.5f, y + cellH * 0.5f, maxOf(1f, density * 0.9f), fillPaint)
+            }
+        }
+        if (showHistogram) drawHistogram(canvas)
+    }
+
+    private fun drawHistogram(canvas: Canvas) {
+        val panelW = minOf(width * 0.42f, 156f * density)
+        val panelH = 56f * density
+        val left = width - panelW - 12f * density
+        val top = 12f * density
+        fillPaint.color = Color.argb(168, 0, 0, 0)
+        canvas.drawRoundRect(left, top, left + panelW, top + panelH, 8f * density, 8f * density, fillPaint)
+        val maxBin = (histogram.maxOrNull() ?: 1f).coerceAtLeast(1f)
+        linePaint.color = Color.WHITE
+        linePaint.strokeWidth = 1.5f * density
+        val usableW = panelW - 12f * density
+        val usableH = panelH - 14f * density
+        for (i in histogram.indices) {
+            val x = left + 6f * density + (i + 0.5f) * usableW / histogram.size
+            val y = top + panelH - 7f * density
+            val bar = histogram[i] / maxBin * usableH
+            canvas.drawLine(x, y, x, y - bar, linePaint)
+        }
+    }
+}

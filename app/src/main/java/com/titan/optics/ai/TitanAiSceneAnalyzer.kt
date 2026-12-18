@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.RectF
+import android.content.Context
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
 import com.google.android.gms.tasks.Task
@@ -40,12 +41,14 @@ object TitanAiSceneAnalyzer {
     // Never let timed-out ML inference from one photo pile up with another capture.
     private val inferenceBusy = AtomicBoolean(false)
 
-    enum class Scene { PORTRAIT, ARCHITECTURE, VEGETATION, LANDSCAPE, GENERAL }
+    enum class Scene { PORTRAIT, ARCHITECTURE, VEGETATION, SKY, ANIMAL, LANDSCAPE, GENERAL }
 
     data class Result(
         val faceMask: Bitmap,
         val hairMask: Bitmap,
         val personMask: Bitmap,
+        /** Relative facial-surface depth derived from Face Landmarker Z; null when unavailable. */
+        val faceDepth: Bitmap?,
         val scene: Scene,
         val faceCount: Int,
         val labels: List<String>
@@ -76,7 +79,7 @@ object TitanAiSceneAnalyzer {
         Segmentation.getClient(options)
     }
 
-    fun analyze(source: Bitmap, exifOrientation: Int): Result? {
+    fun analyze(context: Context, source: Bitmap, exifOrientation: Int, faceAware: Boolean = true, segmentPerson: Boolean = true): Result? {
         if (!inferenceBusy.compareAndSet(false, true)) return null
         var analysis: Bitmap? = null
         var releaseAfterTasks = false
@@ -99,9 +102,9 @@ object TitanAiSceneAnalyzer {
             val analysisHeight = analysisBitmap.height
             val input = InputImage.fromBitmap(analysisBitmap, 0)
             // Start all independent tasks before waiting so the bundled models can run concurrently.
-            val faceTask = runCatching { faceDetector.process(input) }.getOrNull()
-            val labelTask = runCatching { imageLabeler.process(input) }.getOrNull()
-            val segmentationTask = if (Runtime.getRuntime().maxMemory() >= 224L * 1024L * 1024L &&
+            val faceTask = if (faceAware) runCatching { faceDetector.process(input) }.getOrNull() else null
+            val labelTask = if (segmentPerson) runCatching { imageLabeler.process(input) }.getOrNull() else null
+            val segmentationTask = if (segmentPerson && Runtime.getRuntime().maxMemory() >= 224L * 1024L * 1024L &&
                 Runtime.getRuntime().availableProcessors() >= 6 &&
                 min(analysisBitmap.width, analysisBitmap.height) >= 256) {
                 runCatching { personSegmenter.process(input) }.getOrNull()
@@ -127,21 +130,50 @@ object TitanAiSceneAnalyzer {
                 }
             }
 
-            val faces = faceTask?.takeIf { it.isComplete && it.isSuccessful }?.let { runCatching { it.result }.getOrNull() }
+            val fallbackFaces = faceTask?.takeIf { it.isComplete && it.isSuccessful }?.let { runCatching { it.result }.getOrNull() }
                 ?: emptyList()
             val labels = labelTask?.takeIf { it.isComplete && it.isSuccessful }?.let { runCatching { it.result }.getOrNull() }
                 ?: emptyList()
             val segmentation = segmentationTask?.takeIf { it.isComplete && it.isSuccessful }
                 ?.let { runCatching { it.result }.getOrNull() }
 
-            val faceMask = buildFaceMask(rotation, analysisWidth, analysisHeight, faces)
-            // Hair protection covers the upper/side halo around detected faces. It is intersected
-            // with the person foreground mask in the photo shader, avoiding protection of background.
-            val hairMask = buildHairMask(rotation, analysisWidth, analysisHeight, faces)
-            val personMask = buildPersonMask(rotation, segmentation)
+            // The uploaded Face Landmarker supplies dense 3D landmark geometry. ML Kit remains a safe fallback.
+            val landmarkGeometry = if (faceAware) runCatching {
+                TitanFaceLandmarker.analyze(context.applicationContext, analysisBitmap, MASK_W, MASK_H, rotation)
+            }.onFailure { Log.w(TAG, "Face Landmarker unavailable; using ML Kit fallback", it) }.getOrNull() else null
+            val landmarkBoxes = landmarkGeometry?.boxes
+            val faceBoxes = landmarkBoxes?.takeIf { it.isNotEmpty() } ?: fallbackFaces.mapNotNull { face ->
+                val b = RectF(face.boundingBox)
+                if (b.width() < 2f || b.height() < 2f) null else RectF(
+                    (b.left / analysisWidth).coerceIn(0f, 1f), (b.top / analysisHeight).coerceIn(0f, 1f),
+                    (b.right / analysisWidth).coerceIn(0f, 1f), (b.bottom / analysisHeight).coerceIn(0f, 1f)
+                )
+            }
+            val multi = if (faceAware || segmentPerson) runCatching {
+                TitanMulticlassSegmenter.segment(context.applicationContext, analysisBitmap, rotation, MASK_W, MASK_H)
+            }.onFailure { Log.w(TAG, "Multiclass segmentation unavailable; retaining fallback masks", it) }.getOrNull() else null
+
+            var faceMask = if (faceAware) buildFaceMask(rotation, faceBoxes) else grayMask(IntArray(MASK_W * MASK_H))
+            if (multi != null && faceAware) faceMask = combineMasks(faceMask, multi.faceSkin)
+            else multi?.faceSkin?.recycle()
+            multi?.bodySkin?.recycle()
+            // Keep the dedicated hair matte for fine hair boundaries; use the multiclass hair class if unavailable.
+            val modelHairMask = if (faceAware) runCatching {
+                HairSegmenter.segment(context.applicationContext, analysisBitmap, rotation, MASK_W, MASK_H)
+            }.onFailure { Log.w(TAG, "Dedicated hair model unavailable; using multiclass hair mask", it) }.getOrNull() else null
+            val hairMask = if (!faceAware) {
+                multi?.hair?.recycle()
+                grayMask(IntArray(MASK_W * MASK_H))
+            } else modelHairMask ?: multi?.hair ?: buildHairMask(rotation, analysisWidth, analysisHeight, fallbackFaces, segmentation)
+            if (modelHairMask != null) multi?.hair?.recycle()
+            val personMask = if (!segmentPerson) {
+                multi?.person?.recycle()
+                grayMask(IntArray(MASK_W * MASK_H))
+            } else multi?.person ?: buildPersonMask(rotation, segmentation)
             val names = labels.map { it.text.lowercase(Locale.ROOT) }
-            val scene = classifyScene(names, faces.size)
-            return Result(faceMask, hairMask, personMask, scene, faces.size, names)
+            val count = max(faceBoxes.size, fallbackFaces.size)
+            val scene = classifyScene(names, count)
+            return Result(faceMask, hairMask, personMask, landmarkGeometry?.faceDepth, scene, count, names)
         } catch (e: OutOfMemoryError) {
             Log.w(TAG, "AI scene analysis skipped by memory pressure")
             return null
@@ -169,30 +201,13 @@ object TitanAiSceneAnalyzer {
         return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
     }
 
-    private fun buildFaceMask(
-        rotation: Int,
-        uprightW: Int,
-        uprightH: Int,
-        faces: List<Face>
-    ): Bitmap {
+    private fun buildFaceMask(rotation: Int, boxes: List<RectF>): Bitmap {
         val pixels = IntArray(MASK_W * MASK_H)
-        if (faces.isEmpty()) return grayMask(pixels)
-        val boxes = faces.mapNotNull { face ->
-            val b = RectF(face.boundingBox)
-            if (b.width() < 2f || b.height() < 2f) null else RectF(
-                (b.left / uprightW).coerceIn(0f, 1f),
-                (b.top / uprightH).coerceIn(0f, 1f),
-                (b.right / uprightW).coerceIn(0f, 1f),
-                (b.bottom / uprightH).coerceIn(0f, 1f)
-            )
-        }
+        if (boxes.isEmpty()) return grayMask(pixels)
         for (y in 0 until MASK_H) for (x in 0 until MASK_W) {
-            val rawU = (x + 0.5f) / MASK_W
-            val rawV = (y + 0.5f) / MASK_H
-            val (u, v) = rawToUpright(rawU, rawV, rotation)
+            val (u, v) = rawToUpright((x + 0.5f) / MASK_W, (y + 0.5f) / MASK_H, rotation)
             var alpha = 0f
             for (box in boxes) {
-                // An oval face support mask avoids lifting a large rectangular patch of background.
                 val cx = (box.left + box.right) * 0.5f
                 val cy = (box.top + box.bottom) * 0.5f
                 val rx = max(box.width() * 0.58f, 1e-4f)
@@ -200,13 +215,28 @@ object TitanAiSceneAnalyzer {
                 val nx = (u - cx) / rx
                 val ny = (v - cy) / ry
                 val distance = kotlin.math.sqrt(nx * nx + ny * ny)
-                val soft = 1f - smoothStep(0.86f, 1.12f, distance)
-                alpha = max(alpha, soft)
+                alpha = max(alpha, 1f - smoothStep(0.86f, 1.12f, distance))
             }
             val a = (alpha * 255f).toInt().coerceIn(0, 255)
             pixels[y * MASK_W + x] = Color.argb(a, a, a, a)
         }
         return grayMask(pixels)
+    }
+
+    private fun combineMasks(a: Bitmap, b: Bitmap): Bitmap {
+        val w = a.width; val h = a.height
+        val ap = IntArray(w * h); val bp = IntArray(w * h)
+        a.getPixels(ap, 0, w, 0, 0, w, h)
+        b.getPixels(bp, 0, w, 0, 0, w, h)
+        val out = IntArray(ap.size)
+        for (i in ap.indices) {
+            val alpha = ((Color.alpha(ap[i]) * Color.alpha(bp[i])) / 255).coerceIn(0, 255)
+            out[i] = Color.argb(alpha, alpha, alpha, alpha)
+        }
+        a.recycle(); b.recycle()
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(out, 0, w, 0, 0, w, h)
+        }
     }
 
     /**
@@ -218,7 +248,8 @@ object TitanAiSceneAnalyzer {
         rotation: Int,
         uprightW: Int,
         uprightH: Int,
-        faces: List<Face>
+        faces: List<Face>,
+        segmentation: SegmentationMask?
     ): Bitmap {
         val boxes = faces.mapNotNull { face ->
             val b = RectF(face.boundingBox)
@@ -231,6 +262,14 @@ object TitanAiSceneAnalyzer {
         }
         val pixels = IntArray(MASK_W * MASK_H)
         if (boxes.isEmpty()) return grayMask(pixels)
+        val personConfidence = segmentation?.let { mask ->
+            runCatching {
+                val buffer = mask.buffer.duplicate().order(mask.buffer.order()).apply { position(0) }
+                FloatArray(mask.width * mask.height).also { buffer.asFloatBuffer().get(it) }
+            }.getOrNull()
+        }
+        val personWidth = segmentation?.width ?: 0
+        val personHeight = segmentation?.height ?: 0
         for (y in 0 until MASK_H) for (x in 0 until MASK_W) {
             val (u, v) = rawToUpright((x + 0.5f) / MASK_W, (y + 0.5f) / MASK_H, rotation)
             var alpha = 0f
@@ -248,6 +287,12 @@ object TitanAiSceneAnalyzer {
                     alpha = max(alpha, 1f - smoothStep(0.78f, 1.18f, distance))
                 }
             }
+            // If the person model ran, suppress the halo outside its foreground confidence.
+            // ML Kit's selfie mask includes hair but is not a strand-level hair matte.
+            val confidence = if (personConfidence != null && personWidth > 0 && personHeight > 0) {
+                sample(personConfidence, personWidth, personHeight, u, v).coerceIn(0f, 1f)
+            } else 1f
+            alpha *= smoothStep(0.10f, 0.62f, confidence)
             val a = (alpha * 255f).toInt().coerceIn(0, 255)
             pixels[y * MASK_W + x] = Color.argb(a, a, a, a)
         }
@@ -302,13 +347,15 @@ object TitanAiSceneAnalyzer {
 
     private fun classifyScene(labels: List<String>, faceCount: Int): Scene {
         if (faceCount > 0 || labels.any { it in setOf("person", "human", "face") }) return Scene.PORTRAIT
+        if (labels.any { it in setOf("animal", "bird", "dog", "cat", "horse", "wildlife", "feather") }) return Scene.ANIMAL
         if (labels.any { it.contains("building") || it.contains("architecture") || it in setOf("house", "skyscraper", "bridge", "monument") }) {
             return Scene.ARCHITECTURE
         }
         if (labels.any { it.contains("plant") || it.contains("tree") || it.contains("flower") || it.contains("vegetation") }) {
             return Scene.VEGETATION
         }
-        if (labels.any { it in setOf("landscape", "mountain", "beach", "sky", "nature") }) return Scene.LANDSCAPE
+        if (labels.any { it == "sky" || it.contains("cloud") }) return Scene.SKY
+        if (labels.any { it in setOf("landscape", "mountain", "beach", "nature") }) return Scene.LANDSCAPE
         return Scene.GENERAL
     }
 

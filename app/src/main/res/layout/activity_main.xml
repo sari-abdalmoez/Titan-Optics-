@@ -33,6 +33,12 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent" />
 
+        <com.titan.optics.ProScopesView
+            android:id="@+id/pro_scopes"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:visibility="gone" />
+
         <View
             android:id="@+id/flash_overlay"
             android:layout_width="match_parent"

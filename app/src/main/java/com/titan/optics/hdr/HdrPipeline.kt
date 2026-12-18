@@ -12,10 +12,12 @@ import kotlin.math.roundToInt
 class HdrException(message: String) : Exception(message)
 
 /**
- * Five-frame constant-exposure computational burst from JPEG frames.
+ * Multi-frame exposure-bracket computational HDR from JPEG frames.
  *
  * 1. Every frame is decoded at a bounded working size.
- * 2. Frames are aligned to a central reference by translation.
+ * 2. Frames are aligned to a central reference by coarse-to-fine translation plus a bounded
+ *    similarity transform (small roll and uniform scale). Large perspective/parallax changes are
+ *    not claimed to be solved and are handled by conservative ghost rejection.
  * 3. Frames are fused by measured exposure, rejecting inconsistent/moving samples.
  * 4. Tone mapping is anchored to the reference frame, so mid-tones keep its colour rendering.
  * 5. The result is applied to the full-resolution reference as an edge-aware gain map, so the saved
@@ -23,17 +25,18 @@ class HdrException(message: String) : Exception(message)
  */
 object HdrPipeline {
 
-    /** Working size for alignment and fusion. Only the gain map is computed at this size. */
+    /** Baseline working size; high-memory devices may use 1600px after a runtime budget check. */
     const val WORK_LONG_EDGE = 1280
+    private const val HIGH_WORK_LONG_EDGE = 1600
     private const val STRIP_ROWS = 32
     private const val OUTPUT_QUALITY = 95
 
-    private class Frame(val w: Int, val h: Int, val rgb: FloatArray)
+    private class Frame(val w: Int, val h: Int, var rgb: FloatArray)
 
     /**
-     * @param jpegs burst frames, in capture order (the app requests five constant-EV frames).
-     * @param exposures measured relative exposure per frame (exposure time x ISO), same order.
-     *                  Small AE variations are normalized; equal exposures are fully supported.
+     * @param jpegs burst frames, in capture order (normally five compensation-bracketed frames).
+     * @param exposures measured exposure per frame (exposure time x ISO), same order.
+     *                  These measurements normalize actual sensor exposure, including AE variation.
      * @param referenceIndex the frame whose geometry all others are aligned to, and which is the base photo.
      * @param cacheDir scratch folder used to write the EXIF orientation into the result.
      * @param stage receives a short name of the step being run, for the progress display.
@@ -55,21 +58,29 @@ object HdrPipeline {
         }
 
         stage("Decoding")
-        val frames = jpegs.map { check(); decodeWorking(it) }
+        val workEdge = adaptiveWorkingEdge()
+        val frames = try {
+            jpegs.map { check(); decodeWorking(it, workEdge) }
+        } catch (oom: OutOfMemoryError) {
+            if (workEdge <= WORK_LONG_EDGE) throw oom
+            stage("Retrying at safe HDR resolution")
+            jpegs.map { check(); decodeWorking(it, WORK_LONG_EDGE) }
+        }
         val w = frames[0].w
         val h = frames[0].h
         if (frames.any { it.w != w || it.h != h }) throw HdrException("Frames differ in size")
 
         stage("Aligning")
-        val rgbs = frames.map { it.rgb }.toMutableList()
-        val refPlane = Plane(w, h, linearLuma(rgbs[referenceIndex], w, h))
-        for (i in rgbs.indices) {
+        val refPlane = Plane(w, h, linearLuma(frames[referenceIndex].rgb, w, h))
+        for (i in frames.indices) {
             if (i == referenceIndex) continue
             check()
-            val movPlane = Plane(w, h, linearLuma(rgbs[i], w, h))
-            val (dy, dx) = Align.findShift(refPlane, movPlane)
-            rgbs[i] = shiftRgb(rgbs[i], w, h, dy, dx)   // the unshifted array becomes garbage straight away
+            val movPlane = Plane(w, h, linearLuma(frames[i].rgb, w, h))
+            val transform = Align.findSimilarity(refPlane, movPlane)
+            // Replacing the frame drops the unaligned raster immediately; avoid holding both five-frame sets.
+            frames[i].rgb = Align.warpRgb(frames[i].rgb, w, h, transform)
         }
+        val rgbs = frames.map { it.rgb }
 
         stage("Merging")
         check()
@@ -94,15 +105,27 @@ object HdrPipeline {
         return withOrientation(jpeg, orientation, cacheDir)
     }
 
-    /** Decodes a frame without applying EXIF rotation, scaled so its long edge is at most [WORK_LONG_EDGE]. */
-    private fun decodeWorking(jpeg: ByteArray): Frame {
+    /**
+     * Increase the fusion raster only when the app heap has clear headroom. Five RGB float frames
+     * are retained for the merge, so this is intentionally conservative on midrange phones.
+     */
+    private fun adaptiveWorkingEdge(): Int {
+        val runtime = Runtime.getRuntime()
+        val available = runtime.maxMemory() - runtime.totalMemory() + runtime.freeMemory()
+        return if (runtime.maxMemory() >= 512L * 1024L * 1024L && available >= 320L * 1024L * 1024L) {
+            HIGH_WORK_LONG_EDGE
+        } else WORK_LONG_EDGE
+    }
+
+    /** Decodes a frame without applying EXIF rotation, scaled so its long edge is at most [edge]. */
+    private fun decodeWorking(jpeg: ByteArray, edge: Int): Frame {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw HdrException("A frame could not be decoded")
 
         var sample = 1
         val longEdge = maxOf(bounds.outWidth, bounds.outHeight)
-        while (longEdge / (sample * 2) >= WORK_LONG_EDGE) sample *= 2
+        while (longEdge / (sample * 2) >= edge) sample *= 2
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -111,9 +134,9 @@ object HdrPipeline {
             ?: throw HdrException("A frame could not be decoded")
 
         // Sampling only halves; finish the reduction so the working size really is bounded.
-        val edge = maxOf(bmp.width, bmp.height)
-        if (edge > WORK_LONG_EDGE) {
-            val s = WORK_LONG_EDGE.toFloat() / edge
+        val bitmapEdge = maxOf(bmp.width, bmp.height)
+        if (bitmapEdge > edge) {
+            val s = edge.toFloat() / bitmapEdge
             val scaled = Bitmap.createScaledBitmap(
                 bmp, (bmp.width * s).roundToInt().coerceAtLeast(1), (bmp.height * s).roundToInt().coerceAtLeast(1), true
             )

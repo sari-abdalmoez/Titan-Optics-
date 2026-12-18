@@ -26,7 +26,7 @@ class SettingsActivity : Activity() {
         } catch (e: Exception) {
             Log.e("TitanSettings", "Settings screen initialization failed", e)
             val message = TextView(this).apply {
-                text = "Settings could not be loaded. Return to the camera and try again.\\n\\n${e.javaClass.simpleName}: ${e.message ?: "unknown error"}"
+                text = "Settings could not be loaded. Return to the camera and try again.\n\n${e.javaClass.simpleName}: ${e.message ?: "unknown error"}"
                 setTextColor(Color.WHITE)
                 textSize = 16f
                 setPadding(32, 48, 32, 32)
@@ -72,6 +72,13 @@ class SettingsActivity : Activity() {
         bindSwitch(R.id.sw_ois, prefs.ois) { prefs.ois = it }
         bindSwitch(R.id.sw_eis, prefs.eis) { prefs.eis = it }
         bindSwitch(R.id.sw_hevc, prefs.hevc) { prefs.hevc = it }
+        bindSwitch(R.id.sw_face_ai, prefs.faceAwareAi) { prefs.faceAwareAi = it }
+        bindSwitch(R.id.sw_scene_segmentation, prefs.sceneSegmentation) { prefs.sceneSegmentation = it }
+        bindSwitch(R.id.sw_nafnet, prefs.nafNetEnabled) { prefs.nafNetEnabled = it }
+        bindSwitch(R.id.sw_hdr, prefs.hdr) { prefs.hdr = it }
+        bindSwitch(R.id.sw_histogram, prefs.showHistogram) { prefs.showHistogram = it }
+        bindSwitch(R.id.sw_zebra, prefs.showZebra) { prefs.showZebra = it }
+        bindSwitch(R.id.sw_focus_peaking, prefs.showFocusPeaking) { prefs.showFocusPeaking = it }
     }
 
     private fun showCrashLog() {

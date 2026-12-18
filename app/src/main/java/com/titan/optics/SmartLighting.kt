@@ -15,9 +15,16 @@ object SmartLighting {
     const val STRONG_AUTO = 2
     private const val POINTS = 9
 
-    /** Exposure value at ISO 100 from a capture result: EV100 = log2(N^2 / t) + log2(ISO / 100). */
-    fun ev100(apertureF: Float, exposureSeconds: Double, iso: Int): Float =
-        (log2(apertureF.toDouble().pow(2) / exposureSeconds) + log2(iso / 100.0)).toFloat()
+    /**
+     * Scene exposure value normalized to ISO 100. Increasing ISO compensates for a darker scene,
+     * therefore the ISO correction is SUBTRACTED: EV100 = log2(N^2 / t) - log2(ISO / 100).
+     */
+    fun ev100(apertureF: Float, exposureSeconds: Double, iso: Int): Float {
+        if (!apertureF.isFinite() || apertureF <= 0f || !exposureSeconds.isFinite() || exposureSeconds <= 0.0 || iso <= 0) {
+            return Float.NaN
+        }
+        return (log2(apertureF.toDouble().pow(2) / exposureSeconds) - log2(iso / 100.0)).toFloat()
+    }
 
     /** Curve as interleaved (input, output) pairs. [ev] is only used by [STRONG_AUTO]. */
     fun curve(level: Int, ev: Float?): FloatArray {
@@ -31,7 +38,7 @@ object SmartLighting {
                 knee = 0.70f
             }
             STRONG_AUTO -> {
-                val e = ev ?: 8f
+                val e = ev?.takeIf { it.isFinite() } ?: 8f
                 val dark = ((12f - e) / 8f).coerceIn(0f, 1f)
                 val bright = ((e - 10f) / 6f).coerceIn(0f, 1f)
                 lift = 0.03f + 0.07f * dark

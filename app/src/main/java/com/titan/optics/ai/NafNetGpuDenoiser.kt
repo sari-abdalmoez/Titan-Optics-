@@ -3,6 +3,7 @@ package com.titan.optics.ai
 import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.PowerManager
 import android.util.Log
 import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
@@ -173,6 +174,10 @@ object NafNetGpuDenoiser {
 
     private fun hasDeviceBudget(context: Context, source: Bitmap): Boolean {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        // Do not launch a heavyweight still-image model while the device is already thermally severe.
+        // Classic spatial processing remains available and the captured JPEG is never discarded.
+        val power = context.getSystemService(PowerManager::class.java)
+        if (power != null && power.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) return false
         val heap = Runtime.getRuntime().maxMemory()
         val cores = Runtime.getRuntime().availableProcessors()
         if (activityManager.memoryClass < 256 || heap < MID_HEAP_BYTES || cores < 6) return false
