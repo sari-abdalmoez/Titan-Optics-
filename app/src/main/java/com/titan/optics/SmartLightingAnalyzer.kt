@@ -62,11 +62,11 @@ object SmartLightingAnalyzer {
             ((10.5f - it) / 7.0f).coerceIn(0f, 1f)
         } ?: histogramDarkness
         val darkness = (histogramDarkness * 0.72f + exposureDarkness * 0.28f).coerceIn(0f, 1f)
-        val lift = (0.105f * darkness * (0.48f + s.shadows.coerceIn(0f, 1f)) * strength).coerceIn(0f, 0.105f)
+        val lift = (0.10f * darkness * (0.48f + s.shadows.coerceIn(0f, 1f)) * strength).coerceIn(0f, 0.10f)
         val needHighlight = ((s.clipped - 0.008f) / 0.075f).coerceIn(0f, 1f)
         val exposureBright = ev100?.takeIf { it.isFinite() }?.let { ((it - 12.0f) / 4.0f).coerceIn(0f, 1f) } ?: 0f
         val highlightNeed = maxOf(needHighlight, exposureBright * 0.35f)
-        val knee = 0.73f - 0.08f * highlightNeed * strength
+        val knee = 0.70f - 0.08f * highlightNeed * strength
         val highlight = 1.0f + 0.55f * highlightNeed * strength
         return ToneParams(lift, highlight, knee, 1f)
     }
