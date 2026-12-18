@@ -55,9 +55,9 @@ object GlPhotoProcessor {
     private const val TILE_OVERLAP = 24
     private const val MAX_PIXELS = 48_000_000L
 
-    fun process(context: Context, jpeg: ByteArray, level: Int, grade: GradeParams, cacheDir: File, faceAware: Boolean = true, sceneSegmentation: Boolean = true, nafNetEnabled: Boolean = true): ByteArray? {
+    fun process(context: Context, jpeg: ByteArray, level: Int, grade: GradeParams, cacheDir: File, faceAware: Boolean = true, sceneSegmentation: Boolean = true, nafNetEnabled: Boolean = true, portraitEnabled: Boolean = false): ByteArray? {
         return try {
-            processOrThrow(context.applicationContext, jpeg, level, grade, cacheDir, faceAware, sceneSegmentation, nafNetEnabled)
+            processOrThrow(context.applicationContext, jpeg, level, grade, cacheDir, faceAware, sceneSegmentation, nafNetEnabled, portraitEnabled)
         } catch (e: OutOfMemoryError) {
             Log.w(TAG, "not enough memory for GPU photo processing; saving the original")
             null
@@ -71,7 +71,7 @@ object GlPhotoProcessor {
         }
     }
 
-    private fun processOrThrow(context: Context, jpeg: ByteArray, level: Int, grade: GradeParams, cacheDir: File, faceAware: Boolean, sceneSegmentation: Boolean, nafNetEnabled: Boolean): ByteArray? {
+    private fun processOrThrow(context: Context, jpeg: ByteArray, level: Int, grade: GradeParams, cacheDir: File, faceAware: Boolean, sceneSegmentation: Boolean, nafNetEnabled: Boolean, portraitEnabled: Boolean): ByteArray? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
         val w = bounds.outWidth
@@ -142,61 +142,60 @@ object GlPhotoProcessor {
             }
 
             var tileCount = 0
-            var y = 0
-            while (y < h) {
-                val coreH = minOf(CORE_TILE, h - y)
-                var x = 0
-                while (x < w) {
-                    val coreW = minOf(CORE_TILE, w - x)
-                    val region = Rect(
-                        maxOf(0, x - TILE_OVERLAP),
-                        maxOf(0, y - TILE_OVERLAP),
-                        minOf(w, x + coreW + TILE_OVERLAP),
-                        minOf(h, y + coreH + TILE_OVERLAP)
-                    )
-                    var sourceTile: Bitmap? = null
-                    var tileBase: Bitmap? = null
-                    var tileFace: Bitmap? = null
-                    var tileHair: Bitmap? = null
-                    var tilePerson: Bitmap? = null
-                    var restored: Bitmap? = null
-                    try {
-                        sourceTile = regionDecoder.decodeRegion(region, options) ?: error("JPEG tile decode failed at $x,$y")
-                        tileBase = cropProxy(base, region, w, h)
-                        tileFace = cropProxy(aiHints?.faceMask, region, w, h)
-                        tileHair = cropProxy(aiHints?.hairMask, region, w, h)
-                        tilePerson = cropProxy(aiHints?.personMask, region, w, h)
+            // One EGL context, one shader program and one framebuffer are reused for every tile.
+            // The old implementation recreated the complete GL stack for each 768px tile.
+            GlOffscreen().use { gl ->
+                var y = 0
+                while (y < h) {
+                    val coreH = minOf(CORE_TILE, h - y)
+                    var x = 0
+                    while (x < w) {
+                        val coreW = minOf(CORE_TILE, w - x)
+                        val region = Rect(
+                            maxOf(0, x - TILE_OVERLAP),
+                            maxOf(0, y - TILE_OVERLAP),
+                            minOf(w, x + coreW + TILE_OVERLAP),
+                            minOf(h, y + coreH + TILE_OVERLAP)
+                        )
+                        var sourceTile: Bitmap? = null
+                        var tileBase: Bitmap? = null
+                        var tileFace: Bitmap? = null
+                        var tileHair: Bitmap? = null
+                        var tilePerson: Bitmap? = null
+                        var restored: Bitmap? = null
+                        try {
+                            sourceTile = regionDecoder.decodeRegion(region, options) ?: error("JPEG tile decode failed at $x,$y")
+                            tileBase = cropProxy(base, region, w, h)
+                            tileFace = cropProxy(aiHints?.faceMask, region, w, h)
+                            tileHair = cropProxy(aiHints?.hairMask, region, w, h)
+                            tilePerson = cropProxy(aiHints?.personMask, region, w, h)
 
-                        val useNaf = nafNetEnabled && stats.p50 < 105
-                        restored = if (useNaf) NafNetGpuDenoiser.restore(
-                            context, sourceTile, tileFace, tileHair
-                        ) else null
-                        val renderSource = restored ?: sourceTile
-                        val baseTile = tileBase ?: requireNotNull(sourceTile) {
-                            "Source tile unavailable at $x,$y"
-                        }
-                        val draw = GlOffscreen(renderSource.width, renderSource.height).use { gl ->
-                            gl.draw(renderSource, baseTile, tileFace, tileHair, tilePerson, tone, grade, tuning)
-                        }
+                            val useNaf = nafNetEnabled && stats.p50 < 105
+                            restored = if (useNaf) NafNetGpuDenoiser.restore(
+                                context, sourceTile, tileFace, tileHair
+                            ) else null
+                            val renderSource = restored ?: sourceTile
+                            val draw = gl.draw(renderSource, tileBase, tileFace, tileHair, tilePerson, tone, grade, tuning, portraitEnabled)
 
-                        // Only the core is copied. The 24px context border lets the spatial filter
-                        // see real neighboring pixels and prevents seams between independently processed tiles.
-                        val localX = x - region.left
-                        val localY = y - region.top
-                        outputBitmap.setPixels(draw, localY * renderSource.width + localX, renderSource.width,
-                            x, y, coreW, coreH)
-                        tileCount++
-                    } finally {
-                        sourceTile?.takeIf { !it.isRecycled }?.recycle()
-                        tileBase?.takeIf { !it.isRecycled }?.recycle()
-                        tileFace?.takeIf { !it.isRecycled }?.recycle()
-                        tileHair?.takeIf { !it.isRecycled }?.recycle()
-                        tilePerson?.takeIf { !it.isRecycled }?.recycle()
-                        restored?.takeIf { !it.isRecycled }?.recycle()
+                            // Only the core is copied. The 24px context border lets the spatial filter
+                            // see real neighboring pixels and prevents seams between independently processed tiles.
+                            val localX = x - region.left
+                            val localY = y - region.top
+                            outputBitmap.setPixels(draw, localY * renderSource.width + localX, renderSource.width,
+                                x, y, coreW, coreH)
+                            tileCount++
+                        } finally {
+                            sourceTile?.takeIf { !it.isRecycled }?.recycle()
+                            tileBase?.takeIf { !it.isRecycled }?.recycle()
+                            tileFace?.takeIf { !it.isRecycled }?.recycle()
+                            tileHair?.takeIf { !it.isRecycled }?.recycle()
+                            tilePerson?.takeIf { !it.isRecycled }?.recycle()
+                            restored?.takeIf { !it.isRecycled }?.recycle()
+                        }
+                        x += CORE_TILE
                     }
-                    x += CORE_TILE
+                    y += CORE_TILE
                 }
-                y += CORE_TILE
             }
             Log.i(TAG, "tiled photo processing completed: ${w}x${h}, tiles=$tileCount")
 
@@ -242,31 +241,31 @@ object GlPhotoProcessor {
         return when (scene) {
             TitanAiSceneAnalyzer.Scene.PORTRAIT -> SceneTuning(
                 denoise = (baseDenoise * 0.82f).coerceIn(0.18f, 0.42f),
-                detail = 0.34f, faceLift = 0.085f, personLift = 0.035f
+                detail = 0.34f, faceLift = 0.18f, personLift = 0.095f
             )
             TitanAiSceneAnalyzer.Scene.ARCHITECTURE -> SceneTuning(
                 denoise = (baseDenoise * 1.04f).coerceIn(0.20f, 0.52f),
-                detail = 0.44f, faceLift = 0.055f, personLift = 0.025f
+                detail = 0.44f, faceLift = 0.15f, personLift = 0.075f
             )
             TitanAiSceneAnalyzer.Scene.VEGETATION -> SceneTuning(
                 denoise = (baseDenoise * 0.94f).coerceIn(0.20f, 0.48f),
-                detail = 0.40f, faceLift = 0.06f, personLift = 0.03f
+                detail = 0.40f, faceLift = 0.16f, personLift = 0.08f
             )
             TitanAiSceneAnalyzer.Scene.LANDSCAPE -> SceneTuning(
                 denoise = (baseDenoise * 1.02f).coerceIn(0.20f, 0.50f),
-                detail = 0.38f, faceLift = 0.06f, personLift = 0.03f
+                detail = 0.38f, faceLift = 0.16f, personLift = 0.08f
             )
             TitanAiSceneAnalyzer.Scene.SKY -> SceneTuning(
                 denoise = (baseDenoise * 1.16f).coerceIn(0.24f, 0.54f),
-                detail = 0.12f, faceLift = 0.04f, personLift = 0.02f
+                detail = 0.12f, faceLift = 0.12f, personLift = 0.055f
             )
             TitanAiSceneAnalyzer.Scene.ANIMAL -> SceneTuning(
                 denoise = (baseDenoise * 0.78f).coerceIn(0.16f, 0.40f),
-                detail = 0.43f, faceLift = 0.05f, personLift = 0.02f
+                detail = 0.43f, faceLift = 0.13f, personLift = 0.065f
             )
             else -> SceneTuning(
                 denoise = baseDenoise.coerceIn(0.20f, 0.48f),
-                detail = 0.37f, faceLift = 0.07f, personLift = 0.03f
+                detail = 0.37f, faceLift = 0.16f, personLift = 0.08f
             )
         }
     }
@@ -328,10 +327,10 @@ object GlPhotoProcessor {
     }
 
     /**
-     * One bounded tile pbuffer context and framebuffer. Use it for a single tile and release it.
+     * One bounded pbuffer context, shader program and framebuffer reused across all photo tiles.
      * [draw] returns that tile's pixels as ARGB ints, top row first.
      */
-    private class GlOffscreen(private val w: Int, private val h: Int) : AutoCloseable {
+    private class GlOffscreen : AutoCloseable {
         private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
         private var context: EGLContext = EGL14.EGL_NO_CONTEXT
         private var surface: EGLSurface = EGL14.EGL_NO_SURFACE
@@ -345,25 +344,31 @@ object GlPhotoProcessor {
         private var personMaskTex = 0
 
         init {
-            display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-            check(display != EGL14.EGL_NO_DISPLAY) { "no EGL display" }
-            val v = IntArray(2)
-            check(EGL14.eglInitialize(display, v, 0, v, 1)) { "eglInitialize failed" }
-            val attribs = intArrayOf(
-                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
-                EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
-                EGL14.EGL_NONE
-            )
-            val configs = arrayOfNulls<EGLConfig>(1)
-            val n = IntArray(1)
-            check(EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, n, 0) && n[0] > 0) { "no pbuffer config" }
-            val config = requireNotNull(configs[0])
-            context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0)
-            check(context != EGL14.EGL_NO_CONTEXT) { "eglCreateContext failed" }
-            surface = EGL14.eglCreatePbufferSurface(display, config, intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0)
-            check(surface != EGL14.EGL_NO_SURFACE) { "eglCreatePbufferSurface failed" }
-            check(EGL14.eglMakeCurrent(display, surface, surface, context)) { "eglMakeCurrent failed" }
+            try {
+                display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+                check(display != EGL14.EGL_NO_DISPLAY) { "no EGL display" }
+                val v = IntArray(2)
+                check(EGL14.eglInitialize(display, v, 0, v, 1)) { "eglInitialize failed" }
+                val attribs = intArrayOf(
+                    EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                    EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+                    EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
+                    EGL14.EGL_NONE
+                )
+                val configs = arrayOfNulls<EGLConfig>(1)
+                val n = IntArray(1)
+                check(EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, n, 0) && n[0] > 0) { "no pbuffer config" }
+                val config = requireNotNull(configs[0])
+                context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0)
+                check(context != EGL14.EGL_NO_CONTEXT) { "eglCreateContext failed" }
+                surface = EGL14.eglCreatePbufferSurface(display, config, intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0)
+                check(surface != EGL14.EGL_NO_SURFACE) { "eglCreatePbufferSurface failed" }
+                check(EGL14.eglMakeCurrent(display, surface, surface, context)) { "eglMakeCurrent failed" }
+            } catch (failure: Throwable) {
+                // A failed GL initialization must not leak an EGL display/context into the next photo.
+                close()
+                throw failure
+            }
         }
 
         fun draw(
@@ -374,21 +379,26 @@ object GlPhotoProcessor {
             personMask: Bitmap?,
             tone: ToneParams,
             grade: GradeParams,
-            tuning: SceneTuning
+            tuning: SceneTuning,
+            portraitEnabled: Boolean
         ): IntArray {
+            val w = full.width
+            val h = full.height
             val maxTex = IntArray(1).also { GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, it, 0) }[0]
             check(w <= maxTex && h <= maxTex) { "image $w x $h exceeds GPU texture limit $maxTex" }
 
-            program = program(VERTEX, FRAGMENT)
-            // Texture and framebuffer object names belong to separate OpenGL namespaces.
-            GLES20.glGenTextures(6, ids, 0)
-            srcTex = ids[0]; baseTex = ids[1]; outTex = ids[2]
-            faceMaskTex = ids[3]; personMaskTex = ids[4]
+            if (program == 0) program = program(VERTEX, FRAGMENT)
+            // Allocate GL object names once; texImage2D below replaces storage for each differently sized tile.
+            if (ids[0] == 0) {
+                GLES20.glGenTextures(6, ids, 0)
+                srcTex = ids[0]; baseTex = ids[1]; outTex = ids[2]
+                faceMaskTex = ids[3]; personMaskTex = ids[4]
+                val framebufferIds = IntArray(1)
+                GLES20.glGenFramebuffers(1, framebufferIds, 0)
+                fbo = framebufferIds[0]
+            }
             val hairMaskTex = ids[5]
-            val framebufferIds = IntArray(1)
-            GLES20.glGenFramebuffers(1, framebufferIds, 0)
-            fbo = framebufferIds[0]
-            check(fbo != 0) { "could not allocate photo framebuffer" }
+            check(fbo != 0 && ids.all { it != 0 }) { "could not allocate photo GL resources" }
 
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
             filters()
@@ -441,9 +451,11 @@ object GlPhotoProcessor {
             bindUnit(3, personMaskTex, "uPersonMask")
             bindUnit(4, hairMaskTex, "uHairMask")
             GLES20.glUniform4f(GLES20.glGetUniformLocation(program, "uTone"), tone.lift, tone.highlight, tone.knee, tone.strength)
-            GLES20.glUniform3f(GLES20.glGetUniformLocation(program, "uGain"), grade.gains[0], grade.gains[1], grade.gains[2])
             GLES20.glUniform2f(GLES20.glGetUniformLocation(program, "uContrastLift"), grade.contrast, grade.lift)
+            GLES20.glUniform3f(GLES20.glGetUniformLocation(program, "uLook"), grade.look[0], grade.look[1], grade.look[2])
             GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uFilterOn"), if (grade.filterActive) 1f else 0f)
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uPortrait"),
+                if (portraitEnabled && personMask != null) 1f else 0f)
             GLES20.glUniform2f(GLES20.glGetUniformLocation(program, "uTexel"), 1f / w, 1f / h)
             GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uDenoise"), tuning.denoise)
             GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uDetail"), tuning.detail)
@@ -520,16 +532,19 @@ object GlPhotoProcessor {
 
         override fun close() {
             try {
-                if (fbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
-                if (ids.any { it != 0 }) GLES20.glDeleteTextures(6, ids, 0)
-                if (program != 0) GLES20.glDeleteProgram(program)
+                val contextCurrent = display != EGL14.EGL_NO_DISPLAY &&
+                    context != EGL14.EGL_NO_CONTEXT && EGL14.eglGetCurrentContext() == context
+                if (contextCurrent) {
+                    if (fbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
+                    if (ids.any { it != 0 }) GLES20.glDeleteTextures(6, ids, 0)
+                    if (program != 0) GLES20.glDeleteProgram(program)
+                }
                 if (display != EGL14.EGL_NO_DISPLAY) {
                     EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
                     if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
                     if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
                     EGL14.eglTerminate(display)
                 }
-            } catch (e: RuntimeException) {
                 // Cleanup must not hide the result.
             }
         }
@@ -559,9 +574,10 @@ object GlPhotoProcessor {
         uniform sampler2D uPersonMask;
         uniform sampler2D uHairMask;
         uniform vec4 uTone;
-        uniform vec3 uGain;
         uniform vec2 uContrastLift;
+        uniform vec3 uLook;
         uniform float uFilterOn;
+        uniform float uPortrait;
         uniform vec2 uTexel;
         uniform float uDenoise;
         uniform float uDetail;
@@ -600,30 +616,37 @@ object GlPhotoProcessor {
             vec3 n7 = texture2D(uCam, vTex - dx + dy).rgb;
             vec3 n8 = texture2D(uCam, vTex - dx - dy).rgb;
 
-            float w1 = exp(-abs(luma(n1) - lc) * 20.0);
-            float w2 = exp(-abs(luma(n2) - lc) * 20.0);
-            float w3 = exp(-abs(luma(n3) - lc) * 20.0);
-            float w4 = exp(-abs(luma(n4) - lc) * 20.0);
-            float w5 = 0.7 * exp(-abs(luma(n5) - lc) * 20.0);
-            float w6 = 0.7 * exp(-abs(luma(n6) - lc) * 20.0);
-            float w7 = 0.7 * exp(-abs(luma(n7) - lc) * 20.0);
-            float w8 = 0.7 * exp(-abs(luma(n8) - lc) * 20.0);
-
-            sum += n1*w1 + n2*w2 + n3*w3 + n4*w4 + n5*w5 + n6*w6 + n7*w7 + n8*w8;
-            weights += w1+w2+w3+w4+w5+w6+w7+w8;
-            vec3 filtered = sum / max(weights, 0.0001);
-
+            vec3 cc = cur - vec3(lc);
+            vec3 chromaSum = cc;
+            float lumaSum = lc;
+            float chromaWeights = 1.0;
+            float w1 = exp(-abs(luma(n1)-lc)*21.0 - length((n1-vec3(luma(n1)))-cc)*12.0);
+            float w2 = exp(-abs(luma(n2)-lc)*21.0 - length((n2-vec3(luma(n2)))-cc)*12.0);
+            float w3 = exp(-abs(luma(n3)-lc)*21.0 - length((n3-vec3(luma(n3)))-cc)*12.0);
+            float w4 = exp(-abs(luma(n4)-lc)*21.0 - length((n4-vec3(luma(n4)))-cc)*12.0);
+            float w5 = 0.7*exp(-abs(luma(n5)-lc)*21.0 - length((n5-vec3(luma(n5)))-cc)*12.0);
+            float w6 = 0.7*exp(-abs(luma(n6)-lc)*21.0 - length((n6-vec3(luma(n6)))-cc)*12.0);
+            float w7 = 0.7*exp(-abs(luma(n7)-lc)*21.0 - length((n7-vec3(luma(n7)))-cc)*12.0);
+            float w8 = 0.7*exp(-abs(luma(n8)-lc)*21.0 - length((n8-vec3(luma(n8)))-cc)*12.0);
+            chromaSum += (n1-vec3(luma(n1)))*w1 + (n2-vec3(luma(n2)))*w2 +
+                (n3-vec3(luma(n3)))*w3 + (n4-vec3(luma(n4)))*w4 +
+                (n5-vec3(luma(n5)))*w5 + (n6-vec3(luma(n6)))*w6 +
+                (n7-vec3(luma(n7)))*w7 + (n8-vec3(luma(n8)))*w8;
+            lumaSum += luma(n1)*w1 + luma(n2)*w2 + luma(n3)*w3 + luma(n4)*w4 +
+                luma(n5)*w5 + luma(n6)*w6 + luma(n7)*w7 + luma(n8)*w8;
+            chromaWeights += w1+w2+w3+w4+w5+w6+w7+w8;
+            vec3 chromaAvg = chromaSum / max(chromaWeights, 0.0001);
+            float lumaAvg = lumaSum / max(chromaWeights, 0.0001);
             float grad = abs(luma(n1)-luma(n2)) + abs(luma(n3)-luma(n4));
-            float flatRegion = 1.0 - smoothstep(0.025, 0.12, grad);
-            // Preserve facial micro-texture: denoise less inside face regions than in flat background areas.
-            float faceProtection = 1.0 - 0.28 * face - 0.22 * hair;
-            vec3 clean = mix(cur, filtered, uDenoise * flatRegion * clamp(faceProtection, 0.45, 1.0));
-
-            // Recover local contrast only on real edges; dark sensor noise is not sharpened.
-            float detailGate = smoothstep(0.018, 0.10, grad) * smoothstep(0.035, 0.14, lc);
-            float detailProtection = 1.0 - 0.22 * face - 0.16 * hair;
-            vec3 detail = clamp(cur - filtered, vec3(-0.055), vec3(0.055));
-            vec3 c = clean + detail * (uDetail * detailGate * detailProtection);
+            float flatRegion = 1.0 - smoothstep(0.022, 0.115, grad);
+            float faceProtection = 1.0 - 0.28 * face - 0.24 * hair;
+            float chromaMix = clamp(uDenoise * flatRegion * faceProtection, 0.0, 0.48);
+            vec3 c = vec3(lc) + mix(cc, chromaAvg, chromaMix);
+            // Detail is a low-amplitude luminance residual only; it cannot create a red/blue fringe.
+            float detailGate = smoothstep(0.035, 0.13, grad) * smoothstep(0.035, 0.14, lc);
+            float detailProtection = 1.0 - 0.30 * face - 0.22 * hair;
+            float detailY = clamp(lc - lumaAvg, -0.014, 0.014);
+            c += vec3(detailY * uDetail * detailGate * detailProtection);
 
             float b = max(texture2D(uBase, vTex).r, 0.02);
             float g = clamp(mapBase(b) / b, 0.55, 1.8);
@@ -634,11 +657,45 @@ object GlPhotoProcessor {
             // and is not a beauty filter: skin texture and original colour remain the source.
             float shadowGate = 1.0 - smoothstep(0.22, 0.52, luma(c));
             float semanticLift = (uFaceLift * face + uPersonLift * person) * shadowGate;
-            c = mix(c, sqrt(max(c, vec3(0.0))), clamp(semanticLift, 0.0, 0.12));
+            float cy = luma(c);
+            float targetY = mix(cy, sqrt(max(cy, 0.0)), clamp(semanticLift, 0.0, 0.22));
+            c *= clamp(targetY / max(cy, 0.025), 1.0, 1.42);
+
+            // Subtle segmentation portrait separation. This is a person-matte effect, not metric-depth bokeh.
+            // Fine hair/face masks protect edges; uncertain matte pixels receive very little blur.
+            if (uPortrait > 0.5) {
+                vec2 bx = vec2(uTexel.x * 2.6, 0.0);
+                vec2 by = vec2(0.0, uTexel.y * 2.6);
+                vec3 blur = texture2D(uCam, vTex + bx).rgb + texture2D(uCam, vTex - bx).rgb +
+                    texture2D(uCam, vTex + by).rgb + texture2D(uCam, vTex - by).rgb +
+                    texture2D(uCam, vTex + bx + by).rgb + texture2D(uCam, vTex - bx + by).rgb +
+                    texture2D(uCam, vTex + bx - by).rgb + texture2D(uCam, vTex - bx - by).rgb;
+                blur *= 0.125;
+                float foreground = max(person, max(face, hair * 0.98));
+                float background = 1.0 - smoothstep(0.24, 0.78, foreground);
+                float edgeConfidence = smoothstep(0.04, 0.28, 1.0 - abs(foreground - 0.5) * 2.0);
+                float blurAmount = 0.18 * background * (1.0 - 0.65 * edgeConfidence);
+                c = mix(c, blur, blurAmount);
+            }
 
             if (uFilterOn > 0.5) {
-                c *= uGain;
+                float y = luma(c);
+                // Protect skin and hair from broad global tinting; the look is strongest in the scene.
+                float skinProtect = clamp(face, 0.0, 1.0);
+                float saturation = mix(uLook.x, 1.0, 0.24 * skinProtect);
+                c = vec3(y) + (c - vec3(y)) * saturation;
+                float mid = 4.0 * y * (1.0 - y);
+                float shadows = 1.0 - smoothstep(0.16, 0.64, y);
+                float highlights = smoothstep(0.42, 0.88, y);
+                float warm = uLook.y * (1.0 - 0.52 * skinProtect);
+                float teal = uLook.z * (1.0 - 0.68 * skinProtect);
+                c += vec3(0.046, 0.010, -0.038) * (warm * mid);
+                c += vec3(-0.030, 0.004, 0.036) * (teal * shadows);
+                c += vec3(0.020, 0.004, -0.018) * (teal * highlights);
                 c = (c - 0.5) * uContrastLift.x + 0.5 + uContrastLift.y;
+                // Common highlight gain avoids independent channel clipping and colored edge fringes.
+                float peak = max(c.r, max(c.g, c.b));
+                if (peak > 0.985) c *= 0.985 / peak;
             }
             gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
         }

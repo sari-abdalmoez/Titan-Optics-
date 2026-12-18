@@ -30,8 +30,6 @@ import java.util.concurrent.TimeUnit
  * Any failure (no EGL, shader error, no frames) is reported through [onFailure]; the caller then falls back to
  * the plain TextureView path, so the preview is never left blank.
  */
-private const val GL_PREVIEW_TAG = "TitanGL"
-
 class GlRenderer(
     private val output: SurfaceTexture,
     private val onFailure: (String) -> Unit
@@ -327,8 +325,8 @@ class GlRenderer(
         val tone = if (smartLevel == SmartLighting.OFF) ToneParams(0f, 0f, 1f, 0f) else adaptiveTone
         GLES20.glUniform4f(GLES20.glGetUniformLocation(progMain, "uTone"), tone.lift, tone.highlight, tone.knee, tone.strength)
         val g = grade
-        GLES20.glUniform3f(GLES20.glGetUniformLocation(progMain, "uGain"), g.gains[0], g.gains[1], g.gains[2])
         GLES20.glUniform2f(GLES20.glGetUniformLocation(progMain, "uContrastLift"), g.contrast, g.lift)
+        GLES20.glUniform3f(GLES20.glGetUniformLocation(progMain, "uLook"), g.look[0], g.look[1], g.look[2])
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uFilterOn"), if (g.filterActive) 1f else 0f)
         val scale = budget.scale()
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uSharp"), sharpenAmount * scale)
@@ -365,7 +363,7 @@ class GlRenderer(
     private fun failEncoder(reason: String) {
         if (encoderBroken) return
         encoderBroken = true
-        Log.w(GL_PREVIEW_TAG, "GPU encoder failed: $reason")
+        Log.w(PREVIEW_TAG, "GPU encoder failed: $reason")
         encFailure?.invoke(reason)
     }
 
@@ -378,7 +376,7 @@ class GlRenderer(
             try {
                 result = block()
             } catch (e: Exception) {
-                Log.w(GL_PREVIEW_TAG, "GL task failed: ${e.message}")
+                Log.w(PREVIEW_TAG, "GL task failed: ${e.message}")
                 result = false
             } finally {
                 done.countDown()
@@ -516,8 +514,8 @@ class GlRenderer(
             uniform samplerExternalOES uCam;
             uniform sampler2D uBase;
             uniform vec4 uTone;
-            uniform vec3 uGain;
             uniform vec2 uContrastLift;
+            uniform vec3 uLook;
             uniform float uFilterOn;
             uniform float uSharp;
             uniform float uDenoise;
@@ -545,33 +543,61 @@ class GlRenderer(
                 vec3 down  = texture2D(uCam, vTex - vec2(0.0, uTexel.y)).rgb;
                 vec3 lw = vec3(0.2126, 0.7152, 0.0722);
                 float lc = dot(cur, lw);
-                float grad = abs(dot(right - left, lw)) + abs(dot(up - down, lw));
-                float wr = exp(-abs(dot(right, lw) - lc) * 18.0);
-                float wl = exp(-abs(dot(left, lw) - lc) * 18.0);
-                float wu = exp(-abs(dot(up, lw) - lc) * 18.0);
-                float wd = exp(-abs(dot(down, lw) - lc) * 18.0);
-                vec3 spatial = (cur + right*wr + left*wl + up*wu + down*wd) / (1.0 + wr + wl + wu + wd);
-                float flat = 1.0 - smoothstep(0.025, 0.11, grad);
-                vec3 clean = mix(cur, spatial, uDenoise * flat);
+                float lr = dot(right, lw), ll = dot(left, lw);
+                float lu = dot(up, lw), ld = dot(down, lw);
+                vec3 cc = cur - vec3(lc);
+                vec3 cr = right - vec3(lr), cl = left - vec3(ll);
+                vec3 cu = up - vec3(lu), cd = down - vec3(ld);
+                float wr = exp(-abs(lr-lc)*20.0 - length(cr-cc)*11.0);
+                float wl2 = exp(-abs(ll-lc)*20.0 - length(cl-cc)*11.0);
+                float wu = exp(-abs(lu-lc)*20.0 - length(cu-cc)*11.0);
+                float wd = exp(-abs(ld-lc)*20.0 - length(cd-cc)*11.0);
+                float wsum = 1.0 + wr + wl2 + wu + wd;
+                vec3 chromaAvg = (cc + cr*wr + cl*wl2 + cu*wu + cd*wd) / wsum;
+                float lumaAvg = (lc + lr*wr + ll*wl2 + lu*wu + ld*wd) / wsum;
+                float grad = abs(lr-ll) + abs(lu-ld);
+                float flat = 1.0 - smoothstep(0.022, 0.10, grad);
+                // Denoise chroma only. Preserve centre-pixel luminance to avoid texture loss and colored edge bleed.
+                float chromaMix = clamp(uDenoise * flat, 0.0, 0.28);
+                vec3 c = vec3(lc) + mix(cc, chromaAvg, chromaMix);
+                // Luma-only micro-detail is deliberately capped to avoid artificial halos.
+                float detailY = clamp(lc - lumaAvg, -0.012, 0.012);
+                c += vec3(detailY * uSharp * smoothstep(0.035, 0.12, grad));
 
-                // Detail is recovered only on real edges, not in flat noisy regions.
-                vec3 detail = clamp(cur - spatial, -0.05, 0.05);
-                vec3 c = clean + uSharp * smoothstep(0.01, 0.06, grad) * detail;
-                // Camera2 face metadata guides a restrained, feathered shadow lift. The face
-                // rectangle is expressed in the original unrotated texture coordinates.
-                float fx = smoothstep(uFaceRect.x - 0.045, uFaceRect.x + 0.012, vRaw.x) *
-                    (1.0 - smoothstep(uFaceRect.z - 0.012, uFaceRect.z + 0.045, vRaw.x));
-                float fy = smoothstep(uFaceRect.y - 0.045, uFaceRect.y + 0.012, vRaw.y) *
-                    (1.0 - smoothstep(uFaceRect.w - 0.012, uFaceRect.w + 0.045, vRaw.y));
-                float faceShadow = fx * fy * uFaceOn * (1.0 - smoothstep(0.30, 0.78, lc));
-                c += vec3(0.050, 0.047, 0.043) * faceShadow;
+                // Camera2 face metadata guides a neutral luminance-only shadow lift; no red/pink tint is added.
+                float fx = smoothstep(uFaceRect.x - 0.035, uFaceRect.x + 0.010, vRaw.x) *
+                    (1.0 - smoothstep(uFaceRect.z - 0.010, uFaceRect.z + 0.035, vRaw.x));
+                float fy = smoothstep(uFaceRect.y - 0.035, uFaceRect.y + 0.010, vRaw.y) *
+                    (1.0 - smoothstep(uFaceRect.w - 0.010, uFaceRect.w + 0.035, vRaw.y));
+                float faceMask = fx * fy * uFaceOn;
+                float faceShadow = faceMask * (1.0 - smoothstep(0.26, 0.68, lc));
+                float faceY = dot(c, lw);
+                float liftedY = mix(faceY, sqrt(max(faceY, 0.0)), 0.14 * faceShadow);
+                c *= clamp(liftedY / max(faceY, 0.025), 1.0, 1.38);
                 float b = max(texture2D(uBase, vTex).r, 0.02);
                 float g = clamp(mapBase(b) / b, 0.55, 1.8);
                 g = pow(g, uTone.w);
                 c *= g;
                 if (uFilterOn > 0.5) {
-                    c *= uGain;
+                    float y = dot(c, lw);
+                    // Keep face color closer to the camera's neutral rendering; creative looks
+                    // affect the rest of the scene more than skin, rather than painting a face tint.
+                    float skinProtect = clamp(faceMask, 0.0, 1.0);
+                    float saturation = mix(uLook.x, 1.0, 0.24 * skinProtect);
+                    c = vec3(y) + (c - vec3(y)) * saturation;
+                    float mid = 4.0 * y * (1.0 - y);
+                    float shadows = 1.0 - smoothstep(0.16, 0.64, y);
+                    float highlights = smoothstep(0.42, 0.88, y);
+                    float warm = uLook.y * (1.0 - 0.52 * skinProtect);
+                    float teal = uLook.z * (1.0 - 0.68 * skinProtect);
+                    c += vec3(0.046, 0.010, -0.038) * (warm * mid);
+                    c += vec3(-0.030, 0.004, 0.036) * (teal * shadows);
+                    c += vec3(0.020, 0.004, -0.018) * (teal * highlights);
                     c = (c - 0.5) * uContrastLift.x + 0.5 + uContrastLift.y;
+                    // Compress only a near-clipping peak by a common gain, preserving hue and avoiding
+                    // single-channel red/blue clipping that can make bright edges look magenta.
+                    float peak = max(c.r, max(c.g, c.b));
+                    if (peak > 0.985) c *= 0.985 / peak;
                 }
                 gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
             }

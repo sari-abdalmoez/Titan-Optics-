@@ -6,6 +6,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
@@ -42,9 +43,16 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import android.widget.HorizontalScrollView
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import java.util.Locale
+import java.io.File
+import com.titan.optics.astro.AstroRawFrameWriter
+import com.titan.optics.astro.AstroStackCoordinator
+import com.titan.optics.astro.nativebridge.AstroNative
+import com.titan.optics.astro.nativebridge.DeviceProfile
+import android.os.StatFs
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.ln
@@ -77,6 +85,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private lateinit var timerBtn: TextView
     private lateinit var ratioBtn: TextView
     private lateinit var resBtn: TextView
+    private lateinit var focusModeBtn: TextView
     private lateinit var settingsBtn: ImageButton
     private lateinit var filterBtn: ImageButton
     private lateinit var zoomPill: LinearLayout
@@ -103,6 +112,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private var surface: Surface? = null
     private var cameras: List<CamInfo> = emptyList()
+    private var depthCapabilitiesLogged = false
     private var info: CamInfo? = null
     private var preferBack = true
     private var running = false
@@ -123,6 +133,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private var thumbUri: Uri? = null
     private var evAccumPx = 0f
     private var hdrRunning = false
+    private var astroActive = false
+    private var astroCapturing = false
+    private var astroStacking = false
+    private lateinit var astroBanner: TextView
+    private var astroStackCoordinator: AstroStackCoordinator? = null
     private var gl: GlRenderer? = null
     private var glFailed = false
     private var previewSt: SurfaceTexture? = null
@@ -189,7 +204,28 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private fun bindViews() {
         texture = findViewById(R.id.texture_view)
+        // A crop/rotation transform may leave pixels outside the sampled camera image; keep
+        // the black preview container visible rather than letting TextureView's opaque layer
+        // occlude overlays or stale content.
+        texture.isOpaque = false
         previewFrame = findViewById(R.id.preview_frame)
+        astroBanner = TextView(this).apply {
+            text = "ASTRO"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = GradientDrawable().apply {
+                setColor(0xCC171923.toInt())
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(1), 0xFF9B8CFF.toInt())
+            }
+            visibility = View.GONE
+        }
+        previewFrame.addView(astroBanner, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        ).apply { topMargin = dp(10) })
         grid = findViewById(R.id.grid_overlay)
         focusView = findViewById(R.id.focus_view)
         proScopes = findViewById(R.id.pro_scopes)
@@ -202,6 +238,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         timerBtn = findViewById(R.id.timer_btn)
         ratioBtn = findViewById(R.id.ratio_btn)
         resBtn = findViewById(R.id.res_btn)
+        focusModeBtn = findViewById(R.id.focus_mode_btn)
         settingsBtn = findViewById(R.id.settings_btn)
         filterBtn = findViewById(R.id.filter_btn)
         zoomPill = findViewById(R.id.zoom_pill)
@@ -263,6 +300,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         thermalListener?.let { getSystemService(PowerManager::class.java)?.removeThermalStatusListener(it) }
         thermalListener = null
         super.onDestroy()
+        astroStackCoordinator?.cancel()
+        astroStackCoordinator = null
         engine.shutdown()
         io.shutdown()
     }
@@ -279,6 +318,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             try {
                 val mgr = getSystemService(CameraManager::class.java)
                 if (cameras.isEmpty()) cameras = CameraCapabilities.list(mgr)
+                logDepthCameraCapabilities()
                 val cam = (if (preferBack) CameraCapabilities.pickBack(cameras) else CameraCapabilities.pickFront(cameras))
                     ?: CameraCapabilities.pickBack(cameras)
                 val wantedRatio = Selection.photoRatio(ratio169)
@@ -338,10 +378,13 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private fun createPreviewSurface(st: SurfaceTexture): Surface {
         // GPU is opt-in because some vendor drivers fail EGL surface creation; the watchdog
         // returns to the direct TextureView path without leaving a permanently black preview.
-        if (!prefs.gpuPreview || glFailed) {
+        val needGpuRenderer = prefs.gpuPreview || (settings.mode == Mode.VIDEO && prefs.gpuVideo) ||
+            settings.filter != CinematicFilter.ORIGINAL
+        if (!needGpuRenderer || glFailed) {
             engine.ispGrading = true
             engine.gpuPhotos = true
             engine.videoGpu = null
+            engine.videoGpuEnabled = false
             return Surface(st)
         }
         return try {
@@ -350,6 +393,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             engine.ispGrading = false
             engine.gpuPhotos = true
             engine.videoGpu = renderer
+            engine.videoGpuEnabled = prefs.gpuVideo || settings.filter != CinematicFilter.ORIGINAL
             ui.postDelayed({
                 if (gl === renderer && renderer.framesDrawn == 0L) fallbackToTextureView("no frames arrived")
             }, 2500L)
@@ -360,6 +404,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             engine.ispGrading = true
             engine.gpuPhotos = true
             engine.videoGpu = null
+            engine.videoGpuEnabled = false
             Surface(st)
         }
     }
@@ -373,6 +418,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             engine.ispGrading = true
             engine.gpuPhotos = true
             engine.videoGpu = null
+            engine.videoGpuEnabled = false
             Log.w(PREVIEW_TAG, "GPU preview stopped: $reason")
             val st = previewSt ?: return@runOnUiThread
             running = false
@@ -397,6 +443,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         gl?.setGrade(settings.smartLighting, grade)
         engine.photoLevel = settings.smartLighting
         engine.photoGrade = grade
+        engine.photoPortrait = prefs.portraitMode
+        engine.videoGpuEnabled = prefs.gpuVideo || settings.filter != CinematicFilter.ORIGINAL
         val profile = VideoProfile.fromIndex(prefs.videoProfile)
         engine.videoProfile = profile
         gl?.setProcessing(profile.sharpenAmount, profile.spatialDenoise)
@@ -440,12 +488,30 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
+    private fun logDepthCameraCapabilities() {
+        if (depthCapabilitiesLogged) return
+        depthCapabilitiesLogged = true
+        if (cameras.isEmpty()) {
+            Log.i("TitanDepthProbe", "Camera2 returned no camera descriptors")
+            return
+        }
+        cameras.forEach { candidate ->
+            Log.i(
+                "TitanDepthProbe",
+                "camera=${candidate.id} facing=${candidate.facing} " +
+                    "depth16=${candidate.depthOutputSupported} depthSizes=${candidate.depthSizes} " +
+                    "physicalIds=${candidate.physicalCameraIds}"
+            )
+        }
+    }
+
     /** Picks the camera, builds its option lists and starts the engine. Guarded against double starts. */
     private fun startCamera() {
         val surf = surface ?: return
         if (running || !cameraGranted()) return
         val mgr = getSystemService(CameraManager::class.java)
         if (cameras.isEmpty()) cameras = CameraCapabilities.list(mgr)
+        logDepthCameraCapabilities()
         val cam = (if (preferBack) CameraCapabilities.pickBack(cameras) else CameraCapabilities.pickFront(cameras))
             ?: CameraCapabilities.pickBack(cameras)
         if (cam == null) {
@@ -479,7 +545,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             ev = 0,
             ois = prefs.ois,
             eis = prefs.eis,
-            filter = if (cam.manualPostProcessing) prefs.filter else CinematicFilter.ORIGINAL,
+            filter = prefs.filter,
             filterStrength = prefs.filterStrength,
             smartLighting = prefs.smartLighting
         )
@@ -491,13 +557,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         running = true
         lastPreviewFrameMs = 0L
         ui.removeCallbacks(previewWatchdog)
+        engine.setSmartFocusEnabled(prefs.smartFocus)
         engine.start(cam, surf, settings)
         ui.postDelayed(previewWatchdog, PREVIEW_FRAME_TIMEOUT_MS)
         pushGrade()
         updateAllUi()
-        if (!cam.manualPostProcessing && prefs.filter != CinematicFilter.ORIGINAL) {
-            toast("Cinematic filters are not supported by this camera")
-        }
     }
 
     /**
@@ -553,9 +617,14 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         } else {
             Selection.photoRatio(ratio169)
         }
-        val pd = previewSizeOverride?.takeIf { it in inf.previewSizes }
-            ?: Selection.previewSize(inf.previewSizes, ratio)
-            ?: return false
+        val override = previewSizeOverride?.takeIf { it in inf.previewSizes }
+        val highResolutionVideoInput = if (settings.mode == Mode.VIDEO &&
+            (prefs.gpuVideo || settings.filter != CinematicFilter.ORIGINAL) && gl != null) {
+            Selection.videoPreviewInputSize(
+                inf.previewSizes, settings.video, settings.fps, inf.previewMaxFps, maxLongSide = 2560
+            )
+        } else null
+        val pd = override ?: highResolutionVideoInput ?: Selection.previewSize(inf.previewSizes, ratio) ?: return false
         previewDim = pd
         engine.idleInputSize = pd
         val renderer = gl
@@ -591,14 +660,18 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             return
         }
         val rot = previewRotation(inf)
+        // TextureView's matrix is a view-to-buffer sampling transform. The previous code
+        // supplied buffer-to-view pixel coordinates; because TextureView already sizes its
+        // content to the view, that applied a second scale and produced a narrow/offset image
+        // with large black areas (visible in the supplied screenshots).
         val m = Matrix().apply {
             setValues(
-                Selection.previewTransform(
+                Selection.previewViewToBufferTransform(
                     previewDim, vw, vh, rot, mirror = inf.isFront
                 )
             )
         }
-        Log.d(PREVIEW_TAG, "buffer ${previewDim.w}x${previewDim.h} view ${vw.toInt()}x${vh.toInt()} rotation=$rot front=${inf.isFront}")
+        Log.d(PREVIEW_TAG, "TextureView sampling matrix: buffer=${previewDim.w}x${previewDim.h} view=${vw.toInt()}x${vh.toInt()} rotation=$rot front=${inf.isFront}")
         texture.setTransform(m)
     }
 
@@ -671,7 +744,20 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     private fun enterMode(m: Mode) {
+        if (astroCapturing || astroStacking) {
+            toast("Wait for Astro capture and stacking to finish")
+            return
+        }
+        if (astroActive) {
+            astroActive = false
+            astroBanner.visibility = View.GONE
+            modeMore.text = "MORE"
+        }
         val inf = info ?: return
+        if (m == Mode.PRO && prefs.smartFocus) {
+            prefs.smartFocus = false
+            engine.setSmartFocusEnabled(false)
+        }
         if (m == Mode.VIDEO) {
             videoOptions = buildVideoOptions(inf)
             if (videoOptions.isEmpty()) {
@@ -693,9 +779,51 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             proExposureNs = if (m == Mode.PRO) settings.proExposureNs else null,
             proFocus = if (m == Mode.PRO) settings.proFocus else null
         )
-        applyPreviewLayout()
-        applySettings()
-        updateAllUi()
+        if (m == Mode.VIDEO && prefs.gpuVideo && gl == null && !glFailed) {
+            activateGpuRendererForVideo()
+        } else {
+            applyPreviewLayout()
+            applySettings()
+            updateAllUi()
+        }
+    }
+
+    /** Replaces the direct TextureView input with GL only when entering video and GPU video is requested. */
+    private fun activateGpuRendererForVideo() {
+        val st = previewSt ?: return
+        val oldSurface = surface ?: return
+        val renderer = try {
+            GlRenderer(st) { reason -> fallbackToTextureView(reason) }
+        } catch (e: Exception) {
+            Log.w(PREVIEW_TAG, "GPU video path unavailable; keeping standard Camera2 recording", e)
+            glFailed = true
+            engine.videoGpuEnabled = false
+            applyPreviewLayout()
+            applySettings()
+            updateAllUi()
+            toast("GPU video unavailable; using camera encoder")
+            return
+        }
+        running = false
+        gl = renderer
+        engine.ispGrading = false
+        engine.videoGpu = renderer
+        engine.videoGpuEnabled = prefs.gpuVideo || settings.filter != CinematicFilter.ORIGINAL
+        engine.gpuPhotos = true
+        engine.stop {
+            oldSurface.release()
+            ui.post {
+                surface = renderer.inputSurface
+                applyPreviewLayout()
+                startCamera()
+                applySettings()
+                updateAllUi()
+                ui.postDelayed(previewWatchdog, PREVIEW_FRAME_TIMEOUT_MS)
+                ui.postDelayed({
+                    if (gl === renderer && renderer.framesDrawn == 0L) fallbackToTextureView("no video GPU frames")
+                }, 2500L)
+            }
+        }
     }
 
     private fun videoFallbacksFor(index: Int): List<Dim> = videoOptions.drop(index + 1)
@@ -756,6 +884,17 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             "${Selection.videoLabel(settings.video)} ${settings.fps}"
         }
         settingsBtn.alpha = if (settings.proIso != null) 1f else 0.85f
+        focusModeBtn.visibility = if (settings.mode == Mode.PRO) View.GONE else View.VISIBLE
+        val fOn = prefs.smartFocus
+        focusModeBtn.text = if (fOn) "F✓" else "F"
+        focusModeBtn.setTextColor(if (fOn) Color.BLACK else Ui.WHITE)
+        focusModeBtn.background = GradientDrawable().apply {
+            cornerRadius = dp(10).toFloat()
+            setColor(if (fOn) Ui.YELLOW else Color.rgb(38, 38, 42))
+            setStroke(dp(1), if (fOn) Ui.YELLOW else Color.DKGRAY)
+        }
+        focusModeBtn.alpha = if (recording) 0.45f else 1f
+        focusModeBtn.isEnabled = !recording
     }
 
     private fun buildZoomPill() {
@@ -812,6 +951,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         timerBtn.setOnClickListener { cycleTimer() }
         ratioBtn.setOnClickListener { toggleRatio() }
         resBtn.setOnClickListener { cycleResolution() }
+        focusModeBtn.setOnClickListener { toggleSmartFocus() }
         settingsBtn.setOnClickListener {
             try {
                 startActivity(Intent(this, SettingsActivity::class.java))
@@ -926,12 +1066,16 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             settings = settings.copy(proFocus = null)
             applySettings()
         }
-        val transform = Matrix()
-        texture.getTransform(transform)
-        val inverse = Matrix()
-        if (!transform.invert(inverse)) return
+        val inf = info ?: return
+        val viewToBuffer = Matrix().apply {
+            setValues(
+                Selection.previewViewToBufferTransform(
+                    previewDim, w, h, previewRotation(inf), mirror = inf.isFront
+                )
+            )
+        }
         val point = floatArrayOf(x, y)
-        inverse.mapPoints(point)
+        viewToBuffer.mapPoints(point)
         focusView.showAt(x, y)
         engine.focusAt(
             (point[0] / previewDim.w).coerceIn(0f, 1f),
@@ -940,7 +1084,18 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     private fun onShutter() {
-        if (!running || !cameraGranted() || videoProbing) return
+        if (!cameraGranted()) {
+            requestPermissions()
+            return
+        }
+        if (videoProbing) {
+            toast("Camera mode check is still running")
+            return
+        }
+        if (!running) {
+            toast("Camera is not ready yet. Wait for the preview or tap to retry.")
+            return
+        }
         if (settings.mode != Mode.VIDEO) {
             if (hdrRunning) {
                 engine.cancelHdr()
@@ -964,6 +1119,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     /** Multi-frame bracketed computational HDR for still photos. */
     private fun captureStill() {
         val inf = info ?: return
+        if (astroActive) {
+            startAstroCapture()
+            return
+        }
         if (prefs.hdr && hdrSupported(inf)) {
             hdrRunning = true
             val bracket = hdrEvSteps(inf)
@@ -978,6 +1137,110 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
      * Exposure-compensation samples centred on zero EV. Each index is clamped to this camera's
      * range; narrow ranges reduce the burst to three distinct samples.
      */
+    private fun enterAstroMode() {
+        val inf = info ?: return
+        if (!AstroNative.available || !inf.isBack || !inf.rawSupported || !inf.manualSensor) {
+            toast("Astro needs the native stacker and a rear camera with RAW and manual sensor support")
+            return
+        }
+        if (recording || astroCapturing || astroStacking) return
+        astroActive = true
+        astroBanner.text = "✦ ASTRO MODE · tap shutter to capture RAW frames"
+        astroBanner.visibility = View.VISIBLE
+        modeMore.text = "✦ ASTRO"
+        toast("Astro mode ready · 12 RAW frames will stack automatically")
+    }
+
+    private fun exitAstroMode() {
+        if (astroCapturing || astroStacking) {
+            toast("Wait for the current Astro task to finish")
+            return
+        }
+        astroActive = false
+        astroBanner.visibility = View.GONE
+        modeMore.text = "MORE"
+        toast("Astro mode closed")
+    }
+
+    private fun startAstroCapture() {
+        if (astroCapturing || astroStacking) return
+        val inf = info ?: return
+        val profile = DeviceProfile.read(this)
+        val mode = AstroNative.recommendMode(profile)
+        val chosen = inf.rawSizes.sortedByDescending { it.area }.firstOrNull { size ->
+            val plan = AstroNative.planStack(size.w, size.h, 12, profile, mode)
+            // Budget for each DNG+linear frame, the stacked F32 master, PNG export,
+            // and one temporary MediaStore copy of a DNG while publishing it.
+            val estimatedBytes = size.area * (6L * 12L + 12L)
+            val availableBytes = runCatching { StatFs(filesDir.absolutePath).availableBytes }.getOrDefault(0L)
+            plan?.feasible == true && availableBytes > estimatedBytes + 256L * 1024L * 1024L
+        }
+        if (chosen == null) {
+            toast("No RAW size fits the phone's safe memory and storage budget")
+            return
+        }
+        val folder = File(filesDir, "astro/capture-${System.currentTimeMillis()}")
+        astroCapturing = true
+        astroBanner.text = "ASTRO · preparing RAW capture…"
+        astroBanner.visibility = View.VISIBLE
+        engine.captureAstro(12, folder, chosen)
+    }
+
+    override fun onAstroCaptureProgress(done: Int, total: Int) {
+        runOnUiThread {
+            astroCapturing = done < total
+            astroBanner.text = "ASTRO · RAW capture $done/$total"
+            astroBanner.visibility = View.VISIBLE
+        }
+    }
+
+    override fun onAstroCaptureFinished(frames: List<AstroRawFrameWriter.Frame>, error: String?) {
+        runOnUiThread {
+            astroCapturing = false
+            if (error != null || frames.size < 3) {
+                astroBanner.text = "ASTRO · ${error ?: "Not enough RAW frames"}"
+                toast(error ?: "Not enough RAW frames to stack")
+                return@runOnUiThread
+            }
+            astroStacking = true
+            astroBanner.text = "ASTRO · saving RAW originals…"
+            io.execute {
+                frames.forEach { frame ->
+                    if (media.saveAstroFile(frame.rawFile, "image/x-adobe-dng", "dng") != null) {
+                        runCatching { frame.rawFile.delete() }
+                    }
+                }
+                runOnUiThread {
+                    astroBanner.text = "ASTRO · stacking ${frames.size} RAW frames…"
+                    val coordinator = AstroStackCoordinator(this, object : AstroStackCoordinator.Callback {
+                override fun onProgress(done: Int, total: Int) {
+                    astroBanner.text = if (total > 0) "ASTRO · stacking $done/$total tiles" else "ASTRO · preparing stack…"
+                }
+                override fun onFinished(master: File?, preview: File?, error: String?) {
+                    astroStacking = false
+                    astroStackCoordinator?.cancel()
+                    astroStackCoordinator = null
+                    if (error != null || master == null) {
+                        astroBanner.text = "ASTRO · ${error ?: "Stacking failed"}"
+                        toast(error ?: "Astro stacking failed")
+                    } else {
+                        astroBanner.text = "✦ ASTRO COMPLETE · ${frames.size} RAW frames stacked"
+                        if (preview != null) {
+                            io.execute {
+                                val saved = media.saveAstroFile(preview, "image/png", "png")
+                                runOnUiThread { toast(if (saved != null) "Astro image saved to Pictures/TitanOptics/Astro" else "Astro stack saved internally; gallery export failed") }
+                            }
+                        } else toast("Astro stack saved · ${master.name}")
+                    }
+                }
+            })
+                    astroStackCoordinator = coordinator
+                    coordinator.stack(frames)
+                }
+            }
+        }
+    }
+
     private fun hdrEvSteps(inf: CamInfo): IntArray =
         com.titan.optics.hdr.HdrBracket.steps(inf.evMin, inf.evMax, inf.evStep)
 
@@ -1301,9 +1564,13 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
         val dialog = AlertDialog.Builder(this).setView(panel).create()
 
-        fun addTile(title: String, icon: Int, enabled: Boolean, action: () -> Unit) {
+        fun addTile(title: String, icon: Int, enabled: Boolean, targetRow: LinearLayout = row, action: () -> Unit) {
             val tile = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
@@ -1330,11 +1597,16 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 setTypeface(null, Typeface.BOLD)
                 setPadding(0, dp(8), 0, 0)
             })
-            row.addView(tile)
+            targetRow.addView(tile)
         }
 
         addTile("PRO", R.drawable.ic_pro, proAvailable(inf)) { enterPro() }
         addTile("CINEMATIC", R.drawable.ic_settings, true) { showFilterDialog() }
+        addTile("PORTRAIT", R.drawable.ic_filter, true) { togglePortraitMode() }
+        addTile(if (astroActive) "EXIT ASTRO" else "ASTRO", R.drawable.ic_astro,
+            astroActive || (AstroNative.available && inf.isBack && inf.rawSupported && inf.manualSensor), row2) {
+            if (astroActive) exitAstroMode() else enterAstroMode()
+        }
         panel.addView(TextView(this).apply {
             text = "Camera modes and looks"
             setTextColor(Ui.WHITE_SOFT)
@@ -1343,6 +1615,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             setPadding(dp(4), 0, dp(4), dp(12))
         })
         panel.addView(row)
+        panel.addView(row2)
         dialog.show()
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
     }
@@ -1490,10 +1763,6 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private fun showFilterDialog() {
         val inf = info ?: return
-        if (!inf.manualPostProcessing) {
-            toast("Cinematic filters are not supported by this camera")
-            return
-        }
         val dialog = AlertDialog.Builder(this).create()
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1532,7 +1801,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             settings = settings.copy(filter = filter, filterStrength = strength.coerceIn(0f, 1f))
             prefs.filter = filter
             prefs.filterStrength = settings.filterStrength
-            applySettings()
+            if (filter != CinematicFilter.ORIGINAL && gl == null && !glFailed) {
+                activateGpuRendererForVideo()
+            } else {
+                applySettings()
+            }
             updateTopBar()
             selectedName.text = filter.label
             strengthLabel.text = "Strength  ${ (settings.filterStrength * 100).roundToInt() }%"
@@ -1568,17 +1841,20 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 if (preview != null) {
                     setImageBitmap(preview)
                     val amount = settings.filterStrength
-                    val red = 1f + (preset.redGain - 1f) * amount
-                    val green = 1f + (preset.greenGain - 1f) * amount
-                    val blue = 1f + (preset.blueGain - 1f) * amount
-                    colorFilter = ColorMatrixColorFilter(
-                        floatArrayOf(
-                            red, 0f, 0f, 0f, 0f,
-                            0f, green, 0f, 0f, 0f,
-                            0f, 0f, blue, 0f, 0f,
-                            0f, 0f, 0f, 1f, 0f
-                        )
-                    )
+                    val saturation = 1f + (preset.saturation - 1f) * amount
+                    val warmth = preset.warmth * amount
+                    val teal = preset.tealShadows * amount
+                    val base = ColorMatrix().apply { setSaturation(saturation) }
+                    val contrast = 1f + (preset.contrast - 1f) * amount
+                    val offset = preset.lift * amount * 255f
+                    val tint = ColorMatrix(floatArrayOf(
+                        contrast, 0f, 0f, 0f, offset + warmth * 7f - teal * 3f,
+                        0f, contrast, 0f, 0f, offset + warmth * 1.5f + teal,
+                        0f, 0f, contrast, 0f, offset - warmth * 6f + teal * 3f,
+                        0f, 0f, 0f, 1f, 0f
+                    ))
+                    base.postConcat(tint)
+                    colorFilter = ColorMatrixColorFilter(base)
                 }
             }
             card.addView(image)
@@ -1614,7 +1890,12 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     private fun switchCamera() {
-        if (recording || !running) return
+        if (recording || !running || astroCapturing || astroStacking) return
+        if (astroActive) {
+            astroActive = false
+            astroBanner.visibility = View.GONE
+            modeMore.text = "MORE"
+        }
         val other = if (preferBack) CameraCapabilities.pickFront(cameras) else CameraCapabilities.pickBack(cameras)
         if (other == null) return
         running = false
@@ -1702,6 +1983,15 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
     }
 
+    override fun onPhotoProcessingUpdated(uri: Uri?) {
+        if (uri == null) return
+        runOnUiThread {
+            // The original JPEG was already saved. Refresh only the thumbnail when its enhanced
+            // replacement has been written; do not show a second save notification.
+            refreshThumb(uri)
+        }
+    }
+
     override fun onRecordingStarted(size: Dim, fps: Int, gpu: Boolean) {
         runOnUiThread {
             toast(if (gpu) "Recording with GPU processing" else "Recording on the standard path (no GPU grade)")
@@ -1722,6 +2012,12 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 toast("Device recording at ${Selection.videoLabel(size)} $fps fps")
             }
             ui.post(tick)
+        }
+    }
+
+    override fun onVideoStabilizationInactive() {
+        runOnUiThread {
+            toast("Camera HAL did not activate EIS on this recording path. Try 1080p/30 or disable GPU video processing.")
         }
     }
 
@@ -1843,6 +2139,27 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             .setTitle("More")
             .setItems(items.toTypedArray()) { _, which -> actions[which]() }
             .show()
+    }
+
+    /** F is an explicit AI subject-selection layer. OFF restores unmodified Camera2 continuous AF. */
+    private fun toggleSmartFocus() {
+        if (recording) return
+        if (settings.proFocus != null) {
+            toast("Exit manual Pro focus before enabling Smart Focus")
+            return
+        }
+        val enabled = !prefs.smartFocus
+        prefs.smartFocus = enabled
+        engine.setSmartFocusEnabled(enabled)
+        updateTopBar()
+        toast(if (enabled) "Smart Focus F enabled" else "Camera automatic focus restored")
+    }
+
+    /** Still-photo portrait separation uses the person/hair matte; it does not modify video or camera AF. */
+    private fun togglePortraitMode() {
+        prefs.portraitMode = !prefs.portraitMode
+        engine.photoPortrait = prefs.portraitMode
+        toast(if (prefs.portraitMode) "Portrait separation enabled for photos" else "Portrait separation disabled")
     }
 
     private fun toggleGrid() {

@@ -16,19 +16,25 @@ enum class CinematicFilter(
     val greenGain: Float,
     val blueGain: Float,
     val contrast: Float,
-    val lift: Float
+    val lift: Float,
+    /** Creative controls are applied after sensor/ISP color correction, not to Camera2 sensor calibration. */
+    val saturation: Float = 1f,
+    /** Positive = warm highlights/midtones, negative = cooler. */
+    val warmth: Float = 0f,
+    /** Positive = subtle teal shadows with restrained warm highlights. */
+    val tealShadows: Float = 0f
 ) {
-    ORIGINAL("Original", 1f, 1f, 1f, 1f, 0f),
-    TEAL_ORANGE("Teal & Orange", 1.12f, 0.98f, 0.88f, 1.12f, 0f),
-    KODAK_WARM("Kodak Warm", 1.14f, 1.02f, 0.88f, 1.06f, 0.01f),
-    PORTRA("Portra", 1.08f, 1.03f, 0.96f, 0.94f, 0.025f),
-    BLEACH_BYPASS("Bleach Bypass", 1f, 1f, 1f, 1.42f, 0f),
-    GOLDEN_HOUR("Golden Hour", 1.18f, 1.04f, 0.82f, 1.08f, 0.015f),
-    MOONLIGHT("Moonlight", 0.88f, 0.97f, 1.16f, 1.16f, 0f),
-    VINTAGE("Vintage", 1.12f, 1f, 0.86f, 0.86f, 0.045f),
-    FADED_FILM("Faded Film", 1.04f, 1.02f, 0.98f, 0.78f, 0.065f),
-    DRAMA("Drama", 0.97f, 0.98f, 1.04f, 1.3f, 0f),
-    ARCTIC("Arctic", 0.9f, 1f, 1.15f, 1.08f, 0.01f);
+    ORIGINAL("Original", 1f, 1f, 1f, 1f, 0f, 1f, 0f, 0f),
+    TEAL_ORANGE("Teal & Orange", 1f, 1f, 1f, 1.08f, 0f, 0.96f, 0.20f, 0.58f),
+    KODAK_WARM("Kodak Warm", 1f, 1f, 1f, 1.04f, 0.006f, 0.98f, 0.42f, 0.02f),
+    PORTRA("Portra", 1f, 1f, 1f, 0.97f, 0.012f, 0.93f, 0.16f, 0f),
+    BLEACH_BYPASS("Bleach Bypass", 1f, 1f, 1f, 1.18f, 0f, 0.62f, 0f, 0.08f),
+    GOLDEN_HOUR("Golden Hour", 1f, 1f, 1f, 1.05f, 0.008f, 1.02f, 0.50f, 0.02f),
+    MOONLIGHT("Moonlight", 1f, 1f, 1f, 1.08f, 0f, 0.90f, -0.28f, 0.42f),
+    VINTAGE("Vintage", 1f, 1f, 1f, 0.91f, 0.022f, 0.82f, 0.22f, 0.16f),
+    FADED_FILM("Faded Film", 1f, 1f, 1f, 0.88f, 0.035f, 0.78f, 0.10f, 0.06f),
+    DRAMA("Drama", 1f, 1f, 1f, 1.22f, 0f, 0.84f, -0.04f, 0.18f),
+    ARCTIC("Arctic", 1f, 1f, 1f, 1.04f, 0.004f, 0.92f, -0.18f, 0.34f);
 
     fun toneCurve(channelGain: Float = 1f, strength: Float = 1f): FloatArray {
         val points = FloatArray(10)
@@ -108,7 +114,20 @@ class CamInfo(
     /** Tone-mapping modes the camera reports (CameraMetadata.TONEMAP_MODE_*). */
     val tonemapModes: IntArray = IntArray(0),
     /** Colour-correction modes the camera reports (CameraMetadata.COLOR_CORRECTION_MODE_*). */
-    val colorCorrectionModes: IntArray = IntArray(0)
+    val colorCorrectionModes: IntArray = IntArray(0),
+    /** True only when Camera2 advertises DEPTH_OUTPUT and a DEPTH16 stream size. */
+    val depthOutputSupported: Boolean = false,
+    /** Camera2 DEPTH16 sizes; independent of the number of physical lenses on the phone. */
+    val depthSizes: List<Dim> = emptyList(),
+    /** Physical IDs exposed by a logical multi-camera, if the vendor makes them public. */
+    val physicalCameraIds: Set<String> = emptySet(),
+    /** YUV stream sizes suitable for throttled, optional on-device object tracking. */
+    val analysisSizes: List<Dim> = emptyList(),
+    /** Highest frame rate reported for each SurfaceTexture preview size. */
+    val previewMaxFps: Map<Dim, Int> = emptyMap(),
+    /** True only when Camera2 advertises RAW_SENSOR output capability and sizes. */
+    val rawSizes: List<Dim> = emptyList(),
+    val rawSupported: Boolean = false
 ) {
     val isBack: Boolean get() = facing == CameraMetadata.LENS_FACING_BACK
     val isFront: Boolean get() = facing == CameraMetadata.LENS_FACING_FRONT

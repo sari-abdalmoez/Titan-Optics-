@@ -10,6 +10,16 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("grid", false)
         set(value) { sp.edit().putBoolean("grid", value).apply() }
 
+    /** Optional AI-assisted focus; OFF preserves the camera HAL's ordinary continuous AF behaviour. */
+    var smartFocus: Boolean
+        get() = sp.getBoolean("smartFocus", false)
+        set(value) { sp.edit().putBoolean("smartFocus", value).apply() }
+
+    /** Still-photo person/background separation. Disabled by default; does not alter video. */
+    var portraitMode: Boolean
+        get() = sp.getBoolean("portraitMode", false)
+        set(value) { sp.edit().putBoolean("portraitMode", value).apply() }
+
     var ratio169: Boolean
         get() = sp.getBoolean("ratio169", false)
         set(value) { sp.edit().putBoolean("ratio169", value).apply() }
@@ -31,7 +41,7 @@ class Prefs(context: Context) {
         set(value) { sp.edit().putBoolean("ois", value).apply() }
 
     var eis: Boolean
-        get() = sp.getBoolean("eis", false)
+        get() = sp.getBoolean("eis", true)
         set(value) { sp.edit().putBoolean("eis", value).apply() }
 
     /**
@@ -67,15 +77,14 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("hdr", false)
         set(value) { sp.edit().putBoolean("hdr", value).apply() }
 
-    /**
-     * Draw the preview with OpenGL. Off by default: while on, filters and smart lighting apply to the preview,
-     * not to recorded video or photos, which still use the camera's own processing. Falls back automatically on failure.
+    /** Draw the live preview with OpenGL. Filters on saved stills use the offscreen photo renderer independently.
+     * Video encoding uses the separate gpuVideo preference and may fall back to the direct camera encoder.
      */
     var gpuPreview: Boolean
         get() = sp.getBoolean("gpuPreview", false)
         set(value) { sp.edit().putBoolean("gpuPreview", value).apply() }
 
-    /** GPU processing for recorded video (single-frame spatial denoising, detail and profile). On by default; falls back automatically. */
+    /** GPU processing for recorded video (single-frame spatial chroma denoise, restrained luma detail and grade). */
     var gpuVideo: Boolean
         get() = sp.getBoolean("gpuVideo", true)
         set(value) { sp.edit().putBoolean("gpuVideo", value).apply() }

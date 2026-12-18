@@ -1,30 +1,33 @@
-# Titan Optics v24 source
+# Titan Optics v26 source
 
-Android Camera2 application source, with optional local LiteRT/ML Kit image processing.
+Android Camera2 application source with optional local ML Kit/LiteRT and OpenGL processing.
 
 ## Open and build
 
 1. Extract the ZIP.
-2. Open the extracted folder in Android Studio (recent stable version).
-3. Allow Android Studio to sync the Gradle project and install the requested Android SDK/platform/build tools.
-4. Build the `app` debug variant and install it on an Android 11+ device.
+2. Open the extracted folder in Android Studio.
+3. Install a compatible Gradle distribution and the Android SDK/platform/build tools required by `app/build.gradle.kts`.
+4. Sync the project, build the `app` debug variant, and test on the target device.
 
-This source package does not include a Gradle wrapper. Android Studio therefore needs to use an installed compatible Gradle distribution when syncing.
+This source package does not contain a Gradle wrapper. This handoff was validated with standalone JVM smoke checks and XML parsing only; it was not built into an APK in the current environment.
 
-## Bundled model
+## Features and limits
 
-`app/src/main/assets/nafnet_sidd_width32_fp16.tflite` is the supplied NAFNet-SIDD-width32 FP16 LiteRT model. It is an optional GPU-only still-image denoiser. It does not provide super-resolution, semantic scene masks, or video enhancement.
+- Camera2 preview, JPEG capture, MediaStore saving and optional still-photo GPU/AI processing.
+- Optional top-bar **F Smart Focus**. F defaults OFF; OFF leaves ordinary Camera2 continuous AF and normal tap-to-focus in control. F ON adds a throttled, optional YUV object-tracking analysis stream and target-priority AF regions.
+- ML Kit stream object tracking follows the single most prominent generic object by default. It is not a universal detector/segmenter for every object category; touch-to-focus still provides a hardware AF region even if AI cannot label/track the object.
+- Still-photo Portrait uses available person/face/hair masks for mild separation. It is not metric-depth bokeh, does not affect video, and needs visual validation.
+- Creative filters are applied after camera ISP output using post-ISP grading parameters. This build mitigates chroma edge bleed and pink/warm face tint; it does not contain proprietary Apple/Sony/Google LUTs or algorithms.
+- Video GPU input resolution is selected only from camera-reported SurfaceTexture sizes with a sufficient per-size frame-time ceiling. Digital zoom still crops the sensor image and cannot recreate unrecorded detail.
+- Camera2 EIS/OIS are requested only when reported by the device; the actual EIS result is checked during recording. The active stabilization result can vary by resolution, FPS and target-surface path.
+- Video processing is spatial-only per frame. No temporal denoising, frame blending, optical flow or interpolation is included.
 
-## Device requirements and fallbacks
+## Bundled models
 
-- Camera2 features are enabled only where the camera HAL reports support.
-- NAFNet skips devices that do not meet its memory/core/thermal budget or cannot create the LiteRT GPU runtime.
-- ML Kit face detection, image labeling and person segmentation run locally; optional failures do not block saving the original JPEG.
-- Video enhancements are spatial-only per frame. No temporal frame fusion is implemented.
+- `nafnet_sidd_width32_fp16.tflite`: optional still-photo denoising model; not super-resolution, depth estimation, or video enhancement.
+- `hair_segmenter.tflite`: hair region matte model.
+- Person segmentation and face/object detection use ML Kit APIs.
 
-See `TITAN_V20_IMPLEMENTATION_REPORT.md` for scope, validation and limitations.
+No Face Landmarker task bundle, general-purpose depth model, DEPTH16 fusion pipeline, or universal object instance-segmentation model is bundled in this source archive.
 
-
-## v24 repair
-
-Version 24 restores JPEG photo output, uses overlapped tile-based still-photo processing with an original-JPEG fallback, limits concurrent still capture work, corrects camera orientation metadata and ISO-normalized EV, separates still-photo errors from preview errors, and wires the opt-in OpenGL preview/encoder switch to its guarded fallback. See `TITAN_V24_REPAIR_REPORT.md` for limitations and validation status.
+See `TITAN_V26_FOCUS_VIDEO_COLOR_REPORT.md` for changed files, implementation details, validation and limitations.

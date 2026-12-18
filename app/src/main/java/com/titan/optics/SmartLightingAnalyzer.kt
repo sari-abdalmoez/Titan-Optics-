@@ -57,7 +57,9 @@ object SmartLightingAnalyzer {
         val mid = s.p50 / 255f
         // 1 for a dark scene, 0 at or above mid-grey. A bright scene therefore gets no lift.
         val darkness = ((0.45f - mid) / 0.35f).coerceIn(0f, 1f)
-        val lift = (0.10f * darkness * (0.5f + s.shadows) * strength).coerceIn(0f, 0.10f)
+        // Stronger recovery for underexposed scenes. This remains bounded and the per-channel
+        // gain is limited in the shader; face/person masks add a separate local lift.
+        val lift = (0.18f * darkness * (0.45f + s.shadows) * strength).coerceIn(0f, 0.18f)
         val needHighlight = ((s.clipped - 0.01f) / 0.08f).coerceIn(0f, 1f)
         val knee = 0.70f - 0.10f * needHighlight * strength
         val highlight = 1.0f + 0.5f * needHighlight * strength

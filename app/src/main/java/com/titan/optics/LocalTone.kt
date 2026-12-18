@@ -11,10 +11,12 @@ class GradeParams(
     val filterActive: Boolean,
     val gains: FloatArray,
     val contrast: Float,
-    val lift: Float
+    val lift: Float,
+    /** saturation multiplier, warmth, and teal-shadow amount */
+    val look: FloatArray = floatArrayOf(1f, 0f, 0f)
 ) {
     companion object {
-        val NONE = GradeParams(SmartLighting.OFF, false, floatArrayOf(1f, 1f, 1f), 1f, 0f)
+        val NONE = GradeParams(SmartLighting.OFF, false, floatArrayOf(1f, 1f, 1f), 1f, 0f, floatArrayOf(1f, 0f, 0f))
 
         fun from(level: Int, filter: CinematicFilter, strength: Float): GradeParams {
             val a = strength.coerceIn(0f, 1f)
@@ -22,9 +24,14 @@ class GradeParams(
             return GradeParams(
                 level,
                 active,
-                if (active) CinematicGrade.colorGains(filter, a) else floatArrayOf(1f, 1f, 1f),
+                floatArrayOf(1f, 1f, 1f),
                 if (active) 1f + (filter.contrast - 1f) * a else 1f,
-                if (active) filter.lift * a else 0f
+                if (active) filter.lift * a else 0f,
+                floatArrayOf(
+                    if (active) 1f + (filter.saturation - 1f) * a else 1f,
+                    if (active) filter.warmth * a else 0f,
+                    if (active) filter.tealShadows * a else 0f
+                )
             )
         }
     }

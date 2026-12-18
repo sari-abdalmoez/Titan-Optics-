@@ -11,6 +11,8 @@ import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import androidx.core.os.bundleOf
 import java.io.IOException
+import java.io.File
+import java.io.FileInputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -43,7 +45,7 @@ class MediaStoreSaver(context: Context) {
         }
     }
 
-    private fun stamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+    private fun stamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
 
     /**
      * Saves the camera JPEG bytes unchanged. Keeping the sensor JPEG avoids a full decode/re-encode
@@ -75,6 +77,38 @@ class MediaStoreSaver(context: Context) {
 
     private fun isJpeg(bytes: ByteArray): Boolean =
         bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()
+
+    /** Publishes Astro source/result files without mislabelling their real formats. */
+    fun saveAstroFile(file: File, mimeType: String, extension: String): Uri? {
+        if (!file.isFile || file.length() <= 0L) return null
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "TitanAstro_${stamp()}.$extension")
+            put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/TitanOptics/Astro")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        return try {
+            FileInputStream(file).use { input ->
+                resolver.openOutputStream(uri)?.use { output -> input.copyTo(output) }
+                    ?: throw IOException("no output stream")
+            }
+            publish(uri)
+            uri
+        } catch (e: Exception) {
+            android.util.Log.e("TitanMediaStore", "Astro file save failed", e)
+            resolver.delete(uri, null, null)
+            null
+        }
+    }
+
+    /** Deletes a photo URI created by Titan only after a replacement JPEG was saved successfully. */
+    fun deletePhoto(uri: Uri): Boolean = try {
+        resolver.delete(uri, null, null) > 0
+    } catch (e: Exception) {
+        android.util.Log.w("TitanMediaStore", "Could not remove superseded original photo", e)
+        false
+    }
 
     /** Creates a pending video entry and returns it with a writable descriptor, or null. */
     fun createPendingVideo(): Pair<Uri, ParcelFileDescriptor>? {

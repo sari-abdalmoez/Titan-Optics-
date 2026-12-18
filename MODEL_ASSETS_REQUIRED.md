@@ -37,3 +37,14 @@ Both are optional still-photo analysis stages. They must be loaded lazily, gated
 - MediaPipe Hair Segmenter model card and tensor details: https://huggingface.co/litert-community/MediaPipe-ImageSegmenter-Hair
 - PIDNet-S model shape, classes, preprocessing and MIT license: https://huggingface.co/litert-community/PIDNet-S-Cityscapes-LiteRT
 - Android Camera2 continuous-video AF semantics: https://developer.android.com/reference/android/hardware/camera2/CameraMetadata#CONTROL_AF_MODE_CONTINUOUS_VIDEO
+
+## v25 camera-depth note
+
+Titan Optics v25 logs Camera2 camera IDs, advertised `DEPTH_OUTPUT` capability, `DEPTH16` output sizes and logical-camera physical IDs under logcat tag `TitanDepthProbe`. This is capability discovery only. It does not yet capture/fuse DEPTH16 because stream-combination support and RGB/depth registration must be verified on the exact device. A secondary 2 MP rear module is not by itself proof that a registered DEPTH16 stream is exposed.
+
+## v26 focus, portrait and depth status
+
+- Smart Focus uses ML Kit's generic object detector in streaming mode, with one prominent object, not a custom universal object model. Touch AF works independently of semantic object recognition.
+- The current Portrait mode uses person/face/hair masks on still photos only. It is a mild matte-based separation effect, not metric-depth bokeh.
+- `DEPTH16` capability discovery exists, but no depth stream is synchronized/fused with RGB yet. No Depth Anything model is bundled.
+- Face Landmarker 478-point geometry and a universal animal/object instance-segmentation model remain future assets/features; do not assume they are active in v26.

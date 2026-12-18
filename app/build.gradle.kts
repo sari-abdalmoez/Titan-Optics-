@@ -5,14 +5,21 @@ plugins {
 
 android {
     namespace = "com.titan.optics"
-    compileSdk = 35
+    compileSdk = 34
 
     defaultConfig {
         applicationId = "com.titan.optics"
         minSdk = 30
         targetSdk = 34
-        versionCode = 24
-        versionName = "24.0"
+        versionCode = 26
+        versionName = "26.0"
+        externalNativeBuild {
+            cmake {
+                cppFlags += "-std=c++17"
+                arguments += "-DANDROID_STL=c++_shared"
+            }
+        }
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
     compileOptions {
@@ -20,15 +27,21 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
     androidResources {
         noCompress += "tflite"
     }
-}
 
-kotlin {
-    compilerOptions {
-        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.fromTarget("17")
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/titan_astro/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
+
 }
 
 dependencies {
@@ -44,6 +57,9 @@ dependencies {
     // Bundled ML Kit models: available immediately and run locally without a model download.
     implementation("com.google.mlkit:face-detection:16.1.7")
     implementation("com.google.mlkit:image-labeling:17.0.9")
+    // Optional on-device object detection/tracking used only while Smart Focus (F) is enabled.
+    // The basic Camera2 continuous AF path remains independent if the Play-services model is unavailable.
+    implementation("com.google.mlkit:object-detection:17.0.2")
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
 
     // Offline single-image hair matte from the bundled MediaPipe Image Segmenter model.

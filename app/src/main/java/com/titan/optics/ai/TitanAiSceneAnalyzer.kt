@@ -11,6 +11,7 @@ import com.google.android.gms.tasks.Task
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.Face
+import com.google.mlkit.vision.face.FaceContour
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
@@ -37,7 +38,7 @@ object TitanAiSceneAnalyzer {
     const val MASK_H = 96
     private const val MIDRANGE_ANALYSIS_EDGE = 720
     private const val HIGHEND_ANALYSIS_EDGE = 1080
-    private const val TASK_TIMEOUT_MS = 1_500L
+    private const val TASK_TIMEOUT_MS = 2_200L
     // Never let timed-out ML inference from one photo pile up with another capture.
     private val inferenceBusy = AtomicBoolean(false)
 
@@ -55,9 +56,12 @@ object TitanAiSceneAnalyzer {
     private val faceDetector: FaceDetector by lazy {
         val options = FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+            // Contours provide a real face boundary for the still-photo light mask. If a
+            // contour is unavailable on a device/model, buildFaceMask falls back to a soft oval.
+            .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.045f)
+            .setMinFaceSize(0.035f)
             .build()
         FaceDetection.getClient(options)
     }
@@ -80,6 +84,7 @@ object TitanAiSceneAnalyzer {
     fun analyze(context: Context, source: Bitmap, exifOrientation: Int, faceAware: Boolean = true, segmentPerson: Boolean = true): Result? {
         if (!inferenceBusy.compareAndSet(false, true)) return null
         var analysis: Bitmap? = null
+        var inferenceProxy: Bitmap? = null
         var releaseAfterTasks = false
         try {
             val sourceMax = max(source.width, source.height).coerceAtLeast(1)
@@ -98,13 +103,19 @@ object TitanAiSceneAnalyzer {
 
             val analysisWidth = analysisBitmap.width
             val analysisHeight = analysisBitmap.height
-            val input = InputImage.fromBitmap(analysisBitmap, 0)
+            // Face/person models often miss a subject when a dim JPEG is fed directly to them.
+            // Build a temporary, luminance-only lifted proxy for inference; the original pixels remain
+            // untouched and are still the source for all final image rendering.
+            val lifted = brightenInferenceProxy(analysisBitmap)
+            val inferenceBitmap = lifted ?: analysisBitmap
+            inferenceProxy = lifted
+            val input = InputImage.fromBitmap(inferenceBitmap, 0)
             // Start all independent tasks before waiting so the bundled models can run concurrently.
             val faceTask = if (faceAware) runCatching { faceDetector.process(input) }.getOrNull() else null
             val labelTask = if (segmentPerson) runCatching { imageLabeler.process(input) }.getOrNull() else null
-            val segmentationTask = if (segmentPerson && Runtime.getRuntime().maxMemory() >= 224L * 1024L * 1024L &&
-                Runtime.getRuntime().availableProcessors() >= 6 &&
-                min(analysisBitmap.width, analysisBitmap.height) >= 256) {
+            val segmentationTask = if (segmentPerson && Runtime.getRuntime().maxMemory() >= 192L * 1024L * 1024L &&
+                Runtime.getRuntime().availableProcessors() >= 4 &&
+                min(inferenceBitmap.width, inferenceBitmap.height) >= 256) {
                 runCatching { personSegmenter.process(input) }.getOrNull()
             } else null
 
@@ -120,8 +131,10 @@ object TitanAiSceneAnalyzer {
                     Tasks.await(combined, TASK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 } catch (e: Exception) {
                     analysis = null
+                    inferenceProxy = null
                     releaseAfterTasks = true
                     combined.addOnCompleteListener {
+                        if (lifted != null && !lifted.isRecycled) lifted.recycle()
                         if (analysisBitmap !== source && !analysisBitmap.isRecycled) analysisBitmap.recycle()
                         inferenceBusy.set(false)
                     }
@@ -138,8 +151,11 @@ object TitanAiSceneAnalyzer {
             val faceMask = if (faceAware) buildFaceMask(rotation, analysisWidth, analysisHeight, faces) else grayMask(IntArray(MASK_W * MASK_H))
             // Prefer the real on-device hair matte. If the model is unavailable or fails, retain
             // the conservative face/person prior so optional AI never blocks saving a photo.
-            val modelHairMask = if (faceAware) runCatching {
-                HairSegmenter.segment(context.applicationContext, analysisBitmap, rotation, MASK_W, MASK_H)
+            // After an inference timeout, ML Kit tasks still own the proxy bitmap until their
+            // completion listener runs. Do not start a second synchronous model on that same
+            // bitmap while the timeout cleanup may recycle it.
+            val modelHairMask = if (faceAware && !releaseAfterTasks) runCatching {
+                HairSegmenter.segment(context.applicationContext, inferenceBitmap, rotation, MASK_W, MASK_H)
             }.onFailure { Log.w(TAG, "Hair model unavailable; using conservative fallback", it) }.getOrNull() else null
             val hairMask = modelHairMask ?: if (faceAware)
                 buildHairMask(rotation, analysisWidth, analysisHeight, faces, segmentation)
@@ -158,8 +174,81 @@ object TitanAiSceneAnalyzer {
             Log.w(TAG, "AI scene analysis unavailable: ${e.message}")
             return null
         } finally {
+            inferenceProxy?.let { if (!it.isRecycled) it.recycle() }
             analysis?.let { if (it !== source && !it.isRecycled) it.recycle() }
             if (!releaseAfterTasks) inferenceBusy.set(false)
+        }
+    }
+
+    /**
+     * Returns a temporary gamma-lifted proxy when a meaningful share of the scene is in deep shadows.
+     * A lower-mid percentile is used as well as the median so a dark face against a bright wall can
+     * still become detectable. RGB ratios are preserved; only the inference copy is changed.
+     * The returned bitmap has the same dimensions as [source] so model coordinates remain valid.
+     */
+    private fun brightenInferenceProxy(source: Bitmap): Bitmap? {
+        val w = source.width
+        val h = source.height
+        if (w <= 0 || h <= 0) return null
+        val pixels = IntArray(w * h)
+        source.getPixels(pixels, 0, w, 0, 0, w, h)
+        val histogram = IntArray(256)
+        var samples = 0
+        val step = max(1, max(w, h) / 220)
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                val c = pixels[y * w + x]
+                val r = (c ushr 16) and 0xFF
+                val g = (c ushr 8) and 0xFF
+                val b = c and 0xFF
+                val luma = (0.2126f * r + 0.7152f * g + 0.0722f * b).toInt().coerceIn(0, 255)
+                histogram[luma]++
+                samples++
+                x += step
+            }
+            y += step
+        }
+        if (samples == 0) return null
+        fun percentile(fraction: Float): Int {
+            val target = (samples * fraction).toInt().coerceAtLeast(1)
+            var cumulative = 0
+            for (value in histogram.indices) {
+                cumulative += histogram[value]
+                if (cumulative >= target) return value
+            }
+            return 255
+        }
+        val p15 = percentile(0.15f)
+        val p30 = percentile(0.30f)
+        val median = percentile(0.50f)
+        // Use a lower-tail percentile as well: a dark face can occupy less than half of an
+        // otherwise bright frame, so the median alone would incorrectly skip the proxy.
+        if (p15 >= 118 && p30 >= 132 && median >= 150) return null
+        val gamma = when {
+            p15 < 22 -> 0.70
+            p15 < 38 -> 0.76
+            p15 < 58 -> 0.82
+            p15 < 82 -> 0.88
+            else -> 0.94
+        }
+        val out = IntArray(pixels.size)
+        for (i in pixels.indices) {
+            val c = pixels[i]
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            val oldY = (0.2126 * r + 0.7152 * g + 0.0722 * b).coerceAtLeast(1.0)
+            val newY = 255.0 * Math.pow((oldY / 255.0).coerceIn(0.0, 1.0), gamma)
+            val gain = (newY / oldY).coerceAtMost(3.0)
+            val rr = (r * gain).toInt().coerceIn(0, 255)
+            val gg = (g * gain).toInt().coerceIn(0, 255)
+            val bb = (b * gain).toInt().coerceIn(0, 255)
+            out[i] = (0xFF shl 24) or (rr shl 16) or (gg shl 8) or bb
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(out, 0, w, 0, 0, w, h)
         }
     }
 
@@ -183,36 +272,83 @@ object TitanAiSceneAnalyzer {
     ): Bitmap {
         val pixels = IntArray(MASK_W * MASK_H)
         if (faces.isEmpty()) return grayMask(pixels)
-        val boxes = faces.mapNotNull { face ->
+        data class FaceShape(val box: RectF, val contour: List<android.graphics.PointF>?)
+        val shapes = faces.mapNotNull { face ->
             val b = RectF(face.boundingBox)
-            if (b.width() < 2f || b.height() < 2f) null else RectF(
-                (b.left / uprightW).coerceIn(0f, 1f),
-                (b.top / uprightH).coerceIn(0f, 1f),
-                (b.right / uprightW).coerceIn(0f, 1f),
-                (b.bottom / uprightH).coerceIn(0f, 1f)
-            )
+            if (b.width() < 2f || b.height() < 2f) null else {
+                val contour = runCatching { face.getContour(FaceContour.FACE)?.points }
+                    .getOrNull()?.takeIf { it.size >= 12 }
+                FaceShape(
+                    RectF(
+                        (b.left / uprightW).coerceIn(0f, 1f),
+                        (b.top / uprightH).coerceIn(0f, 1f),
+                        (b.right / uprightW).coerceIn(0f, 1f),
+                        (b.bottom / uprightH).coerceIn(0f, 1f)
+                    ),
+                    contour
+                )
+            }
         }
+        val feather = max(2f, min(uprightW, uprightH) * 0.008f)
         for (y in 0 until MASK_H) for (x in 0 until MASK_W) {
-            val rawU = (x + 0.5f) / MASK_W
-            val rawV = (y + 0.5f) / MASK_H
-            val (u, v) = rawToUpright(rawU, rawV, rotation)
+            val (u, v) = rawToUpright((x + 0.5f) / MASK_W, (y + 0.5f) / MASK_H, rotation)
+            val px = u * uprightW
+            val py = v * uprightH
             var alpha = 0f
-            for (box in boxes) {
-                // An oval face support mask avoids lifting a large rectangular patch of background.
-                val cx = (box.left + box.right) * 0.5f
-                val cy = (box.top + box.bottom) * 0.5f
-                val rx = max(box.width() * 0.58f, 1e-4f)
-                val ry = max(box.height() * 0.64f, 1e-4f)
-                val nx = (u - cx) / rx
-                val ny = (v - cy) / ry
-                val distance = kotlin.math.sqrt(nx * nx + ny * ny)
-                val soft = 1f - smoothStep(0.86f, 1.12f, distance)
-                alpha = max(alpha, soft)
+            for (shape in shapes) {
+                val contour = shape.contour
+                val coverage = if (contour != null) {
+                    val inside = pointInPolygon(px, py, contour)
+                    val edgeDistance = distanceToPolygon(px, py, contour)
+                    smoothStep(-feather, feather, if (inside) edgeDistance else -edgeDistance)
+                } else {
+                    // Conservative fallback for HAL/ML Kit versions that omit face contours.
+                    val box = shape.box
+                    val cx = (box.left + box.right) * 0.5f
+                    val cy = (box.top + box.bottom) * 0.5f
+                    val rx = max(box.width() * 0.58f, 1e-4f)
+                    val ry = max(box.height() * 0.64f, 1e-4f)
+                    val nx = (u - cx) / rx
+                    val ny = (v - cy) / ry
+                    1f - smoothStep(0.86f, 1.12f, kotlin.math.sqrt(nx * nx + ny * ny))
+                }
+                alpha = max(alpha, coverage)
             }
             val a = (alpha * 255f).toInt().coerceIn(0, 255)
             pixels[y * MASK_W + x] = Color.argb(a, a, a, a)
         }
         return grayMask(pixels)
+    }
+
+    private fun pointInPolygon(x: Float, y: Float, points: List<android.graphics.PointF>): Boolean {
+        var inside = false
+        var j = points.lastIndex
+        for (i in points.indices) {
+            val a = points[i]
+            val b = points[j]
+            val crosses = (a.y > y) != (b.y > y) &&
+                x < (b.x - a.x) * (y - a.y) / ((b.y - a.y).takeIf { kotlin.math.abs(it) > 1e-6f } ?: 1e-6f) + a.x
+            if (crosses) inside = !inside
+            j = i
+        }
+        return inside
+    }
+
+    private fun distanceToPolygon(x: Float, y: Float, points: List<android.graphics.PointF>): Float {
+        var best = Float.MAX_VALUE
+        for (i in points.indices) {
+            val a = points[i]
+            val b = points[(i + 1) % points.size]
+            val dx = b.x - a.x
+            val dy = b.y - a.y
+            val length2 = dx * dx + dy * dy
+            val t = if (length2 <= 1e-8f) 0f else
+                (((x - a.x) * dx + (y - a.y) * dy) / length2).coerceIn(0f, 1f)
+            val ex = x - (a.x + t * dx)
+            val ey = y - (a.y + t * dy)
+            best = min(best, kotlin.math.sqrt(ex * ex + ey * ey))
+        }
+        return best
     }
 
     /**

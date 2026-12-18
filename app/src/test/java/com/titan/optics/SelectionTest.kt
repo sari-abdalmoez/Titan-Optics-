@@ -105,6 +105,78 @@ class SelectionTest {
     }
 
     @Test
+    fun textureViewSamplingTransformRoundTripsBufferPointsForEveryCameraOrientation() {
+        val buffer = Dim(1920, 1080)
+        for (rotation in listOf(0, 90, 180, 270)) {
+            for (mirror in listOf(false, true)) {
+                val sourceToView = Selection.previewTransform(buffer, 720f, 1280f, rotation, mirror)
+                val viewToBuffer = Selection.previewViewToBufferTransform(buffer, 720f, 1280f, rotation, mirror)
+                val points = listOf(0f to 0f, 1920f to 0f, 0f to 1080f, 1920f to 1080f, 960f to 540f)
+                for ((x, y) in points) {
+                    val vx = sourceToView[0] * x + sourceToView[1] * y + sourceToView[2]
+                    val vy = sourceToView[3] * x + sourceToView[4] * y + sourceToView[5]
+                    val bx = viewToBuffer[0] * vx + viewToBuffer[1] * vy + viewToBuffer[2]
+                    val by = viewToBuffer[3] * vx + viewToBuffer[4] * vy + viewToBuffer[5]
+                    assertEquals(x, bx, 0.02f)
+                    assertEquals(y, by, 0.02f)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun inversePreviewMapKeepsAllDisplayedCornersInsideTheCameraBuffer() {
+        val buffers = listOf(Dim(1920, 1080), Dim(1440, 1080), Dim(1280, 720))
+        for (buffer in buffers) for (rotation in listOf(0, 90, 180, 270)) {
+            for (mirror in listOf(false, true)) {
+                val viewWidth = 720f
+                val viewHeight = 1280f
+                val inverse = Selection.previewViewToBufferTransform(
+                    buffer, viewWidth, viewHeight, rotation, mirror
+                )
+                val corners = listOf(
+                    0f to 0f, viewWidth to 0f,
+                    0f to viewHeight, viewWidth to viewHeight,
+                    viewWidth / 2f to viewHeight / 2f
+                )
+                for ((x, y) in corners) {
+                    val bx = inverse[0] * x + inverse[1] * y + inverse[2]
+                    val by = inverse[3] * x + inverse[4] * y + inverse[5]
+                    assertTrue("x out of buffer: $buffer rot=$rotation mirror=$mirror x=$bx", bx >= -0.02f && bx <= buffer.w + 0.02f)
+                    assertTrue("y out of buffer: $buffer rot=$rotation mirror=$mirror y=$by", by >= -0.02f && by <= buffer.h + 0.02f)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun videoGpuInputPrefersHigherSupportedSourceAtRequestedFrameRate() {
+        val output = Dim(1920, 1080)
+        val source720 = Dim(1280, 720)
+        val source1080 = Dim(1920, 1080)
+        val source1440 = Dim(2560, 1440)
+        val source4k = Dim(3840, 2160)
+        val selected = Selection.videoPreviewInputSize(
+            listOf(source720, source1080, source1440, source4k), output, 30,
+            mapOf(source720 to 60, source1080 to 60, source1440 to 30, source4k to 15)
+        )
+        assertEquals(source1440, selected)
+    }
+
+    @Test
+    fun videoGpuInputRejectsUnknownOrTooSlowPreviewStreams() {
+        val output = Dim(1920, 1080)
+        val source1080 = Dim(1920, 1080)
+        val source1440 = Dim(2560, 1440)
+        assertEquals(null, Selection.videoPreviewInputSize(
+            listOf(source1080, source1440), output, 60, mapOf(source1080 to 30)
+        ))
+        assertEquals(null, Selection.videoPreviewInputSize(
+            listOf(source1080), output, 30, emptyMap()
+        ))
+    }
+
+    @Test
     fun onlySizesAboveFullHdNeedTheRealTest() {
         assertTrue(Selection.needsRealTest(Dim(2560, 1440)))
         assertTrue(Selection.needsRealTest(Dim(3840, 2160)))
@@ -212,7 +284,14 @@ class SelectionTest {
         val filters = CinematicFilter.cinematicPresets
         assertEquals(10, filters.size)
         assertEquals(10, filters.map { it.label }.distinct().size)
+        val lookKeys = filters.map {
+            GradeParams.from(SmartLighting.OFF, it, 1f).look.map { value -> (value * 1000f).toInt() }
+        }
+        assertEquals("Every creative preset must have a distinct grading signature", 10, lookKeys.distinct().size)
         filters.forEach { filter ->
+            assertEquals(1f, filter.redGain, 0f)
+            assertEquals(1f, filter.greenGain, 0f)
+            assertEquals(1f, filter.blueGain, 0f)
             val curve = filter.toneCurve()
             assertEquals(10, curve.size)
             assertEquals(0f, curve[1], 0f)

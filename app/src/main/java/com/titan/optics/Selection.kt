@@ -129,6 +129,62 @@ object Selection {
         }
     }
 
+    /**
+     * Inverse mapping used by TextureView: view-local touch/content coordinates to the
+     * unrotated camera buffer. TextureView's transform is a sampling transform, so passing
+     * the buffer-to-view matrix directly scales/offsets the already view-sized content and
+     * can leave large black regions. Keep this pure so all quarter-turn/front-mirror cases
+     * can be covered by JVM tests.
+     */
+    fun previewViewToBufferTransform(
+        buffer: Dim,
+        viewWidth: Float,
+        viewHeight: Float,
+        rotation: Int,
+        mirror: Boolean
+    ): FloatArray {
+        val m = previewTransform(buffer, viewWidth, viewHeight, rotation, mirror)
+        val a = m[0]; val b = m[1]; val c = m[2]
+        val d = m[3]; val e = m[4]; val f = m[5]
+        val det = a * e - b * d
+        require(kotlin.math.abs(det) > 1e-8f) { "Preview transform is not invertible" }
+        val inv = 1f / det
+        return floatArrayOf(
+            e * inv, -b * inv, (b * f - e * c) * inv,
+            -d * inv, a * inv, (d * c - a * f) * inv,
+            0f, 0f, 1f
+        )
+    }
+
+    /**
+     * Small YUV analysis stream for F mode. Match the active photo/video aspect ratio and cap the
+     * stream at VGA-class pixels so detection cannot steal the full-resolution preview bandwidth.
+     */
+    fun focusAnalysisSize(sizes: List<Dim>, ratio: Double, maxPixels: Long = 640L * 480L): Dim? {
+        if (sizes.isEmpty()) return null
+        val sameRatio = sizes.filter { abs(it.ratio - ratio) < 0.08 || abs(1.0 / it.ratio - ratio) < 0.08 }
+        val candidates = sameRatio.ifEmpty { sizes }
+        return candidates.filter { it.area <= maxPixels }
+            .maxByOrNull { it.area }
+            ?: candidates.minByOrNull { it.area }
+    }
+
+    /** Select a higher-resolution video input for GPU downsampling when zoom is likely to crop detail.
+     * The camera must report the size and its per-size frame-time budget must satisfy the requested FPS.
+     * Unknown frame-time values are rejected; the caller can use the normal encoder path instead.
+     */
+    fun videoPreviewInputSize(
+        sizes: List<Dim>, output: Dim, fps: Int, maxFps: Map<Dim, Int>, maxLongSide: Int = 2560
+    ): Dim? {
+        val sameRatio = sizes.filter { abs(it.ratio - output.ratio) < 0.035 || abs(1.0 / it.ratio - output.ratio) < 0.035 }
+        val usable = sameRatio.filter { maxOf(it.w, it.h) <= maxLongSide && (maxFps[it] ?: 0) >= fps }
+        val atLeastOutput = usable.filter { it.area >= output.area }
+        // Never silently fall back to a stream whose per-size frame-time capability is unknown
+        // or below the requested recording rate. The caller can then select the ordinary supported
+        // preview/MediaRecorder path rather than introduce frame drops into the GPU path.
+        return atLeastOutput.maxByOrNull { it.area } ?: usable.maxByOrNull { it.area }
+    }
+
     /** Zoom pill entries: the ultra-wide minimum when the camera has one, then 1x, 2x, 3x, 5x, 10x within range. */
     fun zoomLevels(min: Float, max: Float): List<Float> {
         val out = mutableListOf<Float>()

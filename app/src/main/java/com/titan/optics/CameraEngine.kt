@@ -12,14 +12,15 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureFailure
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.TonemapCurve
-import android.hardware.camera2.params.ColorSpaceTransform
 import android.media.Image
 import android.media.ImageReader
+import android.media.ImageFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
 import android.net.Uri
@@ -30,9 +31,19 @@ import android.util.Log
 import android.util.Range
 import android.view.Surface
 import java.io.File
+import com.titan.optics.astro.AstroRawFrameWriter
 import kotlin.math.abs
 import java.io.IOException
 import java.util.concurrent.Executors
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.objects.ObjectDetection
+import com.google.mlkit.vision.objects.ObjectDetector
+import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 
 /**
  * Owns the Camera2 device, the capture session and the MediaRecorder.
@@ -46,15 +57,21 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         fun onPhotoCaptureError(message: String)
         /** [actual] is the size read back from the saved file, or null if it could not be read. */
         fun onPhotoSaved(uri: Uri?, actual: Dim?)
+        /** An optional enhancement replaced the original JPEG after it was already saved safely. */
+        fun onPhotoProcessingUpdated(uri: Uri?) {}
         /** [gpu] is true only when the GPU actually produced the frames of this recording. */
         fun onRecordingStarted(size: Dim, fps: Int, gpu: Boolean)
         fun onRecordingStopped(uri: Uri?, saved: Boolean, actual: Dim?, gpu: Boolean)
+        /** Called when the HAL reports that requested EIS did not become active after its warm-up period. */
+        fun onVideoStabilizationInactive() {}
         fun onHdrProgress(done: Int, total: Int)
         /** Short name of the HDR processing step that is running. */
         fun onHdrStage(stage: String)
         /** Called for each frame's exposure value while Strong Auto is on; the GPU shader follows it. */
         fun onExposureValue(ev: Float)
         fun onHdrDone(uri: Uri?, error: String?)
+        fun onAstroCaptureProgress(done: Int, total: Int) {}
+        fun onAstroCaptureFinished(frames: List<AstroRawFrameWriter.Frame>, error: String?) {}
     }
 
     private val manager = app.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -62,6 +79,13 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private val bg = Handler(thread.looper)
     private val updateLock = Any()
     private val io = Executors.newSingleThreadExecutor()
+    // Photo work is isolated from video finalization and bounded: one active job plus one queued JPEG.
+    // The camera capture gate is released as soon as the ImageReader JPEG has been copied safely.
+    private val photoIo = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(1),
+        { r -> Thread(r, "titan-photo-worker").apply { isDaemon = true } },
+        ThreadPoolExecutor.AbortPolicy()
+    )
     private val media = MediaStoreSaver(app)
 
     // Everything below is read and written only on the camera thread.
@@ -74,14 +98,55 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var settingsUpdateScheduled = false
     private var imageReader: ImageReader? = null
     private var readerSize: Dim? = null
+    private var astroReader: ImageReader? = null
+    private val astroIo = Executors.newSingleThreadExecutor { r -> Thread(r, "titan-astro-raw").apply { isDaemon = true } }
+    private var astroCaptureActive = false
+    private var astroCaptureTarget = 0
+    private var astroCaptureIndex = 0
+    private var astroCaptureDir: File? = null
+    private var astroRawSize: Dim? = null
+    private var astroPendingResult: TotalCaptureResult? = null
+    private var astroPendingImage: Image? = null
+    private var astroFrameWriting = false
+    private val astroFrames = ArrayList<AstroRawFrameWriter.Frame>()
+    private var astroCharacteristics: CameraCharacteristics? = null
+    /** Separate low-resolution YUV stream used only while the F (Smart Focus) button is enabled. */
+    private var focusAnalysisReader: ImageReader? = null
+    private var focusAnalysisSize: Dim? = null
+    private var focusAnalysisUnavailable = false
+    @Volatile private var smartFocusEnabled = false
+    private var focusDetector: ObjectDetector? = null
+    private val focusExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "titan-smart-focus").apply { isDaemon = true }
+    }
+    private val focusInferenceBusy = AtomicBoolean(false)
+    private var lastFocusInferenceStartMs = 0L
+    private var focusTapPoint: Pair<Float, Float>? = null
+    private var focusTapPointExpiresMs = 0L
+    private var smartFocusTrackId: Int? = null
+    private var smartFocusCandidate: FocusCandidate? = null
+    private var smartFocusAppliedCandidate: FocusCandidate? = null
+    private var smartObjectRegion: MeteringRectangle? = null
+    private var lastSmartObjectSeenMs = 0L
+    private var lastSmartObjectRequestMs = 0L
+    private var lastFocusDetectorErrorMs = 0L
     private var recorder: MediaRecorder? = null
     private var recordUri: Uri? = null
     private var recordPfd: ParcelFileDescriptor? = null
     private var recording = false
+    private var eisRequestStartedMs = 0L
+    private var eisInactiveWarningSent = false
     /** Camera-thread-only gate: never queue an unbounded number of full-resolution still-photo jobs. */
     private var photoCaptureInProgress = false
     private var photoImageReceived = false
     private var photoCaptureToken = 0L
+    private var activePhotoSequenceId = -1
+    private var activePhotoFrame: Pair<Long, Long>? = null // SENSOR_TIMESTAMP to request token
+    private val pendingPhotoJpegs = LinkedHashMap<Long, ByteArray>()
+    private val stalePhotoTimestamps = LinkedHashSet<Long>()
+    /** Includes one active capture or a queued/running photo pipeline; camera-thread only. */
+    private var photoJobsInFlight = 0
+    private val maxPhotoJobsInFlight = 2
     private var activeVideoAttempt: VideoAttempt? = null
     private var lastCrop: Rect? = null
     private var afRegion: MeteringRectangle? = null
@@ -107,9 +172,12 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     @Volatile var gpuPhotos: Boolean = false
     @Volatile var photoLevel: Int = SmartLighting.OFF
     @Volatile var photoGrade: GradeParams = GradeParams.NONE
+    @Volatile var photoPortrait: Boolean = false
 
     /** GPU sink for recordings; null when the GPU preview is not running. Set by the UI. */
     @Volatile var videoGpu: VideoGpuSink? = null
+    /** Separate from GL preview: when false, recording uses the standard MediaRecorder camera output. */
+    @Volatile var videoGpuEnabled: Boolean = false
     /** Preview-sized camera input, restored after a GPU recording. Set by the UI. */
     @Volatile var idleInputSize: Dim? = null
     /** Quality profile: bitrate on both paths, spatial denoise and detail strengths on the GPU path. Set by the UI. */
@@ -126,6 +194,19 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         lastIso = result.get(CaptureResult.SENSOR_SENSITIVITY)
         lastExposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
         lastFrameDurationNs = result.get(CaptureResult.SENSOR_FRAME_DURATION)
+
+        // Verify the HAL's reported result, not just the requested EIS setting. Stabilization can
+        // take several frames to initialize, so only warn after a short warm-up window.
+        val inf = info
+        if (recording && cfg.eis && inf?.eisAvailable == true && !eisInactiveWarningSent &&
+            nowMs() - eisRequestStartedMs >= 1_500L) {
+            val actual = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)
+            if (actual != null && actual != CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) {
+                eisInactiveWarningSent = true
+                Log.w("TitanEIS", "EIS was requested but Camera2 reports it inactive for this recording path")
+                listener.onVideoStabilizationInactive()
+            }
+        }
     }
     private var gpuRecording = false
     private var gpuFailureReason: String? = null
@@ -155,9 +236,53 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             // Otherwise CameraDevice.onOpened may reject the new instance because device is still non-null.
             closeCamera()
             info = cam
+            focusAnalysisUnavailable = false
             this.surface = surface
             cfg = clamp(cam, settings)
+            if (smartFocusEnabled) {
+                ensureFocusDetector()
+                ensureFocusAnalysisReader(cam)
+            }
             openCamera(cam.id)
+        }
+    }
+
+    /**
+     * F mode is deliberately separate from ordinary Camera2 AF. When disabled, HAL continuous AF is
+     * left alone and no AI face/object regions are submitted. Tap-to-focus remains available in both modes.
+     */
+    fun setSmartFocusEnabled(enabled: Boolean) {
+        bg.post {
+            if (smartFocusEnabled == enabled) return@post
+            smartFocusEnabled = enabled
+            focusTapPoint = null
+            focusTapPointExpiresMs = 0L
+            smartFocusTrackId = null
+            smartFocusCandidate = null
+            smartFocusAppliedCandidate = null
+            smartObjectRegion = null
+            autoFaceRegion = null
+            lastSmartObjectSeenMs = 0L
+            lastSmartObjectRequestMs = 0L
+            lastFocusInferenceStartMs = 0L
+            userTapRegion = null
+            userFocusUntilMs = 0L
+            afRegion = null
+            if (enabled) {
+                focusAnalysisUnavailable = false
+                ensureFocusDetector()
+                info?.let { ensureFocusAnalysisReader(it) }
+            } else {
+                // Detach the session before closing the optional YUV surface; closing a surface that is
+                // still part of a configured Camera2 session can produce vendor-specific session errors.
+                closeSession()
+                closeFocusAnalysisReader()
+                runCatching { focusDetector?.close() }
+                focusDetector = null
+                // The new repeating request uses ordinary CONTINUOUS_PICTURE / CONTINUOUS_VIDEO AF.
+                // A separate AF_CANCEL is unnecessary because the old session is retired.
+            }
+            if (device != null) restartSession()
         }
     }
 
@@ -205,6 +330,12 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     fun stop(onStopped: () -> Unit = {}) {
         bg.post {
             if (hdrActive) abortHdr("HDR interrupted")
+            if (astroCaptureActive) {
+                astroCaptureActive = false
+                astroPendingImage?.close(); astroPendingImage = null
+                astroPendingResult = null
+                listener.onAstroCaptureFinished(astroFrames.toList(), "Astro capture interrupted")
+            }
             if (recording) finishRecording(restart = false)
             closeCamera()
             surface = null
@@ -214,8 +345,13 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
     fun shutdown() {
         stop {
+            runCatching { focusDetector?.close() }
+            focusDetector = null
+            focusExecutor.shutdown()
             thread.quitSafely()
             io.shutdown()
+            photoIo.shutdown()
+            astroIo.shutdown()
         }
     }
 
@@ -244,14 +380,22 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
-                    if (device === camera) device = null
+                    if (device === camera) {
+                        // Retire the session and ImageReader together. Leaving either alive can
+                        // strand a pending PHOTO request behind a closed CameraDevice.
+                        closeCamera()
+                    } else {
+                        camera.close()
+                    }
                     listener.onCameraError("Camera was disconnected")
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
-                    camera.close()
-                    if (device === camera) device = null
+                    if (device === camera) {
+                        closeCamera()
+                    } else {
+                        camera.close()
+                    }
                     listener.onCameraError("Camera error $error")
                 }
             }, bg)
@@ -267,7 +411,11 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
      * recording mode adds the encoder surface. [after] runs once the session is configured.
      */
     @Suppress("DEPRECATION")
-    private fun restartSession(after: (() -> Unit)? = null, onFailure: (() -> Unit)? = null) {
+    private fun restartSession(
+        after: (() -> Unit)? = null,
+        onFailure: (() -> Unit)? = null,
+        allowFocusAnalysisFallback: Boolean = true
+    ) {
         val cam = device ?: run {
             onFailure?.invoke()
             return
@@ -281,10 +429,26 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             return
         }
         closeSession()
+        if (!astroCaptureActive) {
+            astroReader?.close()
+            astroReader = null
+            astroCharacteristics = null
+        }
+        if (smartFocusEnabled) ensureFocusAnalysisReader(inf)
         val outputs = mutableListOf(preview)
+        focusAnalysisReader?.surface?.let { outputs += it }
         if (recording) {
             // With the GPU path the encoder is fed by GL, so the camera only writes to the GL input.
             if (!gpuRecording) recorder?.surface?.let { outputs += it }
+        } else if (astroCaptureActive) {
+            val raw = ensureAstroReader(inf)
+            if (raw == null) {
+                listener.onAstroCaptureFinished(emptyList(), "Camera RAW stream is unavailable")
+                astroCaptureActive = false
+                restartSession(after, onFailure, allowFocusAnalysisFallback)
+                return
+            }
+            outputs += raw.surface
         } else if (cfg.mode != Mode.VIDEO) {
             outputs += ensureReader().surface
         }
@@ -318,14 +482,35 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
                     s.close()
+                    if (focusAnalysisReader != null && allowFocusAnalysisFallback) {
+                        Log.w("TitanFocus", "Camera rejected the optional YUV analysis output; retrying without F analysis")
+                        focusAnalysisUnavailable = true
+                        closeFocusAnalysisReader()
+                        restartSession(after, onFailure, allowFocusAnalysisFallback = false)
+                        return
+                    }
                     if (onFailure == null) listener.onCameraError("Camera session could not be configured")
                     onFailure?.invoke()
                 }
             }, bg)
         } catch (e: CameraAccessException) {
+            if (focusAnalysisReader != null && allowFocusAnalysisFallback) {
+                Log.w("TitanFocus", "YUV analysis session failed; retrying normal camera session", e)
+                focusAnalysisUnavailable = true
+                closeFocusAnalysisReader()
+                restartSession(after, onFailure, allowFocusAnalysisFallback = false)
+                return
+            }
             if (onFailure == null) listener.onCameraError("Camera session error (reason ${e.reason})")
             onFailure?.invoke()
         } catch (e: IllegalArgumentException) {
+            if (focusAnalysisReader != null && allowFocusAnalysisFallback) {
+                Log.w("TitanFocus", "YUV analysis output was rejected; retrying without it", e)
+                focusAnalysisUnavailable = true
+                closeFocusAnalysisReader()
+                restartSession(after, onFailure, allowFocusAnalysisFallback = false)
+                return
+            }
             if (onFailure == null) listener.onCameraError("Camera session configuration is not supported")
             onFailure?.invoke()
         }
@@ -351,7 +536,29 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         imageReader?.close()
         imageReader = null
         readerSize = null
-        photoCaptureInProgress = false
+        astroCaptureActive = false
+        astroPendingImage?.close(); astroPendingImage = null
+        astroPendingResult = null
+        astroFrameWriting = false
+        astroReader?.close(); astroReader = null
+        astroCharacteristics = null
+        astroRawSize = null
+        closeFocusAnalysisReader()
+        focusTapPoint = null
+        focusTapPointExpiresMs = 0L
+        smartFocusTrackId = null
+        smartFocusCandidate = null
+        smartFocusAppliedCandidate = null
+        smartObjectRegion = null
+        lastSmartObjectSeenMs = 0L
+        if (photoCaptureInProgress) {
+            activePhotoFrame?.takeIf { it.second == photoCaptureToken }?.let { rememberStalePhotoTimestamp(it.first) }
+            photoCaptureInProgress = false
+            photoJobsInFlight = (photoJobsInFlight - 1).coerceAtLeast(0)
+        }
+        activePhotoFrame = null
+        activePhotoSequenceId = -1
+        pendingPhotoJpegs.clear()
         photoImageReceived = false
         photoCaptureToken++
         lastCrop = null
@@ -362,6 +569,157 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         userFocusUntilMs = 0L
         userTapRegion = null
         focusCancelToken++
+    }
+
+    private fun ensureFocusDetector() {
+        if (!smartFocusEnabled || focusDetector != null) return
+        try {
+            val options = ObjectDetectorOptions.Builder()
+                .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
+                // Stream mode with one prominent target is substantially lighter than multi-object
+                // streaming on budget devices. Tap-to-focus still targets any visible object.
+                .build()
+            focusDetector = ObjectDetection.getClient(options)
+            Log.i("TitanFocus", "ML Kit stream object detector initialized (single prominent-object tracking; touch AF remains available for any tapped target)")
+        } catch (e: Exception) {
+            focusDetector = null
+            Log.w("TitanFocus", "Object detector unavailable; F falls back to Camera2 AF regions/tap focus", e)
+        }
+    }
+
+    private fun ensureFocusAnalysisReader(inf: CamInfo) {
+        if (!smartFocusEnabled || focusAnalysisUnavailable) return
+        ensureFocusDetector()
+        if (focusDetector == null) return
+        val ratio = if (cfg.mode == Mode.VIDEO) cfg.video.ratio else cfg.photo.ratio
+        val size = Selection.focusAnalysisSize(inf.analysisSizes, ratio) ?: run {
+            Log.i("TitanFocus", "No YUV_420_888 stream size; F uses hardware AF and tap regions only")
+            focusAnalysisUnavailable = true
+            return
+        }
+        if (focusAnalysisReader != null && focusAnalysisSize == size) return
+        if (focusAnalysisReader != null) closeFocusAnalysisReader()
+        try {
+            val reader = ImageReader.newInstance(size.w, size.h, ImageFormat.YUV_420_888, 2)
+            reader.setOnImageAvailableListener({ source -> processFocusFrame(source, size) }, bg)
+            focusAnalysisReader = reader
+            focusAnalysisSize = size
+            Log.i("TitanFocus", "F object analysis stream ${size.w}x${size.h}; single-target stream inference is rate-limited and latest-frame only")
+        } catch (e: Exception) {
+            focusAnalysisUnavailable = true
+            Log.w("TitanFocus", "Could not create F analysis reader; retaining hardware AF", e)
+        }
+    }
+
+    private fun closeFocusAnalysisReader() {
+        try { focusAnalysisReader?.setOnImageAvailableListener(null, null) } catch (_: Exception) { }
+        try { focusAnalysisReader?.close() } catch (_: Exception) { }
+        focusAnalysisReader = null
+        focusAnalysisSize = null
+        // An outstanding ML Kit task closes its own Image and releases the busy flag on completion.
+    }
+
+    /** A latest-only YUV feed: one frame is inferred, all newer frames are dropped rather than queued. */
+    private fun processFocusFrame(reader: ImageReader, size: Dim) {
+        val image = try { reader.acquireLatestImage() } catch (e: Exception) { null } ?: return
+        val now = nowMs()
+        // Cap detector work to about 4-5 updates/second. The optical AF loop remains live at camera rate.
+        if (!smartFocusEnabled || focusDetector == null || now - lastFocusInferenceStartMs < 220L ||
+            focusInferenceBusy.getAndSet(true)) {
+            image.close()
+            return
+        }
+        lastFocusInferenceStartMs = now
+        val detector = focusDetector ?: run {
+            image.close()
+            focusInferenceBusy.set(false)
+            return
+        }
+        val task = try {
+            detector.process(InputImage.fromMediaImage(image, 0))
+        } catch (e: Exception) {
+            image.close()
+            focusInferenceBusy.set(false)
+            return
+        }
+        task.addOnSuccessListener(focusExecutor) { objects ->
+            val candidates = objects.mapNotNull { obj ->
+                val b = obj.boundingBox
+                if (b.width() <= 0 || b.height() <= 0) null else FocusCandidate(
+                    obj.trackingId,
+                    (b.left.toFloat() / size.w).coerceIn(0f, 1f),
+                    (b.top.toFloat() / size.h).coerceIn(0f, 1f),
+                    (b.right.toFloat() / size.w).coerceIn(0f, 1f),
+                    (b.bottom.toFloat() / size.h).coerceIn(0f, 1f),
+                    1f
+                )
+            }
+            bg.post { if (smartFocusEnabled) updateSmartFocusTargets(candidates) }
+        }.addOnFailureListener(focusExecutor) { error ->
+            val now = nowMs()
+            if (now - lastFocusDetectorErrorMs > 5_000L) {
+                lastFocusDetectorErrorMs = now
+                Log.w("TitanFocus", "Object detector frame skipped; hardware AF remains active: ${error.message}")
+            }
+        }.addOnCompleteListener(focusExecutor) {
+            try { image.close() } catch (_: Exception) { }
+            focusInferenceBusy.set(false)
+        }
+    }
+
+    private fun updateSmartFocusTargets(candidates: List<FocusCandidate>) {
+        val inf = info ?: return
+        if (!smartFocusEnabled || device == null || session == null || inf.maxAfRegions <= 0) return
+        val now = nowMs()
+        val tap = focusTapPoint.takeIf { now < focusTapPointExpiresMs }
+        val selected = SmartFocusPolicy.select(candidates, smartFocusTrackId, tap, smartFocusCandidate)
+        if (selected == null) {
+            if (smartObjectRegion != null && now - lastSmartObjectSeenMs > 1_200L) {
+                smartObjectRegion = null
+                smartFocusCandidate = null
+                smartFocusAppliedCandidate = null
+                smartFocusTrackId = null
+                afRegion = userTapRegion ?: autoFaceRegion
+                updateRepeating(inf)
+            }
+            return
+        }
+        val previousTrackId = smartFocusTrackId
+        val previousApplied = smartFocusAppliedCandidate
+        val smoothed = SmartFocusPolicy.smooth(smartFocusCandidate, selected, alpha = 0.34f)
+        smartFocusCandidate = smoothed
+        smartFocusTrackId = smoothed.trackingId
+        lastSmartObjectSeenMs = now
+        val targetChanged = previousTrackId != smoothed.trackingId
+        val moved = SmartFocusPolicy.movedEnough(previousApplied, smoothed,
+            centreThreshold = 0.035f, sizeThreshold = 0.06f)
+        if (!targetChanged && !moved) return
+        // Keep AF request rate bounded. Object tracking may update at video rate, but the lens must not hunt.
+        if (now - lastSmartObjectRequestMs < 500L) return
+
+        val crop = lastCrop ?: inf.activeArray
+        if (crop.width() <= 0 || crop.height() <= 0) return
+        val padX = (smoothed.width * 0.10f).coerceAtLeast(0.012f)
+        val padY = (smoothed.height * 0.10f).coerceAtLeast(0.012f)
+        val left = (smoothed.left - padX).coerceIn(0f, 1f)
+        val top = (smoothed.top - padY).coerceIn(0f, 1f)
+        val right = (smoothed.right + padX).coerceIn(0f, 1f)
+        val bottom = (smoothed.bottom + padY).coerceIn(0f, 1f)
+        val rect = Rect(
+            (crop.left + left * crop.width()).toInt(),
+            (crop.top + top * crop.height()).toInt(),
+            (crop.left + right * crop.width()).toInt(),
+            (crop.top + bottom * crop.height()).toInt()
+        )
+        if (!rect.intersect(inf.activeArray) || rect.width() < 8 || rect.height() < 8) return
+        smartObjectRegion = MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX - 24)
+        val tapTrackingActive = focusTapPoint != null && now < focusTapPointExpiresMs
+        if (now >= userFocusUntilMs || userTapRegion == null || tapTrackingActive) afRegion = smartObjectRegion
+        smartFocusAppliedCandidate = smoothed
+        lastSmartObjectRequestMs = now
+        updateRepeating(inf)
+        // One AF start on a genuinely new target; moving boxes only update the region under continuous AF.
+        if (targetChanged || previousApplied == null) triggerAf(inf)
     }
 
     private fun currentTemplate(): Int =
@@ -417,34 +775,23 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             lastNoiseMode = it
         }
         val edgePref = when {
-            videoish && videoProfile == VideoProfile.PRO_VIDEO -> intArrayOf(CameraMetadata.EDGE_MODE_OFF, CameraMetadata.EDGE_MODE_FAST)
-            videoish -> intArrayOf(CameraMetadata.EDGE_MODE_FAST, CameraMetadata.EDGE_MODE_OFF)
-            else -> intArrayOf(CameraMetadata.EDGE_MODE_HIGH_QUALITY, CameraMetadata.EDGE_MODE_FAST, CameraMetadata.EDGE_MODE_OFF)
+            videoish -> intArrayOf(CameraMetadata.EDGE_MODE_OFF, CameraMetadata.EDGE_MODE_FAST)
+            else -> intArrayOf(CameraMetadata.EDGE_MODE_OFF, CameraMetadata.EDGE_MODE_FAST, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
         }
         Selection.pickMode(inf.edgeModes, *edgePref)?.let {
             set(CaptureRequest.EDGE_MODE, it)
             lastEdgeMode = it
         }
 
-        // Tone and colour grading. One curve is shared by red, green and blue, so no channel clips first (the
-        // cause of pink edges). Smart lighting is applied before the cinematic curve.
-        val grading = ispGrading && cfg.filter != CinematicFilter.ORIGINAL && inf.manualPostProcessing
+        // Do not encode creative filter gains in COLOR_CORRECTION_TRANSFORM: that key is the camera's
+        // sensor-to-output color calibration, not a look/filter control. Camera2 retains its vendor AWB/CCM.
+        // Only the shared, channel-neutral Smart Lighting tone curve may be requested here. Creative looks are
+        // applied after ISP output by the same Titan shader in preview/recording and photo processing.
         val smart = ispGrading && cfg.smartLighting != SmartLighting.OFF && inf.manualPostProcessing
-        if (grading || smart) {
-            var curve = if (smart) SmartLighting.curve(cfg.smartLighting, lastEvApplied)
-            else CinematicGrade.identityCurve()
-            if (grading) curve = CinematicGrade.compose(curve, CinematicGrade.sharedCurve(cfg.filter, cfg.filterStrength))
-            if (inf.tonemapModes.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)) {
-                set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
-                set(CaptureRequest.TONEMAP_CURVE, TonemapCurve(curve, curve, curve))
-            }
-            if (grading && inf.colorCorrectionModes.contains(CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)) {
-                set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-                set(
-                    CaptureRequest.COLOR_CORRECTION_TRANSFORM,
-                    ColorSpaceTransform(CinematicGrade.colorTransform(cfg.filter, cfg.filterStrength))
-                )
-            }
+        if (smart && inf.tonemapModes.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)) {
+            val curve = SmartLighting.curve(cfg.smartLighting, lastEvApplied)
+            set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
+            set(CaptureRequest.TONEMAP_CURVE, TonemapCurve(curve, curve, curve))
         }
 
         val torch = inf.hasFlash && cfg.flash == FlashMode.TORCH
@@ -599,9 +946,11 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
      * region updates are rate-limited and ignored when the face box barely moves to avoid request churn.
      */
     private fun updateFaceMetering(result: TotalCaptureResult, inf: CamInfo?) {
-        if (inf == null || inf.maxDetectedFaces <= 0 ||
+        if (!smartFocusEnabled || inf == null || inf.maxDetectedFaces <= 0 ||
             (inf.maxAfRegions <= 0 && inf.maxAeRegions <= 0) || cfg.proFocus != null && !recording) return
         val now = nowMs()
+        // An actively tracked generic object outranks face boxes. Prevent face metadata from stealing the AF region.
+        if (smartObjectRegion != null && now - lastSmartObjectSeenMs < 1_300L) return
         if (now < userFocusUntilMs) return
         val faces = result.get(CaptureResult.STATISTICS_FACES).orEmpty()
         val previous = autoFaceRegion
@@ -649,7 +998,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         if (!movedEnough) return
         autoFaceRegion = candidate
         // A user tap has priority. Outside that short lock, face tracking supplies a gentle AF/AE bias.
-        afRegion = userTapRegion ?: candidate
+        afRegion = userTapRegion ?: smartObjectRegion ?: candidate
         lastAutoFaceRequestMs = now
         updateRepeating(inf)
     }
@@ -681,36 +1030,43 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         return reader
     }
 
+    private fun rememberStalePhotoTimestamp(timestampNs: Long) {
+        if (timestampNs <= 0L) return
+        stalePhotoTimestamps.add(timestampNs)
+        pendingPhotoJpegs.remove(timestampNs)
+        while (stalePhotoTimestamps.size > 8) {
+            val oldest = stalePhotoTimestamps.first()
+            stalePhotoTimestamps.remove(oldest)
+        }
+    }
+
+    private fun releaseFailedPhotoCapture(message: String, notify: Boolean = true) {
+        if (!photoCaptureInProgress) return
+        activePhotoFrame?.takeIf { it.second == photoCaptureToken }?.let { rememberStalePhotoTimestamp(it.first) }
+        activePhotoFrame = null
+        activePhotoSequenceId = -1
+        pendingPhotoJpegs.clear()
+        photoCaptureInProgress = false
+        photoImageReceived = false
+        photoCaptureToken++
+        photoJobsInFlight = (photoJobsInFlight - 1).coerceAtLeast(0)
+        if (notify) listener.onPhotoCaptureError(message)
+    }
+
     private fun onPhotoImage(reader: ImageReader) {
         val inHdr = hdrActive || hdrDraining()
-        val image: Image = (if (inHdr) reader.acquireNextImage() else reader.acquireLatestImage())
-            ?: return
-        // Drop stale frames after a failed/timed-out request. Do not mistake them for a new shutter press.
-        if (!inHdr && !photoCaptureInProgress) {
-            image.close()
-            Log.w("TitanPhoto", "Discarded an unrequested JPEG from ImageReader")
-            return
-        }
+        val image: Image = (if (inHdr) reader.acquireNextImage() else reader.acquireLatestImage()) ?: return
+        val imageTimestamp = image.timestamp
         val bytes = try {
             val buffer = image.planes[0].buffer
             ByteArray(buffer.remaining()).also { buffer.get(it) }
         } catch (e: OutOfMemoryError) {
-            if (!hdrActive && !hdrDraining()) {
-                photoCaptureInProgress = false
-                photoImageReceived = false
-                photoCaptureToken++
-            }
+            if (!inHdr) releaseFailedPhotoCapture("Not enough memory to receive the photo")
             Log.e("TitanPhoto", "Not enough memory to copy the camera JPEG", e)
-            listener.onPhotoCaptureError("Not enough memory to receive the photo")
             return
         } catch (e: RuntimeException) {
-            if (!hdrActive && !hdrDraining()) {
-                photoCaptureInProgress = false
-                photoImageReceived = false
-                photoCaptureToken++
-            }
+            if (!inHdr) releaseFailedPhotoCapture("Could not read the captured photo")
             Log.e("TitanPhoto", "Could not read the camera JPEG", e)
-            listener.onPhotoCaptureError("Could not read the captured photo")
             return
         } finally {
             image.close()
@@ -726,99 +1082,368 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             finishHdrIfReady()
             return
         }
-        // Snapshot ISP ownership before leaving the camera thread. AI analysis and the still-photo GPU pass
-        // also run when preview falls back to the plain TextureView surface.
-        val ispAlreadyApplied = ispGrading && (info?.manualPostProcessing == true)
-        val processingLevel = if (ispAlreadyApplied) SmartLighting.OFF else photoLevel
-        val processingGrade = if (ispAlreadyApplied) GradeParams.NONE else photoGrade
+
+        if (imageTimestamp <= 0L || imageTimestamp in stalePhotoTimestamps) {
+            Log.w("TitanPhoto", "Discarded JPEG with stale/invalid sensor timestamp=$imageTimestamp")
+            return
+        }
+        if (!photoCaptureInProgress) {
+            Log.w("TitanPhoto", "Discarded JPEG without an active shutter request")
+            return
+        }
+        val expected = activePhotoFrame
+        if (expected != null && expected.first == imageTimestamp && expected.second == photoCaptureToken) {
+            acceptPhotoJpeg(bytes, expected.second)
+        } else {
+            // Camera2 may deliver ImageReader and CaptureResult callbacks in either order.
+            // Hold at most two JPEGs until their SENSOR_TIMESTAMP is matched to the request tag.
+            pendingPhotoJpegs[imageTimestamp] = bytes
+            while (pendingPhotoJpegs.size > 2) {
+                val oldest = pendingPhotoJpegs.keys.first()
+                pendingPhotoJpegs.remove(oldest)
+            }
+            Log.d("TitanPhoto", "Waiting for matching CaptureResult timestamp=$imageTimestamp")
+        }
+    }
+
+    private fun acceptPhotoJpeg(bytes: ByteArray, token: Long) {
+        if (!photoCaptureInProgress || token != photoCaptureToken) return
+        activePhotoFrame = null
+        activePhotoSequenceId = -1
         photoImageReceived = true
-        val token = photoCaptureToken
-        io.execute {
-            try {
-                // GPU processing returns null on any failure; the original sensor JPEG is then saved unchanged.
-                val photoPrefs = Prefs(app)
-                val output = if (gpuPhotos) GlPhotoProcessor.process(
-                    app, bytes, processingLevel, processingGrade, app.cacheDir,
-                    faceAware = photoPrefs.faceAwareAi,
-                    sceneSegmentation = photoPrefs.sceneSegmentation,
-                    nafNetEnabled = photoPrefs.nafNetEnabled
-                ) ?: bytes else bytes
-                val uri = media.savePhoto(output)
-                val actual = uri?.let { media.probeImage(it) }
-                listener.onPhotoSaved(uri, actual)
-            } catch (e: OutOfMemoryError) {
-                Log.e("TitanPhoto", "Photo pipeline ran out of memory; saving was aborted safely", e)
-                listener.onPhotoSaved(null, null)
-            } catch (e: Exception) {
-                Log.e("TitanPhoto", "Photo processing/save failed", e)
-                listener.onPhotoSaved(null, null)
-            } finally {
-                bg.post {
-                    if (token == photoCaptureToken) {
-                        photoCaptureInProgress = false
-                        photoImageReceived = false
+        // Release the Camera2 shutter gate immediately after the matching JPEG is copied.
+        photoCaptureInProgress = false
+        val ispAlreadyApplied = ispGrading && cfg.smartLighting != SmartLighting.OFF &&
+            info?.manualPostProcessing == true &&
+            info?.tonemapModes?.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE) == true
+        val processingLevel = if (ispAlreadyApplied) SmartLighting.OFF else photoLevel
+        // Creative grade is never sent to Camera2's sensor color matrix; it must always run here.
+        val processingGrade = photoGrade
+        val processAi = gpuPhotos
+        try {
+            photoIo.execute {
+                var originalUri: Uri? = null
+                var originalReported = false
+                try {
+                    // Persist the untouched sensor JPEG first. If enhancement crashes, runs out of memory,
+                    // or the app is closed, the capture already exists in the gallery.
+                    originalUri = media.savePhoto(bytes)
+                    val original = originalUri
+                    if (original == null) {
+                        listener.onPhotoSaved(null, null)
+                        originalReported = true
+                        return@execute
+                    }
+                    listener.onPhotoSaved(original, media.probeImage(original))
+                    originalReported = true
+
+                    if (processAi) {
+                        val photoPrefs = Prefs(app)
+                        val enhanced = GlPhotoProcessor.process(
+                            app, bytes, processingLevel, processingGrade, app.cacheDir,
+                            faceAware = photoPrefs.faceAwareAi,
+                            sceneSegmentation = photoPrefs.sceneSegmentation,
+                            nafNetEnabled = photoPrefs.nafNetEnabled,
+                            portraitEnabled = photoPortrait || photoPrefs.portraitMode
+                        )
+                        // Save enhancement as a second entry first; only remove the safe original after
+                        // the enhanced JPEG has been fully written and published.
+                        if (enhanced != null && !enhanced.contentEquals(bytes)) {
+                            val enhancedUri = media.savePhoto(enhanced)
+                            if (enhancedUri != null) {
+                                media.deletePhoto(original)
+                                listener.onPhotoProcessingUpdated(enhancedUri)
+                            }
+                        }
+                    }
+                } catch (e: OutOfMemoryError) {
+                    Log.e("TitanPhoto", "Enhancement ran out of memory; the original JPEG remains saved", e)
+                    if (!originalReported) listener.onPhotoSaved(originalUri, originalUri?.let { media.probeImage(it) })
+                } catch (e: Exception) {
+                    Log.e("TitanPhoto", "Photo processing failed; the original JPEG remains saved", e)
+                    if (!originalReported) listener.onPhotoSaved(originalUri, originalUri?.let { media.probeImage(it) })
+                } finally {
+                    bg.post {
+                        photoJobsInFlight = (photoJobsInFlight - 1).coerceAtLeast(0)
+                        if (token == photoCaptureToken) photoImageReceived = false
                     }
                 }
             }
+        } catch (e: RejectedExecutionException) {
+            // A bounded queue must fail visibly instead of accumulating full-resolution JPEG byte arrays.
+            photoJobsInFlight = (photoJobsInFlight - 1).coerceAtLeast(0)
+            listener.onPhotoCaptureError("Photo processing queue is full; wait for the previous photo")
         }
+    }
+
+    private fun ensureAstroReader(inf: CamInfo): ImageReader? {
+        val size = astroRawSize ?: inf.rawSizes.maxByOrNull { it.area } ?: return null
+        val current = astroReader
+        if (current != null && current.width == size.w && current.height == size.h) return current
+        current?.close()
+        return try {
+            val reader = ImageReader.newInstance(size.w, size.h, ImageFormat.RAW_SENSOR, 2)
+            reader.setOnImageAvailableListener({ source ->
+                val image = try { source.acquireNextImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
+                if (!astroCaptureActive || astroPendingImage != null) {
+                    image.close()
+                    return@setOnImageAvailableListener
+                }
+                astroPendingImage = image
+                tryFinishAstroFrame()
+            }, bg)
+            astroReader = reader
+            reader
+        } catch (e: Exception) {
+            Log.e("TitanAstro", "Could not create RAW_SENSOR reader", e)
+            null
+        }
+    }
+
+    /** Enters the Titan-owned Astro capture path. It captures sequentially to bound RAW memory use. */
+    fun captureAstro(frameCount: Int, directory: File, rawSize: Dim) {
+        bg.post {
+            val cam = device
+            val inf = info
+            if (cam == null || inf == null || session == null) {
+                listener.onAstroCaptureFinished(emptyList(), "Camera is not ready")
+                return@post
+            }
+            if (recording || cfg.mode == Mode.VIDEO || astroCaptureActive) {
+                listener.onAstroCaptureFinished(emptyList(), "Stop video recording before Astro capture")
+                return@post
+            }
+            if (!inf.rawSupported || inf.rawSizes.isEmpty()) {
+                listener.onAstroCaptureFinished(emptyList(), "This camera does not support RAW_SENSOR capture")
+                return@post
+            }
+            if (!inf.manualSensor || inf.isoRange == null || inf.exposureRangeNs == null) {
+                listener.onAstroCaptureFinished(emptyList(), "Astro requires RAW plus manual ISO and shutter support on this camera")
+                return@post
+            }
+            try {
+                astroCharacteristics = manager.getCameraCharacteristics(inf.id)
+            } catch (e: Exception) {
+                listener.onAstroCaptureFinished(emptyList(), "Could not read RAW camera calibration")
+                return@post
+            }
+            astroCaptureTarget = frameCount.coerceIn(3, 24)
+            astroCaptureIndex = 0
+            astroCaptureDir = directory
+            astroRawSize = rawSize.takeIf { inf.rawSizes.contains(it) }
+            if (astroRawSize == null) {
+                astroCaptureActive = false
+                listener.onAstroCaptureFinished(emptyList(), "Selected RAW size is not supported")
+                return@post
+            }
+            astroFrames.clear()
+            astroPendingResult = null
+            astroPendingImage?.close(); astroPendingImage = null
+            astroFrameWriting = false
+            astroCaptureActive = true
+            restartSession(after = {
+                listener.onAstroCaptureProgress(0, astroCaptureTarget)
+                captureNextAstroFrame()
+            }, onFailure = {
+                astroCaptureActive = false
+                listener.onAstroCaptureFinished(emptyList(), "Camera could not configure RAW capture")
+            })
+        }
+    }
+
+    private fun captureNextAstroFrame() {
+        if (!astroCaptureActive) return
+        val cam = device ?: return abortAstroCapture("Camera closed during Astro capture")
+        val inf = info ?: return abortAstroCapture("Camera information unavailable")
+        val s = session ?: return abortAstroCapture("RAW capture session unavailable")
+        val raw = astroReader ?: return abortAstroCapture("RAW reader unavailable")
+        val isoRange = inf.isoRange ?: return abortAstroCapture("Manual ISO is unavailable")
+        val expRange = inf.exposureRangeNs ?: return abortAstroCapture("Manual shutter is unavailable")
+        val exposure = 1_000_000_000L.coerceIn(expRange.lower, expRange.upper)
+        val iso = 1200.coerceIn(isoRange.lower, isoRange.upper)
+        try {
+            astroPendingResult = null
+            astroPendingImage?.close(); astroPendingImage = null
+            val request = cam.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(raw.surface)
+                set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure)
+                set(CaptureRequest.SENSOR_FRAME_DURATION, (exposure + 50_000_000L).coerceAtMost(2_000_000_000L))
+                set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                if (inf.minFocusDistance > 0f) set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
+                if (inf.awbModes.contains(CameraMetadata.CONTROL_AWB_MODE_AUTO)) {
+                    set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+                }
+                if (inf.noiseModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF)) set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+                if (inf.edgeModes.contains(CaptureRequest.EDGE_MODE_OFF)) set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                val oisModes = astroCharacteristics?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                if (oisModes?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF) == true) {
+                    set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+                }
+                setTag(astroCaptureIndex)
+            }.build()
+            s.capture(request, astroCaptureCallback, bg)
+            val expected = astroCaptureIndex
+            bg.postDelayed({
+                if (astroCaptureActive && astroCaptureIndex == expected && !astroFrameWriting && (astroPendingResult == null || astroPendingImage == null)) {
+                    abortAstroCapture("RAW frame timed out. Captured ${astroFrames.size} of $astroCaptureTarget frames")
+                }
+            }, 15_000L)
+        } catch (e: Exception) {
+            abortAstroCapture("RAW capture failed: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    private val astroCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            if (!astroCaptureActive || (request.tag as? Int) != astroCaptureIndex) return
+            astroPendingResult = result
+            tryFinishAstroFrame()
+        }
+        override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+            if (astroCaptureActive) abortAstroCapture("Camera rejected a RAW frame")
+        }
+    }
+
+    private fun tryFinishAstroFrame() {
+        val image = astroPendingImage ?: return
+        val result = astroPendingResult ?: return
+        val chars = astroCharacteristics ?: return abortAstroCapture("RAW calibration metadata is missing")
+        val directory = astroCaptureDir ?: return abortAstroCapture("Astro storage is unavailable")
+        astroPendingImage = null
+        astroPendingResult = null
+        astroFrameWriting = true
+        val index = astroCaptureIndex + 1
+        try {
+            astroIo.execute {
+                val orientation = info?.let { mediaOrientation(it) } ?: 0
+                val frame = AstroRawFrameWriter.write(image, result, chars, directory, index, orientation)
+                image.close()
+                bg.post {
+                    astroFrameWriting = false
+                    if (!astroCaptureActive) return@post
+                    if (frame == null) {
+                        abortAstroCapture("Could not save RAW frame $index")
+                        return@post
+                    }
+                    astroFrames += frame
+                    astroCaptureIndex++
+                    listener.onAstroCaptureProgress(astroCaptureIndex, astroCaptureTarget)
+                    if (astroCaptureIndex >= astroCaptureTarget) finishAstroCapture()
+                    else captureNextAstroFrame()
+                }
+            }
+        } catch (e: Exception) {
+            astroFrameWriting = false
+            image.close()
+            abortAstroCapture("RAW save queue is unavailable")
+        }
+    }
+
+    private fun finishAstroCapture() {
+        astroCaptureActive = false
+        val frames = astroFrames.toList()
+        restartSession()
+        listener.onAstroCaptureFinished(frames, null)
+    }
+
+    private fun abortAstroCapture(message: String) {
+        if (!astroCaptureActive) return
+        astroCaptureActive = false
+        astroPendingImage?.close(); astroPendingImage = null
+        astroPendingResult = null
+        astroFrameWriting = false
+        restartSession()
+        listener.onAstroCaptureFinished(astroFrames.toList(), message)
     }
 
     fun capturePhoto() {
         bg.post {
-            val cam = device ?: return@post
-            val inf = info ?: return@post
-            val s = session ?: return@post
-            if (cfg.mode == Mode.VIDEO || recording) return@post
+            val cam = device
+            val inf = info
+            val s = session
+            if (cam == null || inf == null || s == null) {
+                listener.onPhotoCaptureError("Camera is not ready yet")
+                return@post
+            }
+            if (cfg.mode == Mode.VIDEO || recording) {
+                listener.onPhotoCaptureError("Switch to Photo mode to take a picture")
+                return@post
+            }
             if (photoCaptureInProgress || hdrProcessing || hdrActive) {
-                listener.onPhotoCaptureError("Previous photo is still being processed")
+                listener.onPhotoCaptureError("Camera is capturing another photo")
+                return@post
+            }
+            if (photoJobsInFlight >= maxPhotoJobsInFlight) {
+                listener.onPhotoCaptureError("Photo enhancement is busy; wait for a moment")
                 return@post
             }
             photoCaptureInProgress = true
             photoImageReceived = false
+            photoJobsInFlight++
             val token = ++photoCaptureToken
             try {
+                pendingPhotoJpegs.clear()
+                activePhotoFrame = null
                 val b = buildRequest(cam, inf, CameraDevice.TEMPLATE_STILL_CAPTURE, still = true)
                 b.set(CaptureRequest.JPEG_ORIENTATION, mediaOrientation(inf))
                 b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
-                s.capture(b.build(), stillCaptureCallback, bg)
-                // Backup timeout in case the device never reports either capture completion or failure.
+                b.setTag(token)
+                activePhotoSequenceId = s.capture(b.build(), stillCaptureCallback, bg)
+                // The timeout covers only Camera2 delivery. AI and saving are separate jobs and
+                // must not keep this shutter request locked.
                 bg.postDelayed({
                     if (photoCaptureInProgress && !photoImageReceived && token == photoCaptureToken) {
-                        photoCaptureInProgress = false
-                        photoCaptureToken++
                         Log.w("TitanPhoto", "Still capture request timed out before an image arrived")
+                        releaseFailedPhotoCapture("Camera did not return a photo. Try again.")
                     }
-                }, 20_000L)
+                }, PHOTO_CAPTURE_TIMEOUT_MS)
             } catch (e: CameraAccessException) {
-                photoCaptureInProgress = false
-                photoImageReceived = false
-                photoCaptureToken++
-                listener.onPhotoCaptureError("Capture failed (reason ${e.reason})")
+                releaseFailedPhotoCapture("Capture failed (reason ${e.reason})")
             } catch (e: RuntimeException) {
-                photoCaptureInProgress = false
-                photoImageReceived = false
-                photoCaptureToken++
-                listener.onPhotoCaptureError("Capture failed: ${e.message ?: e.javaClass.simpleName}")
+                releaseFailedPhotoCapture("Capture failed: ${e.message ?: e.javaClass.simpleName}")
             }
         }
     }
 
     private val stillCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            val token = request.tag as? Long ?: return
+            val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP)
+            if (timestamp == null || timestamp <= 0L) {
+                if (token == photoCaptureToken && photoCaptureInProgress) {
+                    releaseFailedPhotoCapture("Camera did not provide a valid photo timestamp")
+                }
+                return
+            }
+            if (token != photoCaptureToken || !photoCaptureInProgress) {
+                rememberStalePhotoTimestamp(timestamp)
+                return
+            }
+            activePhotoFrame = timestamp to token
+            val earlyImage = pendingPhotoJpegs.remove(timestamp)
+            if (earlyImage != null) acceptPhotoJpeg(earlyImage, token)
+        }
+
         override fun onCaptureFailed(
             session: CameraCaptureSession,
             request: CaptureRequest,
             failure: CaptureFailure
         ) {
-            photoCaptureInProgress = false
-            photoImageReceived = false
-            photoCaptureToken++
-            listener.onPhotoCaptureError("Photo capture failed")
+            val token = request.tag as? Long ?: return
+            if (token == photoCaptureToken) releaseFailedPhotoCapture("Photo capture failed")
         }
 
         override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) {
-            photoCaptureInProgress = false
-            photoImageReceived = false
-            photoCaptureToken++
+            if (sequenceId == activePhotoSequenceId) {
+                releaseFailedPhotoCapture("Photo capture was cancelled")
+            }
         }
     }
 
@@ -831,33 +1456,46 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             val crop = lastCrop ?: inf.activeArray
             val sx = crop.left + u * crop.width()
             val sy = crop.top + v * crop.height()
-            val half = crop.width() * 0.06f
+            val halfX = crop.width() * 0.055f
+            val halfY = crop.height() * 0.070f
             val r = Rect(
-                (sx - half).toInt(), (sy - half).toInt(),
-                (sx + half).toInt(), (sy + half).toInt()
+                (sx - halfX).toInt(), (sy - halfY).toInt(),
+                (sx + halfX).toInt(), (sy + halfY).toInt()
             )
             if (!r.intersect(inf.activeArray)) return@post
             val tapped = MeteringRectangle(r, MeteringRectangle.METERING_WEIGHT_MAX)
             userTapRegion = tapped
             afRegion = tapped
-            userFocusUntilMs = nowMs() + 3_000L
+            val now = nowMs()
+            // F mode keeps the selected object locked until another tap or F is switched off.
+            // Ordinary camera AF keeps its short conventional tap priority and then resumes continuous AF.
+            val holdMs = 2_800L
+            userFocusUntilMs = if (smartFocusEnabled) Long.MAX_VALUE else now + holdMs
+            focusTapPoint = u.coerceIn(0f, 1f) to v.coerceIn(0f, 1f)
+            focusTapPointExpiresMs = if (smartFocusEnabled) Long.MAX_VALUE else now + holdMs
+            smartFocusTrackId = null
+            smartFocusCandidate = null
+            smartFocusAppliedCandidate = null
             val token = ++focusCancelToken
             updateRepeating(inf)
+            // A single trigger is issued for the tap; it is never repeated on each preview frame.
             triggerAf(inf)
-            // AF_START in CONTINUOUS_VIDEO intentionally locks the current focus. Always send
-            // AF_CANCEL after the short tap lock, otherwise continuous tracking can remain frozen.
-            bg.postDelayed({
-                if (token != focusCancelToken || device == null || session == null) return@postDelayed
-                userTapRegion = null
-                userFocusUntilMs = 0L
-                afRegion = autoFaceRegion
-                try {
-                    val cancel = buildRequest(device!!, inf, currentTemplate(), still = false)
-                    cancel.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
-                    session?.capture(cancel.build(), null, bg)
-                } catch (_: Exception) { }
-                updateRepeating(inf)
-            }, 3_000L)
+            if (!smartFocusEnabled) {
+                bg.postDelayed({
+                    if (token != focusCancelToken || device == null || session == null) return@postDelayed
+                    userTapRegion = null
+                    userFocusUntilMs = 0L
+                    focusTapPoint = null
+                    focusTapPointExpiresMs = 0L
+                    afRegion = null
+                    try {
+                        val cancel = buildRequest(device!!, inf, currentTemplate(), still = false)
+                        cancel.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+                        session?.capture(cancel.build(), null, bg)
+                    } catch (_: Exception) { }
+                    updateRepeating(inf)
+                }, holdMs)
+            }
         }
     }
 
@@ -946,6 +1584,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         recordPfd = created.second
         activeVideoAttempt = attempt
         recording = true
+        eisRequestStartedMs = nowMs()
+        eisInactiveWarningSent = false
         var attemptFinished = false
 
         Log.i(PROBE_TAG, "recording ${size.w}x${size.h}@${attempt.fps} profile=${videoProfile.name} " +
@@ -956,12 +1596,16 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         // used and the UI is told so; the GPU is never claimed for a recording it did not process.
         gpuRecording = false
         val sink = videoGpu
-        if (sink != null && inf.previewSizes.contains(size)) {
+        val gpuInput = idleInputSize?.takeIf { input ->
+            input in inf.previewSizes && kotlin.math.abs(input.ratio - size.ratio) < 0.035 &&
+                (inf.previewMaxFps[input] ?: 30) >= attempt.fps
+        }
+        if (videoGpuEnabled && sink != null && gpuInput != null) {
             gpuFailureReason = null
-            sink.setInputSize(size.w, size.h)
-            gpuRecording = sink.attachEncoder(rec.surface, size.w, size.h, mediaOrientation(inf), inf.isFront) { reason ->
-                onGpuEncoderFailure(reason)
-            }
+            val inputReady = sink.setInputSize(gpuInput.w, gpuInput.h)
+            gpuRecording = inputReady && sink.attachEncoder(
+                rec.surface, size.w, size.h, mediaOrientation(inf), inf.isFront
+            ) { reason -> onGpuEncoderFailure(reason) }
             if (!gpuRecording) {
                 idleInputSize?.let { sink.setInputSize(it.w, it.h) }
                 Log.w(PROBE_TAG, "GPU recording unavailable for ${size.w}x${size.h}; using the standard path")
@@ -1150,6 +1794,13 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             }
             if (cfg.mode == Mode.VIDEO || recording || hdrActive || hdrDraining()) {
                 listener.onHdrDone(null, "HDR is not available right now")
+                return@post
+            }
+            // HDR holds several full-resolution JPEG frames before fusion. Do not start it while
+            // a normal photo is being delivered or while its enhancement/save pipeline is using
+            // the remaining memory budget.
+            if (photoCaptureInProgress || photoJobsInFlight > 0 || hdrProcessing) {
+                listener.onHdrDone(null, "Wait for the previous photo to finish before HDR")
                 return@post
             }
             if (evSteps.size < 2) {
@@ -1425,7 +2076,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                     cancelled = { hdrCancel }
                 )
                 val enhanced = if (gpuPhotos) {
-                    GlPhotoProcessor.process(app, bytes, SmartLighting.OFF, GradeParams.NONE, app.cacheDir, Prefs(app).faceAwareAi, Prefs(app).sceneSegmentation, Prefs(app).nafNetEnabled) ?: bytes
+                    GlPhotoProcessor.process(app, bytes, SmartLighting.OFF, GradeParams.NONE, app.cacheDir,
+                        Prefs(app).faceAwareAi, Prefs(app).sceneSegmentation, Prefs(app).nafNetEnabled, Prefs(app).portraitMode) ?: bytes
                 } else bytes
                 val uri = media.savePhoto(enhanced)
                 listener.onHdrDone(uri, if (uri == null) "HDR photo could not be saved" else null)
@@ -1459,5 +2111,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
 private val HDR_TAG = Any()
 private const val HDR_TIMEOUT_MS = 15_000L
+private const val PHOTO_CAPTURE_TIMEOUT_MS = 8_000L
 
 private const val PROBE_TAG = "TitanVideoProbe"

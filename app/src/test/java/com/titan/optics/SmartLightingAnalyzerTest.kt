@@ -48,10 +48,10 @@ class SmartLightingAnalyzerTest {
     }
 
     @Test
-    fun darkSceneGetsLiftBoundedByTen() {
+    fun darkSceneGetsLiftBoundedByEighteen() {
         val t = SmartLightingAnalyzer.target(SmartLightingAnalyzer.stats(histOf(25, 1000)), SmartLighting.STRONG_AUTO)
         assertTrue("lift ${t.lift}", t.lift > 0.04f)
-        assertTrue(t.lift <= 0.10f + 1e-6f)
+        assertTrue(t.lift <= 0.18f + 1e-6f)
     }
 
     @Test

@@ -6,6 +6,7 @@ import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.os.Build
 import android.media.MediaRecorder
 import android.util.Size
 
@@ -37,6 +38,15 @@ object CameraCapabilities {
             val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
             val fpsRanges = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
                 ?.map { Pair(it.lower, it.upper) } ?: emptyList()
+            val rawSizes = if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW)) {
+                runCatching { map.getOutputSizes(ImageFormat.RAW_SENSOR).toDims() }.getOrDefault(emptyList())
+            } else emptyList()
+            val depthSizes = if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_DEPTH_OUTPUT)) {
+                runCatching { map.getOutputSizes(ImageFormat.DEPTH16).toDims() }.getOrDefault(emptyList())
+            } else emptyList()
+            val physicalIds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { c.physicalCameraIds }.getOrDefault(emptySet())
+            } else emptySet()
 
             CamInfo(
                 id = id,
@@ -62,7 +72,7 @@ object CameraCapabilities {
                     CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING
                 ),
                 tonemapModes = c.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0),
-                colorCorrectionModes = IntArray(0),
+                colorCorrectionModes = c.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_MODES) ?: IntArray(0),
                 isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
                 exposureRangeNs = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
                 photoSizes = map.getOutputSizes(ImageFormat.JPEG).toDims(),
@@ -77,7 +87,14 @@ object CameraCapabilities {
                 videoMaxFps = videoMaxFps(map),
                 noiseModes = c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0),
                 edgeModes = c.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0),
-                awbModes = c.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: IntArray(0)
+                awbModes = c.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: IntArray(0),
+                depthOutputSupported = depthSizes.isNotEmpty(),
+                depthSizes = depthSizes,
+                physicalCameraIds = physicalIds,
+                analysisSizes = runCatching { map.getOutputSizes(ImageFormat.YUV_420_888).toDims() }.getOrDefault(emptyList()),
+                previewMaxFps = previewMaxFps(map),
+                rawSizes = rawSizes,
+                rawSupported = rawSizes.isNotEmpty()
             )
         } catch (e: CameraAccessException) {
             null
@@ -89,6 +106,15 @@ object CameraCapabilities {
     private fun Array<Size>?.toDims(): List<Dim> = this?.map { Dim(it.width, it.height) } ?: emptyList()
 
     /** Frame rate ceiling per recording size: 1 second divided by the camera's shortest frame time at that size. */
+    private fun previewMaxFps(map: android.hardware.camera2.params.StreamConfigurationMap): Map<Dim, Int> {
+        val out = HashMap<Dim, Int>()
+        for (s in map.getOutputSizes(SurfaceTexture::class.java) ?: emptyArray<Size>()) {
+            val ns = runCatching { map.getOutputMinFrameDuration(SurfaceTexture::class.java, s) }.getOrDefault(0L)
+            out[Dim(s.width, s.height)] = if (ns > 0L) (1_000_000_000L / ns).toInt() else 30
+        }
+        return out
+    }
+
     private fun videoMaxFps(map: android.hardware.camera2.params.StreamConfigurationMap): Map<Dim, Int> {
         val out = HashMap<Dim, Int>()
         for (s in map.getOutputSizes(MediaRecorder::class.java) ?: emptyArray<Size>()) {

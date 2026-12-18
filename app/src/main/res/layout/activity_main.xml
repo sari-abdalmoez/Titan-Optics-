@@ -137,6 +137,22 @@
             android:textSize="13sp"
             android:textStyle="bold" />
 
+        <TextView
+            android:id="@+id/focus_mode_btn"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:layout_marginStart="2dp"
+            android:layout_marginEnd="4dp"
+            android:background="@drawable/bg_chip"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="F"
+            android:textColor="#FFFFFF"
+            android:textSize="15sp"
+            android:textStyle="bold"
+            android:contentDescription="Smart Focus" />
+
         <View
             android:layout_width="0dp"
             android:layout_height="1dp"
