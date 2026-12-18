@@ -355,7 +355,7 @@ class GlRenderer(
     private fun failEncoder(reason: String) {
         if (encoderBroken) return
         encoderBroken = true
-        Log.w(PREVIEW_TAG, "GPU encoder failed: $reason")
+        Log.w(GL_PREVIEW_TAG, "GPU encoder failed: $reason")
         encFailure?.invoke(reason)
     }
 
@@ -368,7 +368,7 @@ class GlRenderer(
             try {
                 result = block()
             } catch (e: Exception) {
-                Log.w(PREVIEW_TAG, "GL task failed: ${e.message}")
+                Log.w(GL_PREVIEW_TAG, "GL task failed: ${e.message}")
                 result = false
             } finally {
                 done.countDown()
@@ -613,3 +613,5 @@ class GlRenderer(
         """
     }
 }
+
+private const val GL_PREVIEW_TAG = "TitanGL"

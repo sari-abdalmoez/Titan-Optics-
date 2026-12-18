@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.titan.optics"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.titan.optics"
@@ -20,13 +20,15 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
-    androidResources {
+androidResources {
         noCompress += "tflite"
         noCompress += "task"
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.fromTarget("17")
     }
 }
 
