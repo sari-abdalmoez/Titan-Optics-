@@ -167,7 +167,9 @@ object GlPhotoProcessor {
                             val decodedTile = regionDecoder.decodeRegion(region, options)
                                 ?: error("JPEG tile decode failed at $x,$y")
                             sourceTile = decodedTile
-                            tileBase = cropProxy(base, region, w, h)
+                            val decodedBase = cropProxy(base, region, w, h)
+                                ?: error("Base proxy unavailable at $x,$y")
+                            tileBase = decodedBase
                             tileFace = cropProxy(aiHints?.faceMask, region, w, h)
                             tileHair = cropProxy(aiHints?.hairMask, region, w, h)
                             tilePerson = cropProxy(aiHints?.personMask, region, w, h)
@@ -177,7 +179,7 @@ object GlPhotoProcessor {
                                 context, decodedTile, tileFace, tileHair
                             ) else null
                             val renderSource = restored ?: decodedTile
-                            val draw = gl.draw(renderSource, tileBase, tileFace, tileHair, tilePerson, tone, grade, tuning, portraitEnabled)
+                            val draw = gl.draw(renderSource, decodedBase, tileFace, tileHair, tilePerson, tone, grade, tuning, portraitEnabled)
 
                             // Only the core is copied. The 24px context border lets the spatial filter
                             // see real neighboring pixels and prevents seams between independently processed tiles.
