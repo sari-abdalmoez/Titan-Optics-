@@ -3,7 +3,7 @@ package com.titan.optics.astro
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
-import android.media.DngCreator
+import android.hardware.camera2.DngCreator
 import android.media.Image
 import android.os.Build
 import java.io.BufferedOutputStream

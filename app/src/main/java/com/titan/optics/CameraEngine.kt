@@ -20,7 +20,6 @@ import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.TonemapCurve
 import android.media.Image
 import android.media.ImageReader
-import android.media.ImageFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
 import android.net.Uri

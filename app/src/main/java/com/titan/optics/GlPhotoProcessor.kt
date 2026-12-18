@@ -164,7 +164,9 @@ object GlPhotoProcessor {
                         var tilePerson: Bitmap? = null
                         var restored: Bitmap? = null
                         try {
-                            sourceTile = regionDecoder.decodeRegion(region, options) ?: error("JPEG tile decode failed at $x,$y")
+                            val decodedTile = regionDecoder.decodeRegion(region, options)
+                                ?: error("JPEG tile decode failed at $x,$y")
+                            sourceTile = decodedTile
                             tileBase = cropProxy(base, region, w, h)
                             tileFace = cropProxy(aiHints?.faceMask, region, w, h)
                             tileHair = cropProxy(aiHints?.hairMask, region, w, h)
@@ -172,9 +174,9 @@ object GlPhotoProcessor {
 
                             val useNaf = nafNetEnabled && stats.p50 < 105
                             restored = if (useNaf) NafNetGpuDenoiser.restore(
-                                context, sourceTile, tileFace, tileHair
+                                context, decodedTile, tileFace, tileHair
                             ) else null
-                            val renderSource = restored ?: sourceTile
+                            val renderSource = restored ?: decodedTile
                             val draw = gl.draw(renderSource, tileBase, tileFace, tileHair, tilePerson, tone, grade, tuning, portraitEnabled)
 
                             // Only the core is copied. The 24px context border lets the spatial filter
@@ -546,6 +548,8 @@ object GlPhotoProcessor {
                     EGL14.eglTerminate(display)
                 }
                 // Cleanup must not hide the result.
+            } catch (_: Exception) {
+                // Cleanup failures must not replace the processing result.
             }
         }
 
