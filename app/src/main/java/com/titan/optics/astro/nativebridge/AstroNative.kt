@@ -70,6 +70,7 @@ object AstroNative {
     @JvmStatic private external fun nativePlanStack(w: Int, h: Int, frames: Int, total: Long, avail: Long, cores: Int, thermal: Int, mode: Int): IntArray?
     @JvmStatic private external fun nativeRecommendMode(total: Long, avail: Long, cores: Int, thermal: Int): Int
     @JvmStatic private external fun nativeStackProject(lights: Array<String>, w: Int, h: Int, dark: String?, flat: String?, bias: String?, output: String, progress: String, report: String, tile: Int, workers: Int, startTile: Int, cfa: Int): IntArray?
+    @JvmStatic private external fun nativeResetStackCancel()
     @JvmStatic private external fun nativeCancelStack()
     @JvmStatic private external fun nativeExportFullPng(path: String, w: Int, h: Int, cfa: Int, mode: Int, stretch: Float, denoise: Float, brightness: Float, saturation: Float, nebula: Float, output: String): Int
     @JvmStatic private external fun nativeExportLinearFits(path: String, w: Int, h: Int, cfa: Int, output: String): Int

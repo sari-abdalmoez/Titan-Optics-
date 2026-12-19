@@ -67,12 +67,14 @@ object AstroRawFrameWriter {
         val dynamicBlack = if (Build.VERSION.SDK_INT >= 33)
             result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL) else null
         val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
-        // SENSOR_DYNAMIC_BLACK_LEVEL is an RggbChannelVector, not a primitive array.
-        // Keep the exact per-channel black levels; averaging them would introduce a CFA colour cast.
-        val black = if (dynamicBlack != null) floatArrayOf(
-            dynamicBlack.getRed(), dynamicBlack.getGreenEven(),
-            dynamicBlack.getGreenOdd(), dynamicBlack.getBlue()
-        ) else FloatArray(4) { i ->
+        // Dynamic black levels are supplied as a four-channel FloatArray.
+        // Preserve the individual Bayer channel levels; never average them.
+        val dynamicBlackLevels = dynamicBlack
+            ?.takeIf { levels ->
+                levels.size >= 4 && (0..3).all { levels[it].isFinite() }
+            }
+            ?.copyOf(4)
+        val black = dynamicBlackLevels ?: FloatArray(4) { i ->
             pattern?.getOffsetForIndex(i and 1, i shr 1)?.toFloat() ?: 0f
         }
         val outRow = ByteBuffer.allocate(image.width * 4).order(ByteOrder.LITTLE_ENDIAN)
