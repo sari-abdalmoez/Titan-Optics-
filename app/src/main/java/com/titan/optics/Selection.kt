@@ -44,6 +44,10 @@ object Selection {
 
     fun videoFrameRates(): List<Int> = listOf(24, 30, 60)
 
+    /** A multi-output camera session is limited by its slowest individual stream. */
+    fun concurrentMaxFps(vararg outputLimits: Int): Int =
+        outputLimits.filter { it > 0 }.minOrNull() ?: 0
+
     /** Preferred rate first, then the nearest standard rates for devices that cannot run it. */
     fun frameRateAttempts(fps: Int): List<Int> =
         listOf(fps) + videoFrameRates().filter { it != fps }.sortedBy { abs(it - fps) }
@@ -61,18 +65,24 @@ object Selection {
         (maxFps[d] ?: 0) >= 24 && encoderOk(d) && d !in rejected
     }
 
-    /** High-resolution modes can be explicitly probed for diagnostics, but probes do not gate their availability. */
-    fun needsRealTest(d: Dim): Boolean = d.h > 1080
+    /** Every advertised recording size needs a real concurrent preview+encoder test; size metadata is insufficient. */
+    fun needsRealTest(d: Dim): Boolean = minOf(d.w, d.h) >= 720
 
     fun megapixelText(d: Dim): String = String.format(java.util.Locale.US, "%.1f MP", d.area / 1e6)
 
-    /** Index of 2560x1440 when offered; otherwise the largest option not wider than 2560. */
+    /**
+     * Start from a broadly sustainable Full-HD mode when available. Higher advertised modes remain
+     * selectable, but are not assumed to sustain their isolated stream-rate claim together with preview,
+     * stabilization and the device encoder.
+     */
     fun defaultVideoIndex(options: List<Dim>): Int {
         if (options.isEmpty()) return 0
-        val exact = options.indexOfFirst { it.w == 2560 && it.h == 1440 }
-        if (exact >= 0) return exact
-        val below = options.indexOfFirst { it.w <= 2560 }
-        return if (below >= 0) below else options.lastIndex
+        val fullHd = options.indexOfFirst { maxOf(it.w, it.h) == 1920 && minOf(it.w, it.h) == 1080 }
+        if (fullHd >= 0) return fullHd
+        val safe = options.indices
+            .filter { maxOf(options[it].w, options[it].h) <= 1920 }
+            .maxByOrNull { options[it].area }
+        return safe ?: options.indices.minByOrNull { options[it].area } ?: 0
     }
 
     /** Preview buffer: match either orientation and prefer a supported size no larger than Full HD. */
@@ -179,10 +189,9 @@ object Selection {
         val sameRatio = sizes.filter { abs(it.ratio - output.ratio) < 0.035 || abs(1.0 / it.ratio - output.ratio) < 0.035 }
         val usable = sameRatio.filter { maxOf(it.w, it.h) <= maxLongSide && (maxFps[it] ?: 0) >= fps }
         val atLeastOutput = usable.filter { it.area >= output.area }
-        // Never silently fall back to a stream whose per-size frame-time capability is unknown
-        // or below the requested recording rate. The caller can then select the ordinary supported
-        // preview/MediaRecorder path rather than introduce frame drops into the GPU path.
-        return atLeastOutput.maxByOrNull { it.area } ?: usable.maxByOrNull { it.area }
+        // The GPU path is a downsampler, never an upscaler. If the camera cannot supply a source
+        // at least as large as the encoded output, use the direct Camera2 -> MediaRecorder path.
+        return atLeastOutput.maxByOrNull { it.area }
     }
 
     /** Zoom pill entries: the ultra-wide minimum when the camera has one, then 1x, 2x, 3x, 5x, 10x within range. */
@@ -210,8 +219,13 @@ object Selection {
         else -> options.filter { it <= 30 }.maxOrNull() ?: options.firstOrNull() ?: 30
     }
 
-    /** AE range for a requested frame rate: the tightest range containing it (highest lower bound, then lowest upper). */
+    /**
+     * Prefer a fixed-rate AE range when the HAL advertises one. A broad 15-30 range can let AE
+     * reduce sensor cadence in low light while MediaRecorder is configured for nominal 30 fps.
+     */
     fun targetRange(fps: Int, ranges: List<Pair<Int, Int>>): Pair<Int, Int> {
+        val fixed = ranges.firstOrNull { it.first == fps && it.second == fps }
+        if (fixed != null) return fixed
         val ordered = ranges.sortedWith(compareByDescending<Pair<Int, Int>> { it.first }.thenBy { it.second })
         return ordered.firstOrNull { it.first <= fps && fps <= it.second }
             ?: ordered.filter { it.second <= fps }.maxByOrNull { it.second }
@@ -221,12 +235,10 @@ object Selection {
             ?: Pair(fps, fps)
     }
 
-    /**
-     * Encoder bitrate: 0.30 bits per pixel per frame, between 15 and 100 Mbps, to retain detail at 2K/4K.
-     */
+    /** Resolution/FPS-aware bitrate: avoids an excessive 15 Mbps floor on 720p while retaining 4K headroom. */
     fun bitrate(d: Dim, fps: Int): Int {
         val bits = d.area * fps * 0.30
-        return bits.toLong().coerceIn(15_000_000L, 100_000_000L).toInt()
+        return bits.toLong().coerceIn(4_000_000L, 80_000_000L).toInt()
     }
 
     /** First preferred value the sensor reports, or null if none of them is available. */

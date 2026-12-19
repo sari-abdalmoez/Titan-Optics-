@@ -19,6 +19,7 @@ interface VideoGpuSink {
         surface: Surface,
         w: Int,
         h: Int,
+        fps: Int,
         orientationHint: Int,
         frontCamera: Boolean,
         onFailure: (String) -> Unit

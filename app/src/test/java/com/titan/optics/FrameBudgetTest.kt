@@ -35,6 +35,14 @@ class FrameBudgetTest {
     }
 
     @Test
+    fun targetBudgetTracksSixtyFpsInsteadOfKeepingTheThirtyFpsThreshold() {
+        val b = FrameBudget()
+        b.setTargetFps(60)
+        repeat(30) { b.onFrame(20f) }
+        assertEquals(0.5f, b.scale(), 0f)
+    }
+
+    @Test
     fun recoveryNeedsSixtyGoodFrames() {
         val b = FrameBudget()
         repeat(30) { b.onFrame(60f) }

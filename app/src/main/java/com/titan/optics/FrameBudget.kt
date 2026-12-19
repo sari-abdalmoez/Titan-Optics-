@@ -8,7 +8,8 @@ package com.titan.optics
  * long; recovery to a higher scale needs [RECOVER_FRAMES] good frames, so the strength does not oscillate.
  * Thermal levels follow PowerManager's status values: 0 none, 1 light, 2 moderate, 3 severe, 4 critical and above.
  */
-class FrameBudget(private val targetMs: Float = 1000f / 30f) {
+class FrameBudget(targetFps: Int = 30) {
+    private var targetMs: Float = 1000f / targetFps.coerceIn(1, 120)
     private val window = FloatArray(WINDOW)
     private var count = 0
     private var index = 0
@@ -31,7 +32,23 @@ class FrameBudget(private val targetMs: Float = 1000f / 30f) {
     }
 
     @Synchronized
+    fun setTargetFps(fps: Int) {
+        targetMs = 1000f / fps.coerceIn(1, 120)
+        count = 0
+        index = 0
+        window.fill(0f)
+        scale = minOf(scale, thermalScale())
+        goodFrames = 0
+    }
+
+    @Synchronized
     fun scale(): Float = scale
+
+    private fun thermalScale(): Float = when {
+        thermal >= 3 -> 0f
+        thermal == 2 -> 0.5f
+        else -> 1f
+    }
 
     private fun recompute() {
         val average = if (count == 0) 0f else window.take(count).average().toFloat()
@@ -40,11 +57,7 @@ class FrameBudget(private val targetMs: Float = 1000f / 30f) {
             average > targetMs * 1.15f -> 0.5f
             else -> 1f
         }
-        val thermalCap = when {
-            thermal >= 3 -> 0f
-            thermal == 2 -> 0.5f
-            else -> 1f
-        }
+        val thermalCap = thermalScale()
         val wanted = minOf(load, thermalCap)
         if (wanted < scale) {
             scale = wanted

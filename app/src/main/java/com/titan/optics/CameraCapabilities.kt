@@ -6,6 +6,7 @@ import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
 import android.os.Build
 import android.media.MediaRecorder
 import android.util.Size
@@ -72,7 +73,7 @@ object CameraCapabilities {
                     CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING
                 ),
                 tonemapModes = c.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0),
-                colorCorrectionModes = IntArray(0),
+                colorCorrectionModes = c.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_MODES) ?: IntArray(0),
                 isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
                 exposureRangeNs = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
                 photoSizes = map.getOutputSizes(ImageFormat.JPEG).toDims(),
@@ -94,7 +95,9 @@ object CameraCapabilities {
                 analysisSizes = runCatching { map.getOutputSizes(ImageFormat.YUV_420_888).toDims() }.getOrDefault(emptyList()),
                 previewMaxFps = previewMaxFps(map),
                 rawSizes = rawSizes,
-                rawSupported = rawSizes.isNotEmpty()
+                rawSupported = rawSizes.isNotEmpty(),
+                fpsRangeSessionParameterSupported = c.get(CameraCharacteristics.REQUEST_AVAILABLE_SESSION_KEYS)
+                    ?.contains(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE) == true
             )
         } catch (e: CameraAccessException) {
             null

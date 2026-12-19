@@ -3,7 +3,7 @@ package com.titan.optics.astro
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
-import android.hardware.camera2.DngCreator
+import android.media.DngCreator
 import android.media.Image
 import androidx.exifinterface.media.ExifInterface
 import android.os.Build
@@ -64,18 +64,15 @@ object AstroRawFrameWriter {
         val staticWhite = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)?.toFloat() ?: 65535f
         val dynamicWhite = if (Build.VERSION.SDK_INT >= 33) result.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)?.toFloat() else null
         val white = (dynamicWhite ?: staticWhite).coerceAtLeast(1f)
-        val dynamicBlack = if (Build.VERSION.SDK_INT >= 33)
-            result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL) else null
+        val dynamicBlack = if (Build.VERSION.SDK_INT >= 33) result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL) else null
         val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
-        // Dynamic black levels are supplied as a four-channel FloatArray.
-        // Preserve the individual Bayer channel levels; never average them.
-        val dynamicBlackLevels = dynamicBlack
-            ?.takeIf { levels ->
-                levels.size >= 4 && (0..3).all { levels[it].isFinite() }
+        val black = FloatArray(4) { i ->
+            when {
+                dynamicBlack != null && dynamicBlack.size >= 4 -> dynamicBlack[i]
+                pattern != null -> pattern.getOffsetForIndex(i and 1, i shr 1).toFloat()
+                dynamicBlack != null && dynamicBlack.isNotEmpty() -> dynamicBlack.average().toFloat()
+                else -> 0f
             }
-            ?.copyOf(4)
-        val black = dynamicBlackLevels ?: FloatArray(4) { i ->
-            pattern?.getOffsetForIndex(i and 1, i shr 1)?.toFloat() ?: 0f
         }
         val outRow = ByteBuffer.allocate(image.width * 4).order(ByteOrder.LITTLE_ENDIAN)
         val values = FloatArray(image.width)

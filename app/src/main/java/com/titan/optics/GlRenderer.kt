@@ -91,6 +91,16 @@ class GlRenderer(
     private var cameraSt: SurfaceTexture? = null
     private var cameraSurface: Surface? = null
     private var cameraTexture = 0
+    private var lastCameraTimestampNs = 0L
+    private var encoderTargetFps = 30
+    private var encoderFirstTimestampNs = 0L
+    private var encoderLastTimestampNs = 0L
+    private var encoderMaxGapNs = 0L
+    private var encoderFrameCount = 0L
+    private var encoderLastReportNs = 0L
+    // Shader locations are immutable after link. Cache them instead of querying the driver on every frame.
+    private val uniformLocations = HashMap<Pair<Int, String>, Int>()
+    private val attributeLocations = HashMap<Pair<Int, String>, Int>()
     private var baseTexture = 0
     private var baseFbo = 0
     private var progBase = 0
@@ -154,6 +164,8 @@ class GlRenderer(
                     if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, eglContext)
                     EGL14.eglTerminate(display)
                 }
+                uniformLocations.clear()
+                attributeLocations.clear()
             } catch (e: RuntimeException) {
                 // Releasing must not throw on the GL thread.
             } finally {
@@ -169,16 +181,26 @@ class GlRenderer(
             val version = IntArray(2)
             check(EGL14.eglInitialize(display, version, 0, version, 1)) { "eglInitialize failed" }
 
-            val attribs = intArrayOf(
-                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
-                EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8,
-                EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
-                EGL14.EGL_NONE
-            )
+            // EGL_RECORDABLE_ANDROID marks configs whose surfaces a MediaCodec input Surface can be bound to.
+            // Some drivers only guarantee encoder output with it; if none exposes it, fall back to the plain config.
+            fun attribsFor(recordable: Boolean): IntArray {
+                val base = mutableListOf(
+                    EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                    EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                    EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8,
+                    EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8
+                )
+                if (recordable) { base += EGL_RECORDABLE_ANDROID; base += 1 }
+                base += EGL14.EGL_NONE
+                return base.toIntArray()
+            }
             val configs = arrayOfNulls<EGLConfig>(1)
             val count = IntArray(1)
-            check(EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, count, 0) && count[0] > 0) {
+            val recordableOk = EGL14.eglChooseConfig(display, attribsFor(true), 0, configs, 0, 1, count, 0) && count[0] > 0
+            if (!recordableOk) {
+                Log.w("TitanGl", "No EGL_RECORDABLE_ANDROID config; using the plain window config")
+            }
+            check(recordableOk || (EGL14.eglChooseConfig(display, attribsFor(false), 0, configs, 0, 1, count, 0) && count[0] > 0)) {
                 "no EGL config for OpenGL ES 2"
             }
             val config = requireNotNull(configs[0]) { "EGL config missing" }
@@ -193,6 +215,9 @@ class GlRenderer(
             eglSurface = EGL14.eglCreateWindowSurface(display, config, out, intArrayOf(EGL14.EGL_NONE), 0)
             check(eglSurface != EGL14.EGL_NO_SURFACE) { "eglCreateWindowSurface failed" }
             check(EGL14.eglMakeCurrent(display, eglSurface, eglSurface, eglContext)) { "eglMakeCurrent failed" }
+            // The camera, not the display, paces this thread. With the default interval of 1 every preview swap
+            // waits for the consumer/vsync, which delays the encoder draw that follows it and stalls the GL thread.
+            if (!EGL14.eglSwapInterval(display, 0)) Log.w("TitanGl", "eglSwapInterval(0) rejected; preview swaps may block")
 
             progBase = program(VERTEX, FRAGMENT_BASE)
             progMain = program(VERTEX, FRAGMENT_MAIN)
@@ -205,7 +230,9 @@ class GlRenderer(
 
             val st = SurfaceTexture(cameraTexture)
             st.setDefaultBufferSize(bufW, bufH)
-            st.setOnFrameAvailableListener({ handler.post { drawFrame() } }, handler)
+            // The callback already runs on the GL Handler. Posting again queued stale frames behind
+            // expensive draws and could make preview latency grow while recording.
+            st.setOnFrameAvailableListener({ drawFrame() }, handler)
             cameraSt = st
             cameraSurface = Surface(st)
 
@@ -266,28 +293,41 @@ class GlRenderer(
         try {
             val st = cameraSt ?: return
             st.updateTexImage()
+            val frameTimestampNs = st.timestamp
+            // SurfaceTexture may deliver several callbacks for buffers already superseded by updateTexImage().
+            // Never encode the same camera frame twice with repeated presentation timestamps.
+            if (frameTimestampNs > 0L && frameTimestampNs <= lastCameraTimestampNs) return
+            if (frameTimestampNs > 0L) lastCameraTimestampNs = frameTimestampNs
             st.getTransformMatrix(stMatrix)
-            // Pass 1: base layer (average brightness, 64x48), in the frame's own texture coordinates.
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, baseFbo)
-            GLES20.glViewport(0, 0, BASE_W, BASE_H)
-            GLES20.glUseProgram(progBase)
-            bindQuad(progBase)
-            bindCamera(progBase)
-            GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(progBase, "uDisplay"), 1, false, identity, 0)
-            GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(progBase, "uSt"), 1, false, stMatrix, 0)
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-            if (smartLevel != SmartLighting.OFF) readBaseAndAnalyse()
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            // Smart Lighting is disabled by default. Avoid the extra FBO draw/readback entirely when inactive.
+            if (smartLevel != SmartLighting.OFF) {
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, baseFbo)
+                GLES20.glViewport(0, 0, BASE_W, BASE_H)
+                GLES20.glUseProgram(progBase)
+                bindQuad(progBase)
+                bindCamera(progBase)
+                GLES20.glUniformMatrix4fv(uniformLocation(progBase, "uDisplay"), 1, false, identity, 0)
+                GLES20.glUniformMatrix4fv(uniformLocation(progBase, "uSt"), 1, false, stMatrix, 0)
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                // glReadPixels stalls the pipeline until the GPU finishes. The histogram target changes slowly,
+                // so it is refreshed every few frames; the base layer itself is still drawn for every frame.
+                if ((framesDrawn % ANALYSIS_EVERY_N_FRAMES).toInt() == 0) readBaseAndAnalyse()
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            }
 
             // Pass 2: the frame on screen. The encoder, if attached, gets the same frame afterwards.
             GLES20.glViewport(0, 0, viewW, viewH)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             drawMainPass(GlMath.displayMatrix(bufW, bufH, viewW, viewH, rotation, mirror))
-            EGL14.eglSwapBuffers(this.display, eglSurface)
+            val swapStart = System.nanoTime()
+            check(EGL14.eglSwapBuffers(this.display, eglSurface)) { "preview eglSwapBuffers failed" }
+            val swapNs = System.nanoTime() - swapStart
             framesDrawn++
-            drawEncoderFrame(st)
-            budget.onFrame((System.nanoTime() - frameStart) / 1_000_000f)
+            drawEncoderFrame(frameTimestampNs)
+            // The budget must see GPU work only. Time spent blocked in the preview swap is waiting, not load;
+            // counting it made the budget cut denoise/sharpen strength although the GPU had spare time.
+            budget.onFrame(((System.nanoTime() - frameStart) - swapNs) / 1_000_000f)
         } catch (e: Exception) {
             fail(e.message ?: e.javaClass.simpleName)
         }
@@ -319,21 +359,21 @@ class GlRenderer(
         bindCamera(progMain)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, baseTexture)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(progMain, "uBase"), 1)
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(progMain, "uDisplay"), 1, false, matrix, 0)
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(progMain, "uSt"), 1, false, stMatrix, 0)
+        GLES20.glUniform1i(uniformLocation(progMain, "uBase"), 1)
+        GLES20.glUniformMatrix4fv(uniformLocation(progMain, "uDisplay"), 1, false, matrix, 0)
+        GLES20.glUniformMatrix4fv(uniformLocation(progMain, "uSt"), 1, false, stMatrix, 0)
         val tone = if (smartLevel == SmartLighting.OFF) ToneParams(0f, 0f, 1f, 0f) else adaptiveTone
-        GLES20.glUniform4f(GLES20.glGetUniformLocation(progMain, "uTone"), tone.lift, tone.highlight, tone.knee, tone.strength)
+        GLES20.glUniform4f(uniformLocation(progMain, "uTone"), tone.lift, tone.highlight, tone.knee, tone.strength)
         val g = grade
-        GLES20.glUniform2f(GLES20.glGetUniformLocation(progMain, "uContrastLift"), g.contrast, g.lift)
-        GLES20.glUniform3f(GLES20.glGetUniformLocation(progMain, "uLook"), g.look[0], g.look[1], g.look[2])
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uFilterOn"), if (g.filterActive) 1f else 0f)
+        GLES20.glUniform2f(uniformLocation(progMain, "uContrastLift"), g.contrast, g.lift)
+        GLES20.glUniform3f(uniformLocation(progMain, "uLook"), g.look[0], g.look[1], g.look[2])
+        GLES20.glUniform1f(uniformLocation(progMain, "uFilterOn"), if (g.filterActive) 1f else 0f)
         val scale = budget.scale()
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uSharp"), sharpenAmount * scale)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uDenoise"), spatialDenoise * scale)
-        GLES20.glUniform2f(GLES20.glGetUniformLocation(progMain, "uTexel"), 1f / maxOf(bufW, 1), 1f / maxOf(bufH, 1))
-        GLES20.glUniform4f(GLES20.glGetUniformLocation(progMain, "uFaceRect"), faceLeft, faceTop, faceRight, faceBottom)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uFaceOn"), if (faceEnabled) 1f else 0f)
+        GLES20.glUniform1f(uniformLocation(progMain, "uSharp"), sharpenAmount * scale)
+        GLES20.glUniform1f(uniformLocation(progMain, "uDenoise"), spatialDenoise * scale)
+        GLES20.glUniform2f(uniformLocation(progMain, "uTexel"), 1f / maxOf(bufW, 1), 1f / maxOf(bufH, 1))
+        GLES20.glUniform4f(uniformLocation(progMain, "uFaceRect"), faceLeft, faceTop, faceRight, faceBottom)
+        GLES20.glUniform1f(uniformLocation(progMain, "uFaceOn"), if (faceEnabled) 1f else 0f)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
     }
 
@@ -342,7 +382,7 @@ class GlRenderer(
      * video's timing follows the camera. A failure is reported once; the preview keeps running and the engine discards
      * the recording. Nothing is silently replaced by another path.
      */
-    private fun drawEncoderFrame(st: SurfaceTexture) {
+    private fun drawEncoderFrame(frameTimestampNs: Long) {
         val enc = encoderSurface
         if (enc == EGL14.EGL_NO_SURFACE || encoderBroken) return
         try {
@@ -351,8 +391,9 @@ class GlRenderer(
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             drawMainPass(GlMath.encoderMatrix(bufW, bufH, encW, encH, encHint, encFront))
-            check(EGLExt.eglPresentationTimeANDROID(display, enc, st.timestamp)) { "presentation time not accepted" }
+            check(EGLExt.eglPresentationTimeANDROID(display, enc, frameTimestampNs)) { "presentation time not accepted" }
             check(EGL14.eglSwapBuffers(display, enc)) { "eglSwapBuffers(encoder) failed" }
+            reportEncoderCadence(frameTimestampNs)
         } catch (e: Exception) {
             failEncoder(e.message ?: e.javaClass.simpleName)
         } finally {
@@ -360,10 +401,38 @@ class GlRenderer(
         }
     }
 
+    /** Measures frames successfully submitted to the encoder, separately from Camera2 sensor cadence. */
+    private fun reportEncoderCadence(timestampNs: Long) {
+        if (timestampNs <= 0L) return
+        val previous = encoderLastTimestampNs
+        if (previous > 0L && timestampNs <= previous) return
+        if (encoderFirstTimestampNs == 0L) encoderFirstTimestampNs = timestampNs
+        if (previous > 0L) encoderMaxGapNs = maxOf(encoderMaxGapNs, timestampNs - previous)
+        encoderLastTimestampNs = timestampNs
+        encoderFrameCount++
+        val now = System.nanoTime()
+        if (now - encoderLastReportNs >= 3_000_000_000L && encoderFrameCount > 2L) {
+            val span = encoderLastTimestampNs - encoderFirstTimestampNs
+            val fps = if (span > 0L) (encoderFrameCount - 1L) * 1_000_000_000.0 / span else 0.0
+            val gapMs = encoderMaxGapNs / 1_000_000.0
+            val message = String.format(
+                java.util.Locale.US,
+                "GL encoder cadence target=%dfps submitted=%.1ffps frames=%d maxGap=%.1fms",
+                encoderTargetFps, fps, encoderFrameCount, gapMs
+            )
+            if (fps < encoderTargetFps * 0.90 || gapMs > 2_000.0 / encoderTargetFps) {
+                Log.w(PREVIEW_TAG, message)
+            } else {
+                Log.i(PREVIEW_TAG, message)
+            }
+            encoderLastReportNs = now
+        }
+    }
+
     private fun failEncoder(reason: String) {
         if (encoderBroken) return
         encoderBroken = true
-        Log.w(GL_PREVIEW_TAG, "GPU encoder failed: $reason")
+        Log.w(PREVIEW_TAG, "GPU encoder failed: $reason")
         encFailure?.invoke(reason)
     }
 
@@ -376,7 +445,7 @@ class GlRenderer(
             try {
                 result = block()
             } catch (e: Exception) {
-                Log.w(GL_PREVIEW_TAG, "GL task failed: ${e.message}")
+                Log.w(PREVIEW_TAG, "GL task failed: ${e.message}")
                 result = false
             } finally {
                 done.countDown()
@@ -396,6 +465,7 @@ class GlRenderer(
         surface: Surface,
         w: Int,
         h: Int,
+        fps: Int,
         orientationHint: Int,
         frontCamera: Boolean,
         onFailure: (String) -> Unit
@@ -406,6 +476,13 @@ class GlRenderer(
         encoderSurface = created
         encW = w
         encH = h
+        budget.setTargetFps(fps)
+        encoderTargetFps = fps.coerceIn(1, 120)
+        encoderFirstTimestampNs = 0L
+        encoderLastTimestampNs = 0L
+        encoderMaxGapNs = 0L
+        encoderFrameCount = 0L
+        encoderLastReportNs = System.nanoTime()
         encHint = orientationHint
         encFront = frontCamera
         encFailure = onFailure
@@ -422,13 +499,20 @@ class GlRenderer(
             }
             encFailure = null
             encoderBroken = false
+            budget.setTargetFps(30)
+            encoderTargetFps = 30
+            encoderFirstTimestampNs = 0L
+            encoderLastTimestampNs = 0L
+            encoderMaxGapNs = 0L
+            encoderFrameCount = 0L
+            encoderLastReportNs = 0L
             true
         }
     }
 
     private fun bindQuad(prog: Int) {
-        val aPos = GLES20.glGetAttribLocation(prog, "aPos")
-        val aTex = GLES20.glGetAttribLocation(prog, "aTex")
+        val aPos = attributeLocation(prog, "aPos")
+        val aTex = attributeLocation(prog, "aTex")
         quad.position(0)
         GLES20.glEnableVertexAttribArray(aPos)
         GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 16, quad)
@@ -441,8 +525,14 @@ class GlRenderer(
     private fun bindCamera(prog: Int) {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexture)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uCam"), 0)
+        GLES20.glUniform1i(uniformLocation(prog, "uCam"), 0)
     }
+
+    private fun uniformLocation(program: Int, name: String): Int =
+        uniformLocations.getOrPut(program to name) { GLES20.glGetUniformLocation(program, name) }
+
+    private fun attributeLocation(program: Int, name: String): Int =
+        attributeLocations.getOrPut(program to name) { GLES20.glGetAttribLocation(program, name) }
 
     private fun fail(message: String) {
         if (reported) return
@@ -475,6 +565,10 @@ class GlRenderer(
     }
 
     private companion object {
+        /** EGL_RECORDABLE_ANDROID from EGL_ANDROID_recordable (not exposed as a constant by EGL14). */
+        const val EGL_RECORDABLE_ANDROID = 0x3142
+        /** The luminance histogram readback (a GPU sync point) runs on one frame in this many. */
+        const val ANALYSIS_EVERY_N_FRAMES = 4L
         const val BASE_W = 64
         const val BASE_H = 48
 
@@ -537,32 +631,35 @@ class GlRenderer(
             void main() {
                 // Spatial-only pass: every sample comes from the current frame.
                 vec3 cur = texture2D(uCam, vTex).rgb;
-                vec3 right = texture2D(uCam, vTex + vec2(uTexel.x, 0.0)).rgb;
-                vec3 left  = texture2D(uCam, vTex - vec2(uTexel.x, 0.0)).rgb;
-                vec3 up    = texture2D(uCam, vTex + vec2(0.0, uTexel.y)).rgb;
-                vec3 down  = texture2D(uCam, vTex - vec2(0.0, uTexel.y)).rgb;
                 vec3 lw = vec3(0.2126, 0.7152, 0.0722);
                 float lc = dot(cur, lw);
-                float lr = dot(right, lw), ll = dot(left, lw);
-                float lu = dot(up, lw), ld = dot(down, lw);
-                vec3 cc = cur - vec3(lc);
-                vec3 cr = right - vec3(lr), cl = left - vec3(ll);
-                vec3 cu = up - vec3(lu), cd = down - vec3(ld);
-                float wr = exp(-abs(lr-lc)*20.0 - length(cr-cc)*11.0);
-                float wl2 = exp(-abs(ll-lc)*20.0 - length(cl-cc)*11.0);
-                float wu = exp(-abs(lu-lc)*20.0 - length(cu-cc)*11.0);
-                float wd = exp(-abs(ld-lc)*20.0 - length(cd-cc)*11.0);
-                float wsum = 1.0 + wr + wl2 + wu + wd;
-                vec3 chromaAvg = (cc + cr*wr + cl*wl2 + cu*wu + cd*wd) / wsum;
-                float lumaAvg = (lc + lr*wr + ll*wl2 + lu*wu + ld*wd) / wsum;
-                float grad = abs(lr-ll) + abs(lu-ld);
-                float flat = 1.0 - smoothstep(0.022, 0.10, grad);
-                // Denoise chroma only. Preserve centre-pixel luminance to avoid texture loss and colored edge bleed.
-                float chromaMix = clamp(uDenoise * flat, 0.0, 0.28);
-                vec3 c = vec3(lc) + mix(cc, chromaAvg, chromaMix);
-                // Luma-only micro-detail is deliberately capped to avoid artificial halos.
-                float detailY = clamp(lc - lumaAvg, -0.012, 0.012);
-                c += vec3(detailY * uSharp * smoothstep(0.035, 0.12, grad));
+                vec3 c = cur;
+                // Four extra full-resolution texture reads plus exponentials are expensive on mobile GPUs.
+                // Skip that entire spatial pass when the adaptive frame/thermal budget has disabled it.
+                if (uDenoise > 0.001 || uSharp > 0.001) {
+                    vec3 right = texture2D(uCam, vTex + vec2(uTexel.x, 0.0)).rgb;
+                    vec3 left  = texture2D(uCam, vTex - vec2(uTexel.x, 0.0)).rgb;
+                    vec3 up    = texture2D(uCam, vTex + vec2(0.0, uTexel.y)).rgb;
+                    vec3 down  = texture2D(uCam, vTex - vec2(0.0, uTexel.y)).rgb;
+                    float lr = dot(right, lw), ll = dot(left, lw);
+                    float lu = dot(up, lw), ld = dot(down, lw);
+                    vec3 cc = cur - vec3(lc);
+                    vec3 cr = right - vec3(lr), cl = left - vec3(ll);
+                    vec3 cu = up - vec3(lu), cd = down - vec3(ld);
+                    float wr = exp(-abs(lr-lc)*20.0 - length(cr-cc)*11.0);
+                    float wl2 = exp(-abs(ll-lc)*20.0 - length(cl-cc)*11.0);
+                    float wu = exp(-abs(lu-lc)*20.0 - length(cu-cc)*11.0);
+                    float wd = exp(-abs(ld-lc)*20.0 - length(cd-cc)*11.0);
+                    float wsum = 1.0 + wr + wl2 + wu + wd;
+                    vec3 chromaAvg = (cc + cr*wr + cl*wl2 + cu*wu + cd*wd) / wsum;
+                    float lumaAvg = (lc + lr*wr + ll*wl2 + lu*wu + ld*wd) / wsum;
+                    float grad = abs(lr-ll) + abs(lu-ld);
+                    float flat = 1.0 - smoothstep(0.022, 0.10, grad);
+                    float chromaMix = clamp(uDenoise * flat, 0.0, 0.28);
+                    c = vec3(lc) + mix(cc, chromaAvg, chromaMix);
+                    float detailY = clamp(lc - lumaAvg, -0.012, 0.012);
+                    c += vec3(detailY * uSharp * smoothstep(0.035, 0.12, grad));
+                }
 
                 // Camera2 face metadata guides a neutral luminance-only shadow lift; no red/pink tint is added.
                 float fx = smoothstep(uFaceRect.x - 0.035, uFaceRect.x + 0.010, vRaw.x) *
@@ -574,10 +671,13 @@ class GlRenderer(
                 float faceY = dot(c, lw);
                 float liftedY = mix(faceY, sqrt(max(faceY, 0.0)), 0.14 * faceShadow);
                 c *= clamp(liftedY / max(faceY, 0.025), 1.0, 1.38);
-                float b = max(texture2D(uBase, vTex).r, 0.02);
-                float g = clamp(mapBase(b) / b, 0.55, 1.8);
-                g = pow(g, uTone.w);
-                c *= g;
+                float toneGain = 1.0;
+                if (uTone.w > 0.001) {
+                    float b = max(texture2D(uBase, vTex).r, 0.02);
+                    toneGain = clamp(mapBase(b) / b, 0.55, 1.8);
+                    toneGain = pow(toneGain, uTone.w);
+                }
+                c *= toneGain;
                 if (uFilterOn > 0.5) {
                     float y = dot(c, lw);
                     // Keep face color closer to the camera's neutral rendering; creative looks
@@ -604,5 +704,3 @@ class GlRenderer(
         """
     }
 }
-
-private const val GL_PREVIEW_TAG = "TitanGL"

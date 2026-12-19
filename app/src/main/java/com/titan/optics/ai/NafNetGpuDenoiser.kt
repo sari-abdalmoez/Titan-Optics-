@@ -180,21 +180,12 @@ object NafNetGpuDenoiser {
         if (power != null && power.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) return false
         val heap = Runtime.getRuntime().maxMemory()
         val cores = Runtime.getRuntime().availableProcessors()
-        val availableHeap = heap - Runtime.getRuntime().totalMemory() + Runtime.getRuntime().freeMemory()
-        // Galaxy A0x-class devices can expose 4GB physical RAM while Android assigns a smaller
-        // per-app heap. Do not reject them solely for having fewer than six logical CPUs or a
-        // 192MB-class heap; the actual inference is tiled and remains opt-in for dark stills.
-        if (activityManager.memoryClass < 192 || heap < 192L * 1024L * 1024L || cores < 4) return false
+        if (activityManager.memoryClass < 256 || heap < MID_HEAP_BYTES || cores < 6) return false
         val pixelCount = source.width.toLong() * source.height.toLong()
-        val maxPixels = when {
-            activityManager.memoryClass >= 384 && heap >= HIGH_HEAP_BYTES -> 4_000_000L
-            activityManager.memoryClass >= 256 && heap >= MID_HEAP_BYTES -> 1_500_000L
-            else -> 750_000L
-        }
-        // LiteRT GPU compilation is the largest transient allocation. Require real headroom,
-        // but use a lower safe threshold on entry-level devices instead of disabling NAFNet outright.
-        val requiredHeadroom = if (activityManager.memoryClass >= 256) 80L else 64L
-        return pixelCount in 1L..maxPixels && availableHeap > requiredHeadroom * 1024L * 1024L
+        val maxPixels = if (activityManager.memoryClass >= 384 && heap >= HIGH_HEAP_BYTES) 4_000_000L
+            else 1_500_000L
+        // Model compilation and two overlap buffers need extra headroom beyond the normal GL pipeline.
+        return pixelCount in 1L..maxPixels && heap - Runtime.getRuntime().totalMemory() + Runtime.getRuntime().freeMemory() > 96L * 1024L * 1024L
     }
 
     private fun getRuntime(context: Context): RuntimeState? {

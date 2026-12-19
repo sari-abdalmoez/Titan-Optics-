@@ -127,7 +127,9 @@ class CamInfo(
     val previewMaxFps: Map<Dim, Int> = emptyMap(),
     /** True only when Camera2 advertises RAW_SENSOR output capability and sizes. */
     val rawSizes: List<Dim> = emptyList(),
-    val rawSupported: Boolean = false
+    val rawSupported: Boolean = false,
+    /** True only when CONTROL_AE_TARGET_FPS_RANGE is advertised as a Camera2 session parameter. */
+    val fpsRangeSessionParameterSupported: Boolean = false
 ) {
     val isBack: Boolean get() = facing == CameraMetadata.LENS_FACING_BACK
     val isFront: Boolean get() = facing == CameraMetadata.LENS_FACING_FRONT

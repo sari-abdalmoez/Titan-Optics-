@@ -17,10 +17,13 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.camera2.params.TonemapCurve
 import android.media.Image
 import android.media.ImageReader
-import android.media.MediaMetadataRetriever
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Handler
@@ -30,10 +33,12 @@ import android.util.Log
 import android.util.Range
 import android.view.Surface
 import java.io.File
+import java.nio.ByteBuffer
 import com.titan.optics.astro.AstroRawFrameWriter
 import kotlin.math.abs
 import java.io.IOException
 import java.util.concurrent.Executors
+import java.util.concurrent.Executor
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.RejectedExecutionException
@@ -95,6 +100,23 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var cfg = CaptureSettings(photo = Dim(1, 1), video = Dim(1, 1))
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
+    /** Invalidates callbacks from sessions retired during pause/resume and rapid mode changes. */
+    private var sessionGeneration = 0L
+    /** Camera-advertised lower JPEG fallback used only when the HAL rejects the selected stream. */
+    private var sessionPhotoSize: Dim? = null
+    private var sessionPhotoFallbackAttempts = 0
+    /**
+     * Identifies the latest openCamera() request. StateCallbacks of older opens (for example the rear
+     * camera while the user already switched to the front camera) compare against it and are discarded.
+     */
+    private var openToken = 0L
+    /**
+     * Devices on which close() was called but whose onClosed() has not arrived yet. CameraDevice.close()
+     * is asynchronous: until onClosed() the HAL may still hold the camera and the preview Surface's
+     * producer connection, so a new open/session in that window can fail with CAMERA_IN_USE or
+     * "Camera session could not be configured".
+     */
+    private val closingDevices = HashSet<CameraDevice>()
     private var pendingSettings: CaptureSettings? = null
     private var settingsUpdateScheduled = false
     private var imageReader: ImageReader? = null
@@ -192,11 +214,59 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var lastFrameDurationNs: Long? = null
     private var lastNoiseMode: Int? = null
     private var lastEdgeMode: Int? = null
+    private var videoStatsTargetFps = 30
+    private var videoStatsFirstTimestampNs = 0L
+    private var videoStatsLastTimestampNs = 0L
+    private var videoStatsFrameCount = 0L
+    private var videoStatsMaxGapNs = 0L
+    private var videoStatsLastReportMs = 0L
+
+    private fun resetVideoFrameStats(targetFps: Int) {
+        videoStatsTargetFps = targetFps.coerceIn(1, 120)
+        videoStatsFirstTimestampNs = 0L
+        videoStatsLastTimestampNs = 0L
+        videoStatsFrameCount = 0L
+        videoStatsMaxGapNs = 0L
+        videoStatsLastReportMs = nowMs()
+    }
+
+    /** Measures real sensor cadence, not the nominal frame rate requested from MediaRecorder. */
+    private fun recordVideoFrameTimestamp(timestampNs: Long?) {
+        val timestamp = timestampNs ?: return
+        if (timestamp <= 0L) return
+        val previous = videoStatsLastTimestampNs
+        if (previous > 0L && timestamp <= previous) return
+        if (videoStatsFirstTimestampNs == 0L) videoStatsFirstTimestampNs = timestamp
+        if (previous > 0L) {
+            val gap = timestamp - previous
+            if (gap > videoStatsMaxGapNs) videoStatsMaxGapNs = gap
+        }
+        videoStatsLastTimestampNs = timestamp
+        videoStatsFrameCount++
+        val now = nowMs()
+        if (now - videoStatsLastReportMs >= 3_000L && videoStatsFrameCount >= 3L) {
+            val elapsed = videoStatsLastTimestampNs - videoStatsFirstTimestampNs
+            val actualFps = if (elapsed > 0L) (videoStatsFrameCount - 1L) * 1_000_000_000.0 / elapsed else 0.0
+            val expectedGap = 1_000_000_000.0 / videoStatsTargetFps
+            val slow = actualFps < videoStatsTargetFps * 0.90 || videoStatsMaxGapNs > expectedGap * 1.8
+            val message = String.format(
+                java.util.Locale.US,
+                "capture cadence target=%dfps actual=%.1ffps frames=%d maxGap=%.1fms iso=%s exposure=%.1fms frameDuration=%.1fms",
+                videoStatsTargetFps, actualFps, videoStatsFrameCount,
+                videoStatsMaxGapNs / 1_000_000.0, lastIso?.toString() ?: "?",
+                (lastExposureNs ?: 0L) / 1_000_000.0,
+                (lastFrameDurationNs ?: 0L) / 1_000_000.0
+            )
+            if (slow) Log.w("TitanVideoPerf", message) else Log.i("TitanVideoPerf", message)
+            videoStatsLastReportMs = now
+        }
+    }
 
     private fun recordCaptureStats(result: TotalCaptureResult) {
         lastIso = result.get(CaptureResult.SENSOR_SENSITIVITY)
         lastExposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
         lastFrameDurationNs = result.get(CaptureResult.SENSOR_FRAME_DURATION)
+        if (recording) recordVideoFrameTimestamp(result.get(CaptureResult.SENSOR_TIMESTAMP))
 
         // Verify the HAL's reported result, not just the requested EIS setting. Stabilization can
         // take several frames to initialize, so only warn after a short warm-up window.
@@ -243,6 +313,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             // Otherwise CameraDevice.onOpened may reject the new instance because device is still non-null.
             closeCamera()
             info = cam
+            sessionGeneration++
+            sessionPhotoSize = null
+            sessionPhotoFallbackAttempts = 0
             focusAnalysisUnavailable = false
             this.surface = surface
             cfg = clamp(cam, settings)
@@ -327,6 +400,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         cfg = clamp(cam, next)
         if (device == null) return@Runnable
         if (prev.mode != cfg.mode || prev.photo != cfg.photo) {
+            sessionPhotoSize = null
+            sessionPhotoFallbackAttempts = 0
             restartSession()
         } else {
             updateRepeating(cam)
@@ -336,6 +411,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     /** Stops recording (saving what exists) and closes the camera. */
     fun stop(onStopped: () -> Unit = {}) {
         bg.post {
+            openToken++ // a camera that finishes opening after this point is closed immediately
             if (hdrActive) abortHdr("HDR interrupted")
             if (astroCaptureActive) {
                 astroCaptureActive = false
@@ -368,46 +444,106 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             ev = s.ev.coerceIn(cam.evMin, cam.evMax)
         )
 
+    /** Closes a device and remembers it until its asynchronous onClosed() callback arrives. */
+    private fun closeDevice(camera: CameraDevice) {
+        closingDevices += camera
+        try {
+            camera.close()
+        } catch (e: RuntimeException) {
+            Log.w("TitanCameraLifecycle", "CameraDevice.close() threw; not waiting for onClosed", e)
+            closingDevices -= camera
+        }
+    }
+
+    private fun isTransientDeviceError(error: Int): Boolean =
+        error == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE ||
+            error == CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE ||
+            error == CameraDevice.StateCallback.ERROR_CAMERA_DEVICE ||
+            error == CameraDevice.StateCallback.ERROR_CAMERA_SERVICE
+
     @SuppressLint("MissingPermission")
-    private fun openCamera(id: String) {
+    private fun openCamera(id: String, attempt: Int = 0, token: Long = ++openToken, waitedMs: Long = 0L) {
+        if (token != openToken) return // superseded by a newer start() or by stop()
         if (app.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             listener.onCameraError("Camera permission is required")
             return
         }
+        if (closingDevices.isNotEmpty()) {
+            if (waitedMs < CLOSE_WAIT_MAX_MS) {
+                // Wait for the previous CameraDevice's onClosed() before touching the camera again.
+                bg.postDelayed({
+                    if (token == openToken && surface != null && device == null) {
+                        openCamera(id, attempt, token, waitedMs + CLOSE_POLL_MS)
+                    }
+                }, CLOSE_POLL_MS)
+                return
+            }
+            Log.w("TitanCameraLifecycle", "onClosed() not received within ${CLOSE_WAIT_MAX_MS}ms for " +
+                "${closingDevices.size} device(s); opening anyway")
+            closingDevices.clear()
+        } else if (waitedMs > 0) {
+            Log.i("TitanCameraLifecycle", "previous camera device closed after ${waitedMs}ms; opening camera $id")
+        }
+        fun retryLater(reason: String) {
+            val delayMs = 250L shl attempt
+            Log.w("TitanCameraLifecycle", "openCamera $reason; retry ${attempt + 1}/$MAX_OPEN_RETRIES in ${delayMs}ms")
+            bg.postDelayed({
+                if (token == openToken && surface != null && device == null) openCamera(id, attempt + 1, token)
+            }, delayMs)
+        }
         try {
             manager.openCamera(id, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
-                    // The UI may have stopped us while the device was opening.
-                    if (surface == null || device != null) {
-                        camera.close()
+                    // Reject openings that were superseded (stop(), another start(), front/rear switch).
+                    if (token != openToken || surface == null || device != null || info?.id != camera.id) {
+                        Log.i("TitanCameraLifecycle", "Closing stale camera ${camera.id} (token=$token current=$openToken)")
+                        closeDevice(camera)
                         return
                     }
                     device = camera
                     restartSession()
                 }
 
+                override fun onClosed(camera: CameraDevice) {
+                    closingDevices -= camera
+                    Log.i("TitanCameraLifecycle", "Camera ${camera.id} closed; pending closes=${closingDevices.size}")
+                }
+
                 override fun onDisconnected(camera: CameraDevice) {
-                    if (device === camera) {
-                        // Retire the session and ImageReader together. Leaving either alive can
-                        // strand a pending PHOTO request behind a closed CameraDevice.
-                        closeCamera()
-                    } else {
-                        camera.close()
-                    }
-                    listener.onCameraError("Camera was disconnected")
+                    val current = device === camera
+                    if (current) closeCamera() else closeDevice(camera)
+                    // A retired device must not surface an error for the camera that replaced it.
+                    if (current && token == openToken) listener.onCameraError("Camera was disconnected")
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
-                    if (device === camera) {
-                        closeCamera()
-                    } else {
-                        camera.close()
+                    // An error can arrive before onOpened (the open itself failed) or after it.
+                    val ours = token == openToken && (device === camera || device == null)
+                    if (device === camera) closeCamera() else closeDevice(camera)
+                    if (!ours) {
+                        Log.i("TitanCameraLifecycle", "Ignoring error $error from stale camera ${camera.id}")
+                        return
                     }
-                    listener.onCameraError("Camera error $error")
+                    Log.e("TitanCameraLifecycle", "CameraDevice.onError camera=${camera.id} error=$error attempt=$attempt")
+                    if (isTransientDeviceError(error) && attempt < MAX_OPEN_RETRIES && surface != null) {
+                        retryLater("onError=$error")
+                    } else {
+                        listener.onCameraError("Camera error $error")
+                    }
                 }
             }, bg)
         } catch (e: CameraAccessException) {
-            listener.onCameraError("Camera cannot be opened (reason ${e.reason})")
+            // Camera providers may release a previous foreground camera client asynchronously.
+            val retryable = e.reason == CameraAccessException.CAMERA_IN_USE ||
+                e.reason == CameraAccessException.MAX_CAMERAS_IN_USE ||
+                e.reason == CameraAccessException.CAMERA_ERROR
+            if (retryable && attempt < MAX_OPEN_RETRIES && surface != null && device == null) {
+                Log.w("TitanCameraLifecycle", "openCamera CameraAccessException reason=${e.reason}", e)
+                retryLater("reason=${e.reason}")
+            } else {
+                Log.e("TitanCameraLifecycle", "openCamera failed reason=${e.reason} attempts=$attempt", e)
+                listener.onCameraError("Camera cannot be opened (reason ${e.reason})")
+            }
         } catch (e: SecurityException) {
             listener.onCameraError("Camera permission is required")
         }
@@ -436,6 +572,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             return
         }
         closeSession()
+        val generation = ++sessionGeneration
         if (!astroCaptureActive) {
             astroReader?.close()
             astroReader = null
@@ -467,11 +604,11 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
         val template = currentTemplate()
         try {
-            cam.createCaptureSession(outputs, object : CameraCaptureSession.StateCallback() {
+            val sessionCallback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
-                    if (device !== cam) {
+                    if (device !== cam || generation != sessionGeneration || surface !== preview) {
+                        Log.i("TitanCameraLifecycle", "Ignoring stale configured session generation=$generation current=$sessionGeneration")
                         s.close()
-                        onFailure?.invoke()
                         return
                     }
                     session = s
@@ -495,6 +632,13 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
                     s.close()
+                    if (generation != sessionGeneration || device !== cam) {
+                        Log.i("TitanCameraLifecycle", "Ignoring stale configure failure generation=$generation current=$sessionGeneration")
+                        return
+                    }
+                    Log.e("TitanCameraSession", "Configure failed camera=${inf.id} mode=${cfg.mode} outputs=${outputs.size} " +
+                        "photo=${sessionPhotoSize ?: cfg.photo} focus=${focusAnalysisReader != null} " +
+                        "recording=$recording gpu=$gpuRecording astro=$astroCaptureActive")
                     if (focusAnalysisReader != null && allowFocusAnalysisFallback) {
                         Log.w("TitanFocus", "Camera rejected the optional YUV analysis output; retrying without F analysis")
                         focusAnalysisUnavailable = true
@@ -502,11 +646,58 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                         restartSession(after, onFailure, allowFocusAnalysisFallback = false)
                         return
                     }
+                    // Retry with smaller camera-advertised JPEG streams before failing the whole preview.
+                    if (!recording && !astroCaptureActive && cfg.mode != Mode.VIDEO && sessionPhotoFallbackAttempts < 3) {
+                        val current = sessionPhotoSize ?: cfg.photo
+                        val next = inf.photoSizes
+                            .filter { it.area < current.area && kotlin.math.abs(it.ratio - current.ratio) < 0.08 }
+                            .sortedByDescending { it.area }
+                            .firstOrNull()
+                        if (next != null) {
+                            sessionPhotoFallbackAttempts++
+                            sessionPhotoSize = next
+                            Log.w("TitanCameraSession", "Retrying photo session at ${next.w}x${next.h} " +
+                                "fallback=${sessionPhotoFallbackAttempts}")
+                            restartSession(after, onFailure, allowFocusAnalysisFallback = false)
+                            return
+                        }
+                    }
                     if (onFailure == null) listener.onCameraError("Camera session could not be configured")
                     onFailure?.invoke()
                 }
-            }, bg)
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                val sessionConfig = SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    outputs.map { OutputConfiguration(it) },
+                    Executor { command -> bg.post(command); Unit },
+                    sessionCallback
+                )
+                // Supplying the target FPS as a session parameter lets the HAL choose a compatible
+                // stream combination before configuration. The repeating request still applies it.
+                if ((cfg.mode == Mode.VIDEO || recording) && inf.fpsRanges.isNotEmpty() &&
+                    inf.fpsRangeSessionParameterSupported
+                ) {
+                    val targetFps = activeVideoAttempt?.fps ?: cfg.fps
+                    val fpsRange = requestedVideoFpsRange(inf, targetFps)
+                    runCatching {
+                        val parameters = cam.createCaptureRequest(template)
+                        parameters.set(
+                            CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                            Range(fpsRange.first, fpsRange.second)
+                        )
+                        sessionConfig.setSessionParameters(parameters.build())
+                    }.onFailure {
+                        // Session parameters are an optimization, not a reason to lose the preview.
+                        Log.w("TitanVideo", "HAL rejected FPS session parameter; applying it in the repeating request", it)
+                    }
+                }
+                cam.createCaptureSession(sessionConfig)
+            } else {
+                cam.createCaptureSession(outputs, sessionCallback, bg)
+            }
         } catch (e: CameraAccessException) {
+            Log.e("TitanCameraSession", "createCaptureSession reason=${e.reason} outputs=${outputs.size} mode=${cfg.mode}", e)
             if (focusAnalysisReader != null && allowFocusAnalysisFallback) {
                 Log.w("TitanFocus", "YUV analysis session failed; retrying normal camera session", e)
                 focusAnalysisUnavailable = true
@@ -514,15 +705,40 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 restartSession(after, onFailure, allowFocusAnalysisFallback = false)
                 return
             }
+            if (!recording && !astroCaptureActive && cfg.mode != Mode.VIDEO && sessionPhotoFallbackAttempts < 3) {
+                val current = sessionPhotoSize ?: cfg.photo
+                val next = inf.photoSizes.filter { it.area < current.area && kotlin.math.abs(it.ratio - current.ratio) < 0.08 }
+                    .sortedByDescending { it.area }.firstOrNull()
+                if (next != null) {
+                    sessionPhotoFallbackAttempts++
+                    sessionPhotoSize = next
+                    Log.w("TitanCameraSession", "Retrying photo stream after CameraAccessException at ${next.w}x${next.h}")
+                    restartSession(after, onFailure, allowFocusAnalysisFallback = false)
+                    return
+                }
+            }
             if (onFailure == null) listener.onCameraError("Camera session error (reason ${e.reason})")
             onFailure?.invoke()
         } catch (e: IllegalArgumentException) {
+            Log.e("TitanCameraSession", "createCaptureSession rejected outputs=${outputs.size} mode=${cfg.mode}", e)
             if (focusAnalysisReader != null && allowFocusAnalysisFallback) {
                 Log.w("TitanFocus", "YUV analysis output was rejected; retrying without it", e)
                 focusAnalysisUnavailable = true
                 closeFocusAnalysisReader()
                 restartSession(after, onFailure, allowFocusAnalysisFallback = false)
                 return
+            }
+            if (!recording && !astroCaptureActive && cfg.mode != Mode.VIDEO && sessionPhotoFallbackAttempts < 3) {
+                val current = sessionPhotoSize ?: cfg.photo
+                val next = inf.photoSizes.filter { it.area < current.area && kotlin.math.abs(it.ratio - current.ratio) < 0.08 }
+                    .sortedByDescending { it.area }.firstOrNull()
+                if (next != null) {
+                    sessionPhotoFallbackAttempts++
+                    sessionPhotoSize = next
+                    Log.w("TitanCameraSession", "Retrying rejected photo output at ${next.w}x${next.h}")
+                    restartSession(after, onFailure, allowFocusAnalysisFallback = false)
+                    return
+                }
             }
             if (onFailure == null) listener.onCameraError("Camera session configuration is not supported")
             onFailure?.invoke()
@@ -536,16 +752,13 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             // Already closed.
         }
         session = null
+        sessionGeneration++
     }
 
     private fun closeCamera() {
         if (hdrActive) abortHdr("HDR was interrupted because the camera closed")
         closeSession()
-        try {
-            device?.close()
-        } catch (e: IllegalStateException) {
-            // Already closed.
-        }
+        device?.let { closeDevice(it) }
         device = null
         imageReader?.close()
         imageReader = null
@@ -742,6 +955,20 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         if (targetChanged || previousApplied == null) triggerAf(inf)
     }
 
+    /** FPS cap for the outputs that are actually attached to this Camera2 session. */
+    private fun cameraSessionFpsCeiling(inf: CamInfo, videoSize: Dim, requestedFps: Int): Int {
+        val previewCeiling = idleInputSize?.let { inf.previewMaxFps[it] ?: 30 } ?: requestedFps
+        if (!recording || gpuRecording) return previewCeiling
+        val recorderCeiling = inf.videoMaxFps[videoSize] ?: requestedFps
+        return Selection.concurrentMaxFps(previewCeiling, recorderCeiling).coerceAtLeast(1)
+    }
+
+    private fun requestedVideoFpsRange(inf: CamInfo, requestedFps: Int): Pair<Int, Int> {
+        val size = activeVideoAttempt?.size ?: cfg.video
+        val ceiling = cameraSessionFpsCeiling(inf, size, requestedFps)
+        return Selection.targetRange(minOf(requestedFps, ceiling), inf.fpsRanges)
+    }
+
     private fun currentTemplate(): Int =
         if (recording) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
 
@@ -866,11 +1093,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             if (inf.maxAeRegions > 0) set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
         }
 
-        if (videoish) {
+        if (videoish && inf.fpsRanges.isNotEmpty()) {
             val requestedFps = if (recording) activeVideoAttempt?.fps ?: cfg.fps else cfg.fps
-            val size = if (recording) activeVideoAttempt?.size ?: cfg.video else cfg.video
-            val cameraLimit = inf.videoMaxFps[size] ?: requestedFps
-            val range = Selection.targetRange(minOf(requestedFps, cameraLimit), inf.fpsRanges)
+            val range = requestedVideoFpsRange(inf, requestedFps)
             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(range.first, range.second))
         }
     }
@@ -1040,7 +1265,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
     /** JPEG reader sized for the current photo option. Re-created only when the size changes. */
     private fun ensureReader(): ImageReader {
-        val size = cfg.photo
+        val size = sessionPhotoSize ?: cfg.photo
         val existing = imageReader
         if (existing != null && readerSize == size) return existing
         existing?.close()
@@ -1286,10 +1511,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         val raw = astroReader ?: return abortAstroCapture("RAW reader unavailable")
         val isoRange = inf.isoRange ?: return abortAstroCapture("Manual ISO is unavailable")
         val expRange = inf.exposureRangeNs ?: return abortAstroCapture("Manual shutter is unavailable")
-        // A moderate fixed exposure avoids clipping bright stars while collecting enough signal
-        // for the multi-frame stack. Clamp to the exact sensor limits; never request unsupported values.
-        val exposure = 1_500_000_000L.coerceIn(expRange.lower, expRange.upper)
-        val iso = 800.coerceIn(isoRange.lower, isoRange.upper)
+        val exposure = 1_000_000_000L.coerceIn(expRange.lower, expRange.upper)
+        val iso = 1200.coerceIn(isoRange.lower, isoRange.upper)
         try {
             astroPendingResult = null
             astroPendingImage?.close(); astroPendingImage = null
@@ -1328,6 +1551,11 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private val astroCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
             if (!astroCaptureActive || (request.tag as? Int) != astroCaptureIndex) return
+            // Evidence for focus stability across the burst: every frame is requested with the same fixed
+            // focus distance; the value the lens reports back is logged so a device log can confirm it.
+            Log.i("TitanAstro", "frame ${astroCaptureIndex + 1}/$astroCaptureTarget focusDist=" +
+                "${result.get(CaptureResult.LENS_FOCUS_DISTANCE)} lensState=${result.get(CaptureResult.LENS_STATE)} " +
+                "iso=${result.get(CaptureResult.SENSOR_SENSITIVITY)} expNs=${result.get(CaptureResult.SENSOR_EXPOSURE_TIME)}")
             astroPendingResult = result
             tryFinishAstroFrame()
         }
@@ -1587,13 +1815,17 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 .distinct()
                 .filter { it in inf.videoSizes }
             val attempts = sizes.flatMap { size ->
-                val ceiling = inf.videoMaxFps[size] ?: 0
+                val previewCeiling = idleInputSize?.let { inf.previewMaxFps[it] ?: 30 } ?: 30
+                val recorderCeiling = inf.videoMaxFps[size] ?: 0
+                val ceiling = Selection.concurrentMaxFps(previewCeiling, recorderCeiling)
                 val supportedRates = if (inf.fpsRanges.isEmpty()) {
                     Selection.videoFrameRates().filter { it <= ceiling }
                 } else {
                     Selection.fpsOptionsFor(inf.fpsRanges, ceiling)
                 }
-                val rates = Selection.frameRateAttempts(cfg.fps).filter { it in supportedRates }
+                val rates = Selection.frameRateAttempts(cfg.fps).filter { rate ->
+                    rate in supportedRates && EncoderCaps.supports(size, rate, cfg.hevc, videoProfile)
+                }
                 rates.map { VideoAttempt(size, it) }
             }.distinct()
             lastRecordingFailure = null
@@ -1659,14 +1891,15 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         gpuRecording = false
         val sink = videoGpu
         val gpuInput = idleInputSize?.takeIf { input ->
-            input in inf.previewSizes && kotlin.math.abs(input.ratio - size.ratio) < 0.035 &&
+            input in inf.previewSizes && input.area >= size.area &&
+                kotlin.math.abs(input.ratio - size.ratio) < 0.035 &&
                 (inf.previewMaxFps[input] ?: 30) >= attempt.fps
         }
         if (videoGpuEnabled && sink != null && gpuInput != null) {
             gpuFailureReason = null
             val inputReady = sink.setInputSize(gpuInput.w, gpuInput.h)
             gpuRecording = inputReady && sink.attachEncoder(
-                rec.surface, size.w, size.h, mediaOrientation(inf), inf.isFront
+                rec.surface, size.w, size.h, attempt.fps, mediaOrientation(inf), inf.isFront
             ) { reason -> onGpuEncoderFailure(reason) }
             if (!gpuRecording) {
                 idleInputSize?.let { sink.setInputSize(it.w, it.h) }
@@ -1707,6 +1940,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             after = {
                 try {
                     rec.start()
+                    resetVideoFrameStats(attempt.fps)
                     attemptFinished = true
                     listener.onRecordingStarted(size, attempt.fps, gpuRecording)
                 } catch (e: RuntimeException) {
@@ -1769,6 +2003,19 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
         // Stop GL drawing into the encoder before the recorder stops; the input size goes back to the preview.
         val usedGpu = gpuRecording
+        if (videoStatsFirstTimestampNs > 0L && videoStatsLastTimestampNs > videoStatsFirstTimestampNs) {
+            val elapsed = videoStatsLastTimestampNs - videoStatsFirstTimestampNs
+            val actualFps = (videoStatsFrameCount - 1L) * 1_000_000_000.0 / elapsed
+            Log.i(
+                "TitanVideoPerf",
+                String.format(
+                    java.util.Locale.US,
+                    "final cadence target=%dfps actual=%.1ffps frames=%d maxGap=%.1fms gpu=%s",
+                    videoStatsTargetFps, actualFps, videoStatsFrameCount,
+                    videoStatsMaxGapNs / 1_000_000.0, usedGpu
+                )
+            )
+        }
         if (usedGpu) {
             videoGpu?.detachEncoder()
             idleInputSize?.let { videoGpu?.setInputSize(it.w, it.h) }
@@ -1961,6 +2208,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         var session: CameraCaptureSession? = null
         var finished = false
         var released = false
+        var firstCaptureTimestampNs = 0L
+        var lastCaptureTimestampNs = 0L
+        var captureFrameCount = 0L
 
         fun releaseRecorder() {
             if (released) return
@@ -2018,9 +2268,24 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                         val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
                         b.addTarget(preview)
                         b.addTarget(rec.surface)
-                        val range = Selection.targetRange(fps, inf.fpsRanges)
-                        b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(range.first, range.second))
-                        s.setRepeatingRequest(b.build(), null, bg)
+                        if (inf.fpsRanges.isNotEmpty()) {
+                            val range = Selection.targetRange(fps, inf.fpsRanges)
+                            b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(range.first, range.second))
+                        }
+                        s.setRepeatingRequest(b.build(), object : CameraCaptureSession.CaptureCallback() {
+                            override fun onCaptureCompleted(
+                                session: CameraCaptureSession,
+                                request: CaptureRequest,
+                                result: TotalCaptureResult
+                            ) {
+                                val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                                if (timestamp > lastCaptureTimestampNs) {
+                                    if (firstCaptureTimestampNs == 0L) firstCaptureTimestampNs = timestamp
+                                    lastCaptureTimestampNs = timestamp
+                                    captureFrameCount++
+                                }
+                            }
+                        }, bg)
                         rec.start()
                     } catch (e: Exception) {
                         Log.w(PROBE_TAG, "${size.w}x${size.h}: recording did not start", e)
@@ -2046,13 +2311,47 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                             finish(false, "encoder produced no frames")
                             return@postDelayed
                         }
-                        val got = readBackSize(file)
-                        if (got == size) {
-                            finish(true, "file reads ${size.w}x${size.h}")
-                        } else {
-                            finish(false, "file reads ${got?.w ?: 0}x${got?.h ?: 0}, expected ${size.w}x${size.h}")
+                        val elapsedNs = lastCaptureTimestampNs - firstCaptureTimestampNs
+                        val measuredFps = if (elapsedNs > 0L) {
+                            (captureFrameCount - 1L) * 1_000_000_000.0 / elapsedNs
+                        } else 0.0
+                        if (measuredFps < fps * 0.85) {
+                            finish(false, String.format(
+                                java.util.Locale.US,
+                                "camera cadence only %.1f fps (target %d); preview+encoder combination is too slow",
+                                measuredFps, fps
+                            ))
+                            return@postDelayed
                         }
-                    }, 1_200L)
+                        val encoded = readBackVideoStats(file)
+                        if (encoded == null) {
+                            finish(false, "MP4 has no readable video samples")
+                            return@postDelayed
+                        }
+                        val encodedGapLimitMs = 2_000.0 / fps
+                        if (encoded.size != size) {
+                            finish(false, "MP4 size ${encoded.size.w}x${encoded.size.h}, expected ${size.w}x${size.h}")
+                        } else if (encoded.averageFps < fps * 0.85) {
+                            finish(false, String.format(
+                                java.util.Locale.US,
+                                "MP4 cadence %.1f fps is below target %d; camera %.1f fps, max encoded gap %.1f ms",
+                                encoded.averageFps, fps, measuredFps, encoded.maxGapMs
+                            ))
+                        } else if (encoded.maxGapMs > encodedGapLimitMs) {
+                            finish(false, String.format(
+                                java.util.Locale.US,
+                                "MP4 has a %.1f ms frame gap (target %d fps); encoded %.1f fps, camera %.1f fps",
+                                encoded.maxGapMs, fps, encoded.averageFps, measuredFps
+                            ))
+                        } else {
+                            finish(true, String.format(
+                                java.util.Locale.US,
+                                "MP4 %dx%d, %d frames, %.1f encoded fps, %.1f camera fps, max gap %.1f ms",
+                                encoded.size.w, encoded.size.h, encoded.frameCount,
+                                encoded.averageFps, measuredFps, encoded.maxGapMs
+                            ))
+                        }
+                    }, 4_000L)
                 }
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
@@ -2065,18 +2364,58 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
     }
 
-    /** The encoded size stored in a finished recording, or null if the file is unreadable. */
-    private fun readBackSize(file: File): Dim? {
-        val r = MediaMetadataRetriever()
+    private data class EncodedVideoStats(
+        val size: Dim,
+        val frameCount: Int,
+        val averageFps: Double,
+        val maxGapMs: Double
+    )
+
+    /** Reads actual video-track sample timestamps; metadata dimensions alone cannot detect stutter. */
+    private fun readBackVideoStats(file: File): EncodedVideoStats? {
+        if (!file.isFile || file.length() <= 0L) return null
+        val extractor = MediaExtractor()
         return try {
-            r.setDataSource(file.absolutePath)
-            val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
-            val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
-            if (w != null && h != null && file.length() > 0L) Dim(w, h) else null
-        } catch (e: RuntimeException) {
+            extractor.setDataSource(file.absolutePath)
+            val track = (0 until extractor.trackCount).firstOrNull { index ->
+                val format = extractor.getTrackFormat(index)
+                format.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
+            } ?: return null
+            val format = extractor.getTrackFormat(track)
+            val width = format.getInteger(MediaFormat.KEY_WIDTH)
+            val height = format.getInteger(MediaFormat.KEY_HEIGHT)
+            extractor.selectTrack(track)
+            val buffer = ByteBuffer.allocate(8 * 1024 * 1024)
+            var firstUs = -1L
+            var lastUs = -1L
+            var maxGapUs = 0L
+            var frames = 0
+            while (frames < 600) {
+                val sampleTimeUs = extractor.sampleTime
+                if (sampleTimeUs < 0L) break
+                buffer.clear()
+                val bytes = extractor.readSampleData(buffer, 0)
+                if (bytes < 0) break
+                if (lastUs < 0L || sampleTimeUs > lastUs) {
+                    if (firstUs < 0L) firstUs = sampleTimeUs
+                    if (lastUs >= 0L) maxGapUs = maxOf(maxGapUs, sampleTimeUs - lastUs)
+                    lastUs = sampleTimeUs
+                    frames++
+                }
+                if (!extractor.advance()) break
+            }
+            val spanUs = lastUs - firstUs
+            if (width <= 0 || height <= 0 || frames < 2 || spanUs <= 0L) null
+            else EncodedVideoStats(
+                Dim(width, height), frames,
+                (frames - 1) * 1_000_000.0 / spanUs,
+                maxGapUs / 1_000.0
+            )
+        } catch (e: Exception) {
+            Log.w(PROBE_TAG, "Could not inspect encoded frame timestamps", e)
             null
         } finally {
-            r.release()
+            runCatching { extractor.release() }
         }
     }
 
@@ -2153,12 +2492,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                     cancelled = { hdrCancel }
                 )
                 val enhanced = if (gpuPhotos) {
-                    // HDR has already fused several exposures and rejected temporal outliers.
-                    // Running NAFNet over every 768px tile here adds substantial latency and can
-                    // erase fine texture a second time, so keep the edge-aware GL finish but skip NAFNet.
                     GlPhotoProcessor.process(app, bytes, SmartLighting.OFF, GradeParams.NONE, app.cacheDir,
-                        Prefs(app).faceAwareAi, Prefs(app).sceneSegmentation, nafNetEnabled = false,
-                        portraitEnabled = Prefs(app).portraitMode) ?: bytes
+                        Prefs(app).faceAwareAi, Prefs(app).sceneSegmentation, Prefs(app).nafNetEnabled, Prefs(app).portraitMode) ?: bytes
                 } else bytes
                 val uri = media.savePhoto(enhanced)
                 listener.onHdrDone(uri, if (uri == null) "HDR photo could not be saved" else null)
@@ -2197,6 +2532,11 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
     }
 }
+
+/** Longest wait for CameraDevice.onClosed() before a new open is attempted anyway. */
+private const val CLOSE_WAIT_MAX_MS = 1500L
+private const val CLOSE_POLL_MS = 40L
+private const val MAX_OPEN_RETRIES = 4
 
 private data class HdrRequestTag(val token: Long, val index: Int)
 private data class HdrFrameMeta(val index: Int, val exposureNs: Long, val iso: Int)

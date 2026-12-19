@@ -5,14 +5,14 @@ plugins {
 
 android {
     namespace = "com.titan.optics"
-    compileSdk = 35
+    compileSdk = 34
 
     defaultConfig {
         applicationId = "com.titan.optics"
         minSdk = 30
         targetSdk = 34
-        versionCode = 30
-        versionName = "26.3.1"
+        versionCode = 33
+        versionName = "26.3.4"
         externalNativeBuild {
             cmake {
                 cppFlags += "-std=c++17"
@@ -27,7 +27,11 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-androidResources {
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    androidResources {
         noCompress += "tflite"
     }
 
@@ -38,12 +42,6 @@ androidResources {
         }
     }
 
-}
-
-kotlin {
-    compilerOptions {
-        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.fromTarget("17")
-    }
 }
 
 dependencies {

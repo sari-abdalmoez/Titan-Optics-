@@ -76,13 +76,9 @@ object HdrPipeline {
             if (i == referenceIndex) continue
             check()
             val movPlane = Plane(w, h, linearLuma(frames[i].rgb, w, h))
-            // A full similarity search (rotation x scale refinement) is disproportionately expensive
-            // on mid-range phones and often fits moving objects/parallax instead of camera motion.
-            // The HDR burst is captured in a short interval, so a robust coarse-to-fine translation
-            // on the detail map is the safer default. Ghost rejection handles local motion afterward.
-            val (dy, dx) = Align.findShift(refPlane, movPlane, levels = 4, searchTop = 4, searchFine = 2)
-            frames[i].rgb = Align.warpRgb(frames[i].rgb, w, h,
-                Align.SimilarityTransform(dy.toFloat(), dx.toFloat(), 0f, 1f))
+            val transform = Align.findSimilarity(refPlane, movPlane)
+            // Replacing the frame drops the unaligned raster immediately; avoid holding both five-frame sets.
+            frames[i].rgb = Align.warpRgb(frames[i].rgb, w, h, transform)
         }
         val rgbs = frames.map { it.rgb }
 
@@ -116,12 +112,8 @@ object HdrPipeline {
     private fun adaptiveWorkingEdge(): Int {
         val runtime = Runtime.getRuntime()
         val available = runtime.maxMemory() - runtime.totalMemory() + runtime.freeMemory()
-        // Keep the larger raster for genuinely roomy heaps only. The lower tier avoids a second
-        // allocation spike while five decoded frames and alignment planes are resident.
         return if (runtime.maxMemory() >= 512L * 1024L * 1024L && available >= 320L * 1024L * 1024L) {
             HIGH_WORK_LONG_EDGE
-        } else if (runtime.maxMemory() < 256L * 1024L * 1024L || available < 128L * 1024L * 1024L) {
-            960
         } else WORK_LONG_EDGE
     }
 

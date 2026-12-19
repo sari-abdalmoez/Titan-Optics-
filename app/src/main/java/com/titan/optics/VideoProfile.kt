@@ -21,7 +21,7 @@ enum class VideoProfile(
     fun bitrate(base: Int): Int = (base * bitrateScale).toInt().coerceIn(MIN_BITRATE, MAX_BITRATE)
 
     companion object {
-        const val MIN_BITRATE = 15_000_000
+        const val MIN_BITRATE = 4_000_000
         const val MAX_BITRATE = 80_000_000
 
         fun fromIndex(index: Int): VideoProfile = values().getOrElse(index) { SMART_BALANCED }

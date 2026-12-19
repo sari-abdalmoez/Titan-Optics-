@@ -33,7 +33,6 @@ JNIEXPORT jint JNICALL Java_com_titan_optics_astro_nativebridge_AstroNative_nati
 JNIEXPORT jfloatArray JNICALL Java_com_titan_optics_astro_nativebridge_AstroNative_nativeDetectStars(JNIEnv* env,jclass,jfloatArray data,jint w,jint h){
   try{if(!data||w<=0||h<=0)return nullptr;if((jlong)env->GetArrayLength(data)!=(jlong)w*h)return nullptr;Plane p(w,h);env->GetFloatArrayRegion(data,0,w*h,p.d.data());if(env->ExceptionCheck())return nullptr;std::vector<Star>s;Status st=detectStars(p,StarParams(),s);if(st!=Status::Ok&&st!=Status::NoStars)return nullptr;std::vector<float>f;f.reserve(s.size()*4);for(auto&x:s){f.push_back(x.x);f.push_back(x.y);f.push_back(x.flux);f.push_back(x.fwhm);}jfloatArray out=env->NewFloatArray((jsize)f.size());if(!out)return nullptr;if(!f.empty())env->SetFloatArrayRegion(out,0,(jsize)f.size(),f.data());return out;}catch(...){return nullptr;}
 }
-JNIEXPORT void JNICALL Java_com_titan_optics_astro_nativebridge_AstroNative_nativeResetStackCancel(JNIEnv*,jclass){g_cancel.store(false,std::memory_order_release);}
 JNIEXPORT void JNICALL Java_com_titan_optics_astro_nativebridge_AstroNative_nativeCancelStack(JNIEnv*,jclass){g_cancel.store(true,std::memory_order_release);}
 JNIEXPORT jint JNICALL Java_com_titan_optics_astro_nativebridge_AstroNative_nativeExportFullPng(JNIEnv* env,jclass,jstring path,jint w,jint h,jint cfa,jint mode,jfloat stretch,jfloat denoise,jfloat brightness,jfloat saturation,jfloat nebula,jstring output){
   try{std::string p,o;if(!getString(env,path,p,false)||!getString(env,output,o,false))return (jint)Status::InvalidArgument;return (jint)exportFullPng(p,w,h,cfa,mode,stretch,denoise,Tone{brightness,saturation,nebula},o);}catch(...){return (jint)Status::IoError;}
@@ -59,7 +58,7 @@ JNIEXPORT jintArray JNICALL Java_com_titan_optics_astro_nativebridge_AstroNative
     jint startTile,
     jint cfa
 ){
-  try{
+  g_cancel.store(false,std::memory_order_release);try{
     std::vector<std::string>lp;std::string dp,fp,bp,op,pp,rp;if(!getStringArray(env,lights,lp)||!getString(env,dark,dp)||!getString(env,flat,fp)||!getString(env,bias,bp)||!getString(env,output,op,false)||!getString(env,progress,pp)||!getString(env,report,rp))return nullptr;
     PipelineReport pr;Status st=stackProject(lp,w,h,dp,fp,bp,op,pp,rp,tile,workers,startTile,[&](int,int){return !g_cancel.load(std::memory_order_acquire);},pr,cfa);g_cancel.store(false,std::memory_order_release);
     return makeInts(env,{(jint)st,(jint)pr.framesInput,(jint)pr.framesIncluded,(jint)pr.tilesDone,(jint)pr.tilesTotal});

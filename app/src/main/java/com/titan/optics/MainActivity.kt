@@ -142,6 +142,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private var glFailed = false
     private var previewSt: SurfaceTexture? = null
     private var lastPreviewFrameMs = 0L
+    private var previewPerfFirstFrameMs = 0L
+    private var previewPerfLastFrameMs = 0L
+    private var previewPerfFrameCount = 0L
+    private var previewPerfMaxGapMs = 0L
     private var previewFallbackTried = false
     private var previewSizeOverride: Dim? = null
     private val previewWatchdog = Runnable {
@@ -352,6 +356,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             scopesSamplePending = false
             proScopes.clear()
             lastPreviewFrameMs = 0L
+            resetPreviewPerfStats()
             running = false
             val old = surface
             val oldRenderer = gl
@@ -367,10 +372,51 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
         override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
             lastPreviewFrameMs = SystemClock.elapsedRealtime()
+            recordPreviewPerfFrame(lastPreviewFrameMs)
             // A real TextureView update proves the camera stream reached the display surface.
             if (statusText.visibility == View.VISIBLE && running) hideStatus()
             requestProScopesSample()
         }
+    }
+
+    /** Preview cadence is measured on the UI output surface, independently from Camera2 and MP4 timestamps. */
+    private fun recordPreviewPerfFrame(nowMs: Long) {
+        if (settings.mode != Mode.VIDEO) {
+            resetPreviewPerfStats()
+            return
+        }
+        if (previewPerfFirstFrameMs == 0L) previewPerfFirstFrameMs = nowMs
+        if (previewPerfLastFrameMs > 0L) {
+            previewPerfMaxGapMs = maxOf(previewPerfMaxGapMs, nowMs - previewPerfLastFrameMs)
+        }
+        previewPerfLastFrameMs = nowMs
+        previewPerfFrameCount++
+        val span = nowMs - previewPerfFirstFrameMs
+        if (span >= 3_000L && previewPerfFrameCount > 2L) {
+            val fps = (previewPerfFrameCount - 1L) * 1000.0 / span
+            val message = String.format(
+                java.util.Locale.US,
+                "TextureView preview cadence %.1f fps frames=%d maxGap=%dms gpuPreview=%s recording=%s",
+                fps, previewPerfFrameCount, previewPerfMaxGapMs,
+                gl != null, recording
+            )
+            if (fps < settings.fps * 0.90 || previewPerfMaxGapMs > 2_000L / settings.fps.coerceAtLeast(1)) {
+                Log.w("TitanVideoPerf", message)
+            } else {
+                Log.i("TitanVideoPerf", message)
+            }
+            previewPerfFirstFrameMs = nowMs
+            previewPerfLastFrameMs = nowMs
+            previewPerfFrameCount = 1L
+            previewPerfMaxGapMs = 0L
+        }
+    }
+
+    private fun resetPreviewPerfStats() {
+        previewPerfFirstFrameMs = 0L
+        previewPerfLastFrameMs = 0L
+        previewPerfFrameCount = 0L
+        previewPerfMaxGapMs = 0L
     }
 
     /**
@@ -530,10 +576,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         photoOptions = photoList
         photoIndex = 0
         val useHevc = prefs.hevc && hevcSupported()
-        videoOptions = buildVideoOptions(cam)
+        videoOptions = buildVideoOptions(cam, useHevc)
         videoIndex = Selection.defaultVideoIndex(videoOptions)
         val startSize = videoOptions.getOrNull(videoIndex)
-        val fps = if (startSize != null) pickFps() else 30
+        val fps = if (startSize != null) pickFps(startSize, useHevc) else 30
         val mode = if (settings.mode == Mode.VIDEO && videoOptions.isEmpty()) Mode.PHOTO else settings.mode
         settings = CaptureSettings(
             mode = mode,
@@ -623,7 +669,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val highResolutionVideoInput = if (settings.mode == Mode.VIDEO &&
             (prefs.gpuVideo || settings.filter != CinematicFilter.ORIGINAL) && gl != null) {
             Selection.videoPreviewInputSize(
-                inf.previewSizes, settings.video, settings.fps, inf.previewMaxFps, maxLongSide = 2560
+                inf.previewSizes, settings.video, settings.fps, inf.previewMaxFps, maxLongSide = 1920
             )
         } else null
         val pd = override ?: highResolutionVideoInput ?: Selection.previewSize(inf.previewSizes, ratio) ?: return false
@@ -646,11 +692,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             Surface.ROTATION_270 -> 270
             else -> 0
         }
-        return Selection.mediaOrientation(
-            inf.sensorOrientation,
-            inf.isFront,
-            displayDegrees
-        )
+        // Camera2 preview relative rotation: reverse display orientation for front cameras.
+        // sign = +1 for front, -1 for rear; relative = sensor - display * sign.
+        val sign = if (inf.isFront) 1 else -1
+        val relative = inf.sensorOrientation - displayDegrees * sign
+        return (relative % 360 + 360) % 360
     }
 
     /** Rotates the sensor buffer into display orientation and center-crops it to fill the full preview. */
@@ -681,55 +727,111 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     /**
-     * Offer every camera size that its frame timing and encoder support. A prior probe failure must not hide a
-     * supported 2K/4K mode; recording itself tries the next smaller advertised size if the selected mode fails.
+     * Offer only sizes that both Camera2 and the selected video encoder advertise at a baseline 24 fps.
+     * Larger sizes remain available when genuinely supported, but an output size alone is not enough to
+     * assume the concurrent preview + encoder configuration can sustain it.
      */
-    private fun buildVideoOptions(cam: CamInfo): List<Dim> = Selection.videoChoices(cam.videoSizes)
+    private fun concurrentVideoCeiling(cam: CamInfo, size: Dim): Int {
+        val previewSize = Selection.previewSize(cam.previewSizes, size.ratio)
+        val previewCeiling = previewSize?.let { cam.previewMaxFps[it] ?: 30 } ?: 0
+        val recorderCeiling = cam.videoMaxFps[size] ?: 0
+        return Selection.concurrentMaxFps(recorderCeiling, previewCeiling)
+    }
+
+    private fun buildVideoOptions(cam: CamInfo, hevc: Boolean = settings.hevc): List<Dim> {
+        val combinedLimits = cam.videoSizes.associateWith { concurrentVideoCeiling(cam, it) }
+        val rejectedByRealTest = cam.videoSizes.filter { size ->
+            prefs.videoProbe(cam.id, size.w, size.h) == false
+        }.toSet()
+        return Selection.verifiedVideoOptions(
+            cam.videoSizes,
+            combinedLimits,
+            { size -> supportedFrameRates(cam, size, hevc).isNotEmpty() },
+            rejectedByRealTest
+        )
+    }
+
+    private fun supportedFrameRates(cam: CamInfo, size: Dim, hevc: Boolean = settings.hevc): List<Int> {
+        val cameraCeiling = concurrentVideoCeiling(cam, size)
+        val cameraRates = if (cam.fpsRanges.isEmpty()) {
+            Selection.videoFrameRates().filter { it <= cameraCeiling }
+        } else {
+            Selection.fpsOptionsFor(cam.fpsRanges, cameraCeiling)
+        }
+        return cameraRates.filter {
+            EncoderCaps.supports(size, it, hevc, VideoProfile.fromIndex(prefs.videoProfile))
+        }
+    }
 
     /** Sizes that pass the paper checks but have never been tested by a real recording on this camera. */
     private fun untestedVideoSizes(cam: CamInfo): List<Dim> =
-        Selection.verifiedVideoOptions(
-            cam.videoSizes, cam.videoMaxFps, { EncoderCaps.supports(it, 24, settings.hevc) }, emptySet()
-        )
+        buildVideoOptions(cam, settings.hevc)
             .filter { Selection.needsRealTest(it) && prefs.videoProbe(cam.id, it.w, it.h) == null }
 
     private fun videoAvailable(): Boolean = videoOptions.isNotEmpty()
 
-    /** Standard rates remain selectable; the recorder falls back when a device rejects a mode. */
-    private fun fpsOptionsFor(): List<Int> = Selection.videoFrameRates()
+    /** Frame rates are constrained by the selected camera size, AE ranges and actual encoder capability. */
+    private fun fpsOptionsFor(size: Dim = settings.video): List<Int> =
+        info?.let { supportedFrameRates(it, size, settings.hevc) }.orEmpty()
 
-    private fun pickFps(): Int {
-        return prefs.videoFps.takeIf { it in Selection.videoFrameRates() } ?: 30
+    private fun pickFps(size: Dim = settings.video, hevc: Boolean = settings.hevc): Int {
+        val supported = info?.let { supportedFrameRates(it, size, hevc) }.orEmpty()
+        return prefs.videoFps.takeIf { it in supported } ?: Selection.defaultFps(supported)
     }
 
-    /** Explicitly records a short clip at each untested size and reads the file back for diagnostics. */
+    /** Records each candidate at that size's own supported FPS and checks real MP4 frame timestamps. */
     private fun testVideoSizes(cam: CamInfo, sizes: List<Dim>, then: () -> Unit) {
         videoProbing = true
-        showStatus("Testing video modes on this camera.\nThis happens once and takes a few seconds.")
-        val fps = if (sizes.all { (cam.videoMaxFps[it] ?: 0) >= 30 }) 30 else 24
+        showStatus("Testing video modes on this camera.\nChecking encoded frame timing as well as resolution.")
         val token = probeToken
-        engine.probeVideoSizes(
-            sizes, fps, hevc = settings.hevc,
-            onResult = { d, ok, reason -> if (token == probeToken) prefs.setVideoProbe(cam.id, d.w, d.h, ok, reason) },
-            onDone = {
-                runOnUiThread {
-                    videoProbing = false
-                    hideStatus()
-                    if (token == probeToken) then()
-                }
+        val queue = ArrayDeque(sizes.distinct())
+
+        fun finishAll() {
+            runOnUiThread {
+                videoProbing = false
+                hideStatus()
+                if (token == probeToken) then()
             }
-        )
+        }
+
+        fun runNext() {
+            if (token != probeToken) {
+                finishAll()
+                return
+            }
+            val size = queue.removeFirstOrNull()
+            if (size == null) {
+                finishAll()
+                return
+            }
+            val rates = supportedFrameRates(cam, size, settings.hevc)
+            if (rates.isEmpty()) {
+                prefs.setVideoProbe(cam.id, size.w, size.h, false, "no verified camera/preview/encoder frame-rate combination")
+                runNext()
+                return
+            }
+            val probeFps = Selection.defaultFps(rates)
+            engine.probeVideoSizes(
+                listOf(size), probeFps, hevc = settings.hevc,
+                onResult = { d, ok, reason ->
+                    if (token == probeToken) prefs.setVideoProbe(cam.id, d.w, d.h, ok, reason)
+                },
+                onDone = { runOnUiThread { runNext() } }
+            )
+        }
+        runNext()
     }
 
-    /** Shows, for each recording size above 1080p, whether the real test passed and the exact reason if not. */
+    /** Shows the real concurrent preview+encoder test result for every advertised recording size. */
     private fun showProbeResults(cam: CamInfo) {
-        val rows = cam.videoSizes.filter { it.h >= 720 }.sortedByDescending { it.area }.map { d ->
+        val rows = Selection.videoOptions(cam.videoSizes).sortedByDescending { it.area }.map { d ->
             val state = when (prefs.videoProbe(cam.id, d.w, d.h)) {
                 true -> "works: recorded and read back at ${d.w}x${d.h}"
-                false -> "diagnostic probe failed: " +
-                    (prefs.videoProbeReason(cam.id, d.w, d.h) ?: "unknown reason") +
-                    "\nThe mode may still be offered if the camera and encoder report support."
-                null -> if (Selection.needsRealTest(d)) "not tested yet" else "listed by the camera, not tested"
+                false -> "disabled after the real preview+encoder test failed: " +
+                    (prefs.videoProbeReason(cam.id, d.w, d.h) ?: "unknown reason")
+                null -> if (supportedFrameRates(cam, d, settings.hevc).isEmpty()) {
+                    "not supported by the current camera/encoder combination"
+                } else "not tested yet: concurrent preview and encoder timing has not been measured"
             }
             "${Selection.videoLabel(d)}  ${d.w}x${d.h}\n$state"
         }
@@ -771,7 +873,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             }
             videoIndex = Selection.defaultVideoIndex(videoOptions)
             val size = videoOptions[videoIndex]
-            val fps = pickFps()
+            val fps = pickFps(size)
             settings = settings.copy(
                 video = size,
                 videoFallbacks = videoFallbacksFor(videoIndex),
@@ -1245,16 +1347,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 toast("Astro captured ${frames.size} usable RAW frames. Stacking this partial set. $error")
             }
             astroStacking = true
-            astroBanner.text = "ASTRO · saving RAW originals…"
-            io.execute {
-                frames.forEach { frame ->
-                    if (media.saveAstroFile(frame.rawFile, "image/x-adobe-dng", "dng") != null) {
-                        runCatching { frame.rawFile.delete() }
-                    }
-                }
-                runOnUiThread {
-                    astroBanner.text = "ASTRO · stacking ${frames.size} RAW frames…"
-                    val coordinator = AstroStackCoordinator(this, object : AstroStackCoordinator.Callback {
+            // RAW frames stay in app-private storage while stacking. Only the final stacked image is
+            // published to the gallery, so the user never receives a folder of unmerged frames.
+            val captureFolder = frames.first().rawFile.parentFile
+            astroBanner.text = "ASTRO · stacking ${frames.size} RAW frames…"
+            val coordinator = AstroStackCoordinator(this, object : AstroStackCoordinator.Callback {
                 override fun onProgress(done: Int, total: Int) {
                     astroBanner.text = if (total > 0) "ASTRO · stacking $done/$total tiles" else "ASTRO · preparing stack…"
                 }
@@ -1263,31 +1360,38 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                     astroStackCoordinator?.cancel()
                     astroStackCoordinator = null
                     if (error != null || master == null) {
+                        // Keep the private RAW frames so a later retry is possible; nothing is published.
                         astroBanner.text = "ASTRO · ${error ?: "Stacking failed"}"
                         toast(error ?: "Astro stacking failed")
                     } else if (preview == null) {
-                        astroBanner.text = "ASTRO STACKED · preview export failed"
-                        toast("The RAW stack was created internally, but PNG export failed. Keep the RAW originals and retry export.")
+                        astroBanner.text = "ASTRO STACKED · image export failed"
+                        toast("The RAW stack was created, but exporting the final image failed. The RAW frames were kept.")
                     } else {
-                        astroBanner.text = "✦ ASTRO COMPLETE · ${frames.size} RAW frames stacked"
+                        astroBanner.text = "ASTRO · saving final image…"
                         io.execute {
-                            val saved = media.saveAstroFile(preview, "image/png", "png")
+                            val saved = try {
+                                media.saveAstroFile(preview, "image/png", "png")
+                            } catch (t: Throwable) {
+                                Log.e("TitanAstro", "Saving the final Astro image failed", t)
+                                null
+                            }
+                            // Free the large intermediate planes only after the final image is safely saved.
+                            if (saved != null) runCatching { captureFolder?.deleteRecursively() }
                             runOnUiThread {
                                 if (saved != null) {
+                                    astroBanner.text = "✦ ASTRO COMPLETE · ${frames.size} RAW frames stacked into 1 image"
                                     toast("Astro image saved to Pictures/TitanOptics/Astro")
                                 } else {
                                     astroBanner.text = "ASTRO STACKED · gallery save failed"
-                                    toast("Astro stack finished, but saving the PNG to the gallery failed")
+                                    toast("Astro stack finished, but saving the image to the gallery failed. The RAW frames were kept.")
                                 }
                             }
                         }
                     }
                 }
             })
-                    astroStackCoordinator = coordinator
-                    coordinator.stack(frames)
-                }
-            }
+            astroStackCoordinator = coordinator
+            coordinator.stack(frames)
         }
     }
 
@@ -1781,7 +1885,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             ) { selected ->
                 videoIndex = selected
                 val size = videoOptions[selected]
-                val fps = pickFps()
+                val fps = pickFps(size)
                 settings = settings.copy(
                     video = size,
                     videoFallbacks = videoFallbacksFor(selected),
@@ -1793,8 +1897,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 updateTopBar()
                 refresh()
             }
-            val rates = fpsOptionsFor()
-            addSection("Frame rate", rates.map { "$it" }, rates.indexOf(settings.fps).coerceAtLeast(0)) { selected ->
+            val rates = fpsOptionsFor(settings.video)
+            if (rates.isNotEmpty()) addSection("Frame rate", rates.map { "$it" }, rates.indexOf(settings.fps).coerceAtLeast(0)) { selected ->
                 val index = videoOptions.indexOf(settings.video).coerceAtLeast(0)
                 settings = settings.copy(
                     fps = rates[selected],
@@ -2242,7 +2346,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private fun toggleHevc() {
         val nextHevc = !settings.hevc
         val inf = info ?: return
-        val nextOptions = buildVideoOptions(inf)
+        val nextOptions = buildVideoOptions(inf, nextHevc)
         if (settings.mode == Mode.VIDEO && nextOptions.isEmpty()) {
             toast("No video sizes are supported with this codec")
             return
@@ -2253,7 +2357,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         prefs.hevc = settings.hevc
         if (settings.mode == Mode.VIDEO) {
             val size = videoOptions[videoIndex]
-            val fps = pickFps()
+            val fps = pickFps(size)
             settings = settings.copy(
                 video = size,
                 videoFallbacks = videoFallbacksFor(videoIndex),

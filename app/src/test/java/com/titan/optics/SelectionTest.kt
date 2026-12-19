@@ -7,15 +7,17 @@ import org.junit.Test
 class SelectionTest {
 
     @Test
-    fun videoDefaultsToTwoKWhenOffered() {
+    fun videoDefaultsToFullHdWhenAvailableAndKeepsHigherModesSelectable() {
         val options = listOf(Dim(3840, 2160), Dim(2560, 1440), Dim(1920, 1080))
-        assertEquals(1, Selection.defaultVideoIndex(options))
+        assertEquals(2, Selection.defaultVideoIndex(options))
+        assertEquals(Dim(2560, 1440), options[1])
     }
 
     @Test
-    fun videoFallsBackToLargestNotAboveTwoKWhenNoTwoKExists() {
-        val options = listOf(Dim(3840, 2160), Dim(1920, 1080), Dim(1280, 720))
-        assertEquals(1, Selection.defaultVideoIndex(options))
+    fun videoDefaultsToLargestSafeModeOrSmallestAvailableWhenNoFullHdExists() {
+        val options = listOf(Dim(3840, 2160), Dim(2560, 1440), Dim(1280, 720))
+        assertEquals(2, Selection.defaultVideoIndex(options))
+        assertEquals(0, Selection.defaultVideoIndex(listOf(Dim(3840, 2160), Dim(2560, 1440))))
     }
 
     @Test
@@ -39,6 +41,13 @@ class SelectionTest {
             listOf(Dim(1920, 1080), Dim(1280, 720)),
             Selection.videoChoices(listOf(Dim(1280, 720), Dim(1920, 1080)))
         )
+    }
+
+    @Test
+    fun concurrentSessionUsesTheSlowestOfPreviewAndRecorderStreams() {
+        assertEquals(24, Selection.concurrentMaxFps(30, 24))
+        assertEquals(30, Selection.concurrentMaxFps(60, 30, 60))
+        assertEquals(0, Selection.concurrentMaxFps(0, -1))
     }
 
     @Test
@@ -67,6 +76,17 @@ class SelectionTest {
         assertEquals(listOf(24, 30), Selection.fpsOptionsFor(listOf(15 to 60), maxFps = 30))
         assertEquals(listOf(24, 30, 60), Selection.fpsOptionsFor(listOf(15 to 60), maxFps = 60))
         assertTrue(Selection.fpsOptionsFor(listOf(5 to 15), maxFps = 30).isEmpty())
+    }
+
+    @Test
+    fun bitrateScalesWithResolutionAndFrameRateWithoutAHighLowResolutionFloor() {
+        val hd24 = Selection.bitrate(Dim(1280, 720), 24)
+        val fullHd30 = Selection.bitrate(Dim(1920, 1080), 30)
+        val fourK30 = Selection.bitrate(Dim(3840, 2160), 30)
+        assertTrue(hd24 < fullHd30)
+        assertTrue(fullHd30 < fourK30)
+        assertTrue(hd24 >= 4_000_000)
+        assertTrue(fourK30 <= 80_000_000)
     }
 
     @Test
@@ -177,10 +197,20 @@ class SelectionTest {
     }
 
     @Test
-    fun onlySizesAboveFullHdNeedTheRealTest() {
+    fun everyAdvertisedVideoSizeNeedsAConcurrentSessionTest() {
+        assertTrue(Selection.needsRealTest(Dim(1280, 720)))
+        assertTrue(Selection.needsRealTest(Dim(1920, 1080)))
         assertTrue(Selection.needsRealTest(Dim(2560, 1440)))
         assertTrue(Selection.needsRealTest(Dim(3840, 2160)))
-        assertTrue(!Selection.needsRealTest(Dim(1920, 1080)))
+    }
+
+    @Test
+    fun gpuVideoInputNeverUpscalesAboveItsCameraSource() {
+        assertEquals(null, Selection.videoPreviewInputSize(
+            listOf(Dim(1280, 720), Dim(1920, 1080)),
+            Dim(2560, 1440), 30,
+            mapOf(Dim(1280, 720) to 60, Dim(1920, 1080) to 30)
+        ))
     }
 
     @Test
@@ -274,9 +304,9 @@ class SelectionTest {
     fun bitrateScalesUpForHighResolutionRecording() {
         assertEquals(33_177_600, Selection.bitrate(Dim(2560, 1440), 30))
         assertEquals(18_662_400, Selection.bitrate(Dim(1920, 1080), 30))
-        assertEquals(15_000_000, Selection.bitrate(Dim(320, 240), 15))
+        assertEquals(4_000_000, Selection.bitrate(Dim(320, 240), 15))
         assertEquals(74_649_600, Selection.bitrate(Dim(3840, 2160), 30))
-        assertEquals(100_000_000, Selection.bitrate(Dim(3840, 2160), 60))
+        assertEquals(80_000_000, Selection.bitrate(Dim(3840, 2160), 60))
     }
 
     @Test
