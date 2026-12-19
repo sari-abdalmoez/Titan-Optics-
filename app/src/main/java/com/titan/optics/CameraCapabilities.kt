@@ -73,7 +73,7 @@ object CameraCapabilities {
                     CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING
                 ),
                 tonemapModes = c.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0),
-                colorCorrectionModes = c.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_MODES) ?: IntArray(0),
+                colorCorrectionModes = readColorCorrectionModes(c),
                 isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
                 exposureRangeNs = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
                 photoSizes = map.getOutputSizes(ImageFormat.JPEG).toDims(),
@@ -96,14 +96,26 @@ object CameraCapabilities {
                 previewMaxFps = previewMaxFps(map),
                 rawSizes = rawSizes,
                 rawSupported = rawSizes.isNotEmpty(),
-                fpsRangeSessionParameterSupported = c.get(CameraCharacteristics.REQUEST_AVAILABLE_SESSION_KEYS)
-                    ?.contains(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE) == true
+                fpsRangeSessionParameterSupported =
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                    c.getAvailableSessionKeys().contains(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)
             )
         } catch (e: CameraAccessException) {
             null
         } catch (e: IllegalArgumentException) {
             null
         }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun readColorCorrectionModes(c: CameraCharacteristics): IntArray {
+        if (Build.VERSION.SDK_INT < 36) return IntArray(0)
+        return runCatching {
+            val key = CameraCharacteristics::class.java
+                .getField("COLOR_CORRECTION_AVAILABLE_MODES")
+                .get(null) as CameraCharacteristics.Key<IntArray>
+            c.get(key) ?: IntArray(0)
+        }.getOrDefault(IntArray(0))
     }
 
     private fun Array<Size>?.toDims(): List<Dim> = this?.map { Dim(it.width, it.height) } ?: emptyList()
