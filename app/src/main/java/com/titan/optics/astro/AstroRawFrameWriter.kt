@@ -3,8 +3,9 @@ package com.titan.optics.astro
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
-import android.hardware.camera2.DngCreator
+import android.media.DngCreator
 import android.media.Image
+import androidx.exifinterface.media.ExifInterface
 import android.os.Build
 import java.io.BufferedOutputStream
 import java.io.File
@@ -24,12 +25,20 @@ object AstroRawFrameWriter {
         if (width <= 0 || height <= 0) return null
         if (!directory.exists() && !directory.mkdirs()) return null
         val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: return null
+        // The native stacker understands the four Bayer arrangements only.
+        if (cfa !in 0..3) return null
+        val exifOrientation = when (((orientation % 360) + 360) % 360) {
+            90 -> ExifInterface.ORIENTATION_ROTATE_90
+            180 -> ExifInterface.ORIENTATION_ROTATE_180
+            270 -> ExifInterface.ORIENTATION_ROTATE_270
+            else -> ExifInterface.ORIENTATION_NORMAL
+        }
         val raw = File(directory, String.format(Locale.US, "light_%04d.dng", index))
         val linear = File(directory, String.format(Locale.US, "light_%04d.f32", index))
         val meta = File(directory, String.format(Locale.US, "light_%04d.properties", index))
         try {
             DngCreator(chars, result).use { creator ->
-                creator.setOrientation(orientation)
+                creator.setOrientation(exifOrientation)
                 FileOutputStream(raw).use { creator.writeImage(it, image) }
             }
             if (!writeLinear(image, result, chars, linear)) {
@@ -55,15 +64,15 @@ object AstroRawFrameWriter {
         val staticWhite = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)?.toFloat() ?: 65535f
         val dynamicWhite = if (Build.VERSION.SDK_INT >= 33) result.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)?.toFloat() else null
         val white = (dynamicWhite ?: staticWhite).coerceAtLeast(1f)
-        val dynamicBlack = if (Build.VERSION.SDK_INT >= 33) result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL) else null
+        val dynamicBlack = if (Build.VERSION.SDK_INT >= 33)
+            result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL) else null
         val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
-        val black = FloatArray(4) { i ->
-            when {
-                dynamicBlack != null && dynamicBlack.size >= 4 -> dynamicBlack[i]
-                pattern != null -> pattern.getOffsetForIndex(i and 1, i shr 1).toFloat()
-                dynamicBlack != null && dynamicBlack.isNotEmpty() -> dynamicBlack.average().toFloat()
-                else -> 0f
-            }
+        // SENSOR_DYNAMIC_BLACK_LEVEL is an RggbChannelVector, not a primitive array.
+        // Keep the exact per-channel black levels; averaging them would introduce a CFA colour cast.
+        val black = if (dynamicBlack != null) floatArrayOf(
+            dynamicBlack.red, dynamicBlack.greenEven, dynamicBlack.greenOdd, dynamicBlack.blue
+        ) else FloatArray(4) { i ->
+            pattern?.getOffsetForIndex(i and 1, i shr 1)?.toFloat() ?: 0f
         }
         val outRow = ByteBuffer.allocate(image.width * 4).order(ByteOrder.LITTLE_ENDIAN)
         val values = FloatArray(image.width)

@@ -65,12 +65,24 @@ class FocusView @JvmOverloads constructor(
     fun showAt(x: Float, y: Float) {
         cx = x
         cy = y
+        paint.color = Ui.YELLOW
         removeCallbacks(fadeOut)
         animate().cancel()
         alpha = 1f
         visibility = View.VISIBLE
         invalidate()
-        postDelayed(fadeOut, 1400)
+        postDelayed(fadeOut, 2_200)
+    }
+
+    fun showResult(focused: Boolean?) {
+        paint.color = when (focused) {
+            true -> Color.parseColor("#34C759")
+            false -> Ui.RED
+            null -> Ui.YELLOW
+        }
+        removeCallbacks(fadeOut)
+        postDelayed(fadeOut, 1_000)
+        invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {

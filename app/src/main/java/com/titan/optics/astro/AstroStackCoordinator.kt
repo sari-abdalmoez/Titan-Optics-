@@ -20,7 +20,7 @@ class AstroStackCoordinator(context: Context, private val callback: Callback) {
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "titan-astro-stack").apply { isDaemon = true } }
-    private var poller: ScheduledExecutorService? = null
+    @Volatile private var poller: ScheduledExecutorService? = null
 
     fun stack(frames: List<AstroRawFrameWriter.Frame>) {
         worker.execute {

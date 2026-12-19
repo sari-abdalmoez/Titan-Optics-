@@ -6,6 +6,18 @@ import android.content.Context
 class Prefs(context: Context) {
     private val sp = context.getSharedPreferences("titan_prefs", Context.MODE_PRIVATE)
 
+    init {
+        // v26 stability migration: disable optional GL camera paths once after upgrade.
+        // Users may still re-enable either path from Settings, but the first run is lightweight.
+        if (!sp.getBoolean("safe_camera_paths_v26_1", false)) {
+            sp.edit()
+                .putBoolean("gpuPreview", false)
+                .putBoolean("gpuVideo", false)
+                .putBoolean("safe_camera_paths_v26_1", true)
+                .apply()
+        }
+    }
+
     var grid: Boolean
         get() = sp.getBoolean("grid", false)
         set(value) { sp.edit().putBoolean("grid", value).apply() }
@@ -86,7 +98,7 @@ class Prefs(context: Context) {
 
     /** GPU processing for recorded video (single-frame spatial chroma denoise, restrained luma detail and grade). */
     var gpuVideo: Boolean
-        get() = sp.getBoolean("gpuVideo", true)
+        get() = sp.getBoolean("gpuVideo", false)
         set(value) { sp.edit().putBoolean("gpuVideo", value).apply() }
 
     /** Index into VideoProfile: 0 = Maximum, 1 = Smart balanced, 2 = Low light, 3 = Pro video. */
@@ -96,8 +108,8 @@ class Prefs(context: Context) {
 
     /** Smart lighting level: 0 = off, 1 = medium, 2 = strong auto. */
     var smartLighting: Int
-        get() = sp.getInt("smartLighting", 2).coerceIn(0, 2)
-        set(value) { sp.edit().putInt("smartLighting", value.coerceIn(0, 2)).apply() }
+        get() = SmartLighting.OFF
+        set(@Suppress("UNUSED_PARAMETER") value) { sp.edit().putInt("smartLighting", SmartLighting.OFF).apply() }
 
 
     /** Optional still-photo AI stages. Each can be disabled independently on slower devices. */
@@ -132,12 +144,10 @@ class Prefs(context: Context) {
         set(value) { sp.edit().putBoolean("showFocusPeaking", value).apply() }
 
     var filter: CinematicFilter
-        get() = CinematicFilter.values().getOrElse(sp.getInt("cinematic_filter", 0)) {
-            CinematicFilter.ORIGINAL
-        }
-        set(value) { sp.edit().putInt("cinematic_filter", value.ordinal).apply() }
+        get() = CinematicFilter.ORIGINAL
+        set(@Suppress("UNUSED_PARAMETER") value) { sp.edit().putInt("cinematic_filter", CinematicFilter.ORIGINAL.ordinal).apply() }
 
     var filterStrength: Float
-        get() = sp.getFloat("cinematic_filter_strength", 1f).coerceIn(0f, 1f)
-        set(value) { sp.edit().putFloat("cinematic_filter_strength", value.coerceIn(0f, 1f)).apply() }
+        get() = 0f
+        set(@Suppress("UNUSED_PARAMETER") value) { sp.edit().putFloat("cinematic_filter_strength", 0f).apply() }
 }

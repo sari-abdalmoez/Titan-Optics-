@@ -40,14 +40,9 @@
                 android:textStyle="bold" />
         </LinearLayout>
 
-        <!-- Smart features -->
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            style="@style/SettingsSection"
-            android:text="SMART FEATURES" />
-
+        <!-- Smart Lighting is intentionally disabled in this stable camera profile. -->
         <LinearLayout
+            android:visibility="gone"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
@@ -106,29 +101,6 @@
                     android:text="Strong auto"
                     android:textSize="13sp"
                     android:textStyle="bold" />
-            </LinearLayout>
-            <View
-                android:layout_width="match_parent"
-                android:layout_height="1dp"
-                android:layout_marginTop="12dp"
-                android:layout_marginBottom="12dp"
-                android:background="#2C2C2E" />
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="Computational HDR bracket (3–5 sensor-supported exposures)"
-                    android:textColor="#FFFFFF"
-                    android:textSize="15sp" />
-                <Switch
-                    android:id="@+id/sw_hdr"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content" />
             </LinearLayout>
         </LinearLayout>
 
@@ -256,6 +228,12 @@
                 android:layout_height="wrap_content" />
         </LinearLayout>
 
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            style="@style/SettingsSection"
+            android:text="PHOTO CAPTURE" />
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -264,17 +242,28 @@
             android:gravity="center_vertical"
             android:orientation="horizontal"
             android:padding="16dp">
-
-            <TextView
+            <LinearLayout
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="GPU processing for video (denoising, detail, profile)"
-                android:textColor="#FFFFFF"
-                android:textSize="16sp" />
-
+                android:orientation="vertical">
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Computational HDR"
+                    android:textColor="#FFFFFF"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:text="Captures a bracket only when the active camera supports both darker and brighter exposure steps."
+                    android:textColor="#8E8E93"
+                    android:textSize="12sp" />
+            </LinearLayout>
             <Switch
-                android:id="@+id/sw_gpu_video"
+                android:id="@+id/sw_hdr"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content" />
         </LinearLayout>
@@ -461,6 +450,40 @@
             android:layout_height="wrap_content"
             style="@style/SettingsSection"
             android:text="VIDEO QUALITY" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_card"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:padding="16dp">
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Optional GPU video enhancement"
+                    android:textColor="#FFFFFF"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:text="Adds per-frame detail and spatial processing. Leave off on phones that stutter or heat up."
+                    android:textColor="#8E8E93"
+                    android:textSize="12sp" />
+            </LinearLayout>
+            <Switch
+                android:id="@+id/sw_gpu_video"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content" />
+        </LinearLayout>
 
         <LinearLayout
             android:layout_width="match_parent"

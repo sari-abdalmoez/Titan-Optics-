@@ -241,6 +241,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         focusModeBtn = findViewById(R.id.focus_mode_btn)
         settingsBtn = findViewById(R.id.settings_btn)
         filterBtn = findViewById(R.id.filter_btn)
+        // Creative filters are removed from the camera UI; keep the native ISP colour pipeline.
+        filterBtn.visibility = View.GONE
         zoomPill = findViewById(R.id.zoom_pill)
         thumb = findViewById(R.id.thumb)
         shutter = findViewById(R.id.shutter)
@@ -644,8 +646,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             Surface.ROTATION_270 -> 270
             else -> 0
         }
-        val combined = inf.sensorOrientation + if (inf.isFront) displayDegrees else -displayDegrees
-        return (combined % 360 + 360) % 360
+        // Camera2 preview relative rotation: reverse display orientation for front cameras.
+        // sign = +1 for front, -1 for rear; relative = sensor - display * sign.
+        val sign = if (inf.isFront) 1 else -1
+        val relative = inf.sensorOrientation - displayDegrees * sign
+        return (relative % 360 + 360) % 360
     }
 
     /** Rotates the sensor buffer into display orientation and center-crops it to fill the full preview. */
@@ -841,12 +846,26 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         updateProPanel()
     }
 
+    private fun modeSelectionBackground(selected: Boolean): android.graphics.drawable.Drawable? {
+        if (!selected) return null
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(22).toFloat()
+            setColor(0xFFF4D44D.toInt())
+        }
+    }
+
     private fun updateModeUi() {
         val isPhoto = settings.mode != Mode.VIDEO
-        modePhoto.setTextColor(if (isPhoto) Ui.WHITE else Ui.GREY)
-        modePhoto.setTypeface(null, if (isPhoto) Typeface.BOLD else Typeface.NORMAL)
-        modeVideo.setTextColor(if (!isPhoto) Ui.WHITE else Ui.GREY)
+        modePhoto.setTextColor(if (isPhoto && !astroActive) Color.BLACK else Ui.GREY)
+        modePhoto.setTypeface(null, if (isPhoto && !astroActive) Typeface.BOLD else Typeface.NORMAL)
+        modePhoto.background = modeSelectionBackground(isPhoto && !astroActive)
+        modeVideo.setTextColor(if (!isPhoto) Color.BLACK else Ui.GREY)
         modeVideo.setTypeface(null, if (!isPhoto) Typeface.BOLD else Typeface.NORMAL)
+        modeVideo.background = modeSelectionBackground(!isPhoto)
+        modeMore.setTextColor(if (astroActive) Color.BLACK else Ui.GREY)
+        modeMore.setTypeface(null, if (astroActive) Typeface.BOLD else Typeface.NORMAL)
+        modeMore.background = modeSelectionBackground(astroActive)
         modeVideo.visibility = if (videoAvailable()) View.VISIBLE else View.GONE
         timerBtn.visibility = if (isPhoto) View.VISIBLE else View.GONE
         zoomPill.visibility = if (settings.mode == Mode.PRO) View.GONE else View.VISIBLE
@@ -1123,7 +1142,12 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             startAstroCapture()
             return
         }
-        if (prefs.hdr && hdrSupported(inf)) {
+        if (prefs.hdr) {
+            if (!hdrSupported(inf)) {
+                toast("HDR unavailable: this camera does not expose a usable positive and negative exposure bracket. Taking a normal photo.")
+                takePhoto()
+                return
+            }
             hdrRunning = true
             val bracket = hdrEvSteps(inf)
             showHdrProgress(0, bracket.size)
@@ -1139,15 +1163,30 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
      */
     private fun enterAstroMode() {
         val inf = info ?: return
-        if (!AstroNative.available || !inf.isBack || !inf.rawSupported || !inf.manualSensor) {
-            toast("Astro needs the native stacker and a rear camera with RAW and manual sensor support")
+        val unavailableReason = when {
+            !AstroNative.available -> "Astro stacker is missing from this app build"
+            !inf.isBack -> "Astro requires the rear camera"
+            !inf.rawSupported || inf.rawSizes.isEmpty() -> "This camera does not expose RAW_SENSOR capture; Astro cannot stack JPEG photos"
+            !inf.manualSensor -> "This camera does not expose manual ISO and shutter controls required by Astro"
+            else -> null
+        }
+        if (unavailableReason != null) {
+            toast(unavailableReason)
+            astroBanner.text = "ASTRO UNAVAILABLE · $unavailableReason"
+            astroBanner.visibility = View.VISIBLE
             return
         }
         if (recording || astroCapturing || astroStacking) return
+        // Astro is a still-capture workflow. Leaving the UI in VIDEO routes the shutter to
+        // MediaRecorder and silently records an ordinary clip instead of collecting RAW frames.
+        settings = settings.copy(mode = Mode.PHOTO, proIso = null, proExposureNs = null, proFocus = null)
+        applyPreviewLayout()
+        applySettings()
+        updateAllUi()
         astroActive = true
         astroBanner.text = "✦ ASTRO MODE · tap shutter to capture RAW frames"
         astroBanner.visibility = View.VISIBLE
-        modeMore.text = "✦ ASTRO"
+        modeMore.text = "ASTRO"
         toast("Astro mode ready · 12 RAW frames will stack automatically")
     }
 
@@ -1197,10 +1236,13 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     override fun onAstroCaptureFinished(frames: List<AstroRawFrameWriter.Frame>, error: String?) {
         runOnUiThread {
             astroCapturing = false
-            if (error != null || frames.size < 3) {
+            if (frames.size < 3) {
                 astroBanner.text = "ASTRO · ${error ?: "Not enough RAW frames"}"
                 toast(error ?: "Not enough RAW frames to stack")
                 return@runOnUiThread
+            }
+            if (error != null) {
+                toast("Astro captured ${frames.size} usable RAW frames. Stacking this partial set. $error")
             }
             astroStacking = true
             astroBanner.text = "ASTRO · saving RAW originals…"
@@ -1223,14 +1265,22 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                     if (error != null || master == null) {
                         astroBanner.text = "ASTRO · ${error ?: "Stacking failed"}"
                         toast(error ?: "Astro stacking failed")
+                    } else if (preview == null) {
+                        astroBanner.text = "ASTRO STACKED · preview export failed"
+                        toast("The RAW stack was created internally, but PNG export failed. Keep the RAW originals and retry export.")
                     } else {
                         astroBanner.text = "✦ ASTRO COMPLETE · ${frames.size} RAW frames stacked"
-                        if (preview != null) {
-                            io.execute {
-                                val saved = media.saveAstroFile(preview, "image/png", "png")
-                                runOnUiThread { toast(if (saved != null) "Astro image saved to Pictures/TitanOptics/Astro" else "Astro stack saved internally; gallery export failed") }
+                        io.execute {
+                            val saved = media.saveAstroFile(preview, "image/png", "png")
+                            runOnUiThread {
+                                if (saved != null) {
+                                    toast("Astro image saved to Pictures/TitanOptics/Astro")
+                                } else {
+                                    astroBanner.text = "ASTRO STACKED · gallery save failed"
+                                    toast("Astro stack finished, but saving the PNG to the gallery failed")
+                                }
                             }
-                        } else toast("Astro stack saved · ${master.name}")
+                        }
                     }
                 }
             })
@@ -1257,8 +1307,13 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     private fun toggleHdr() {
+        val inf = info
+        if (!prefs.hdr && (inf == null || !hdrSupported(inf))) {
+            toast("HDR is not supported by the active camera's exposure range")
+            return
+        }
         prefs.hdr = !prefs.hdr
-        toast(if (prefs.hdr) "HDR on: five-frame computational burst" else "HDR off")
+        toast(if (prefs.hdr) "HDR on: camera-supported exposure bracket" else "HDR off")
     }
 
     private fun takePhoto() {
@@ -1601,14 +1656,13 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
 
         addTile("PRO", R.drawable.ic_pro, proAvailable(inf)) { enterPro() }
-        addTile("CINEMATIC", R.drawable.ic_settings, true) { showFilterDialog() }
         addTile("PORTRAIT", R.drawable.ic_filter, true) { togglePortraitMode() }
         addTile(if (astroActive) "EXIT ASTRO" else "ASTRO", R.drawable.ic_astro,
-            astroActive || (AstroNative.available && inf.isBack && inf.rawSupported && inf.manualSensor), row2) {
+            true, row2) {
             if (astroActive) exitAstroMode() else enterAstroMode()
         }
         panel.addView(TextView(this).apply {
-            text = "Camera modes and looks"
+            text = "Camera modes"
             setTextColor(Ui.WHITE_SOFT)
             textSize = 14f
             gravity = Gravity.CENTER
@@ -1953,6 +2007,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     // ---- Engine callbacks: they arrive on background threads, so hop to the UI thread. ----
+
+    override fun onFocusResult(focused: Boolean?) {
+        runOnUiThread { focusView.showResult(focused) }
+    }
 
     override fun onCameraError(message: String) {
         runOnUiThread {

@@ -22,7 +22,7 @@ enum class VideoProfile(
 
     companion object {
         const val MIN_BITRATE = 15_000_000
-        const val MAX_BITRATE = 35_000_000
+        const val MAX_BITRATE = 80_000_000
 
         fun fromIndex(index: Int): VideoProfile = values().getOrElse(index) { SMART_BALANCED }
     }

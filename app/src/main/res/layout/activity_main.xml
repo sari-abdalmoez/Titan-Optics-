@@ -14,7 +14,7 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:layout_gravity="top"
-        android:layout_marginTop="52dp"
+        android:layout_marginTop="58dp"
         android:background="#000000"
         android:clipChildren="true">
 
@@ -108,9 +108,9 @@
     <!-- Top bar: solid black, always on top of the preview -->
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="52dp"
+        android:layout_height="58dp"
         android:layout_gravity="top"
-        android:background="#000000"
+        android:background="#08090B"
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingStart="8dp"
@@ -139,8 +139,8 @@
 
         <TextView
             android:id="@+id/focus_mode_btn"
-            android:layout_width="36dp"
-            android:layout_height="36dp"
+            android:layout_width="42dp"
+            android:layout_height="42dp"
             android:layout_marginStart="2dp"
             android:layout_marginEnd="4dp"
             android:background="@drawable/bg_chip"
@@ -409,8 +409,11 @@
 
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="46dp"
-            android:layout_marginTop="6dp"
+            android:layout_height="54dp"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_mode_bar"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
             android:orientation="horizontal">
 
             <TextView
@@ -420,7 +423,7 @@
                 android:layout_weight="1"
                 android:gravity="center"
                 android:singleLine="true"
-                android:text="MORE"
+                android:text="More"
                 android:textColor="#8E8E93"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -432,7 +435,7 @@
                 android:layout_weight="1"
                 android:gravity="center"
                 android:singleLine="true"
-                android:text="VIDEO"
+                android:text="Video"
                 android:textColor="#8E8E93"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -444,7 +447,7 @@
                 android:layout_weight="1"
                 android:gravity="center"
                 android:singleLine="true"
-                android:text="PHOTO"
+                android:text="Photo"
                 android:textColor="#FFFFFF"
                 android:textSize="13sp"
                 android:textStyle="bold" />

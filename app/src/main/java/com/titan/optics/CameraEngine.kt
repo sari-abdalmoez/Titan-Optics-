@@ -68,6 +68,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         fun onHdrStage(stage: String)
         /** Called for each frame's exposure value while Strong Auto is on; the GPU shader follows it. */
         fun onExposureValue(ev: Float)
+        /** Hardware AF outcome for the last tap; null means the HAL did not report a definitive lock. */
+        fun onFocusResult(focused: Boolean?) {}
         fun onHdrDone(uri: Uri?, error: String?)
         fun onAstroCaptureProgress(done: Int, total: Int) {}
         fun onAstroCaptureFinished(frames: List<AstroRawFrameWriter.Frame>, error: String?) {}
@@ -122,6 +124,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var lastFocusInferenceStartMs = 0L
     private var focusTapPoint: Pair<Float, Float>? = null
     private var focusTapPointExpiresMs = 0L
+    private var focusFeedbackPending = false
+    private var focusFeedbackToken = 0L
     private var smartFocusTrackId: Int? = null
     private var smartFocusCandidate: FocusCandidate? = null
     private var smartFocusAppliedCandidate: FocusCandidate? = null
@@ -220,8 +224,12 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var hdrSuppress = 0
     private var hdrSuppressUntil = 0L   // frames of a cancelled burst are dropped only inside this window
     private var hdrToken = 0L
-    private val hdrImages = ArrayList<ByteArray>()
-    private val hdrMeta = ArrayList<Pair<Long, Int>>()   // measured exposure time (ns), ISO per frame
+    // JPEG buffers and CaptureResults can arrive in either order. Pair by SENSOR_TIMESTAMP,
+    // then restore the requested burst index before radiance fusion.
+    private val hdrPendingImages = HashMap<Long, ByteArray>()
+    private val hdrPendingMeta = HashMap<Long, HdrFrameMeta>()
+    private val hdrImagesByIndex = HashMap<Int, ByteArray>()
+    private val hdrMetaByIndex = HashMap<Int, Pair<Long, Int>>() // exposure time (ns), ISO
     @Volatile private var hdrProcessing = false
     @Volatile private var hdrCancel = false
 
@@ -433,7 +441,13 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             astroReader = null
             astroCharacteristics = null
         }
-        if (smartFocusEnabled) ensureFocusAnalysisReader(inf)
+        if (cfg.mode == Mode.VIDEO) {
+            // Retire any YUV analysis surface inherited from PHOTO before configuring the
+            // preview/recorder session. This avoids unsupported 3-output combinations.
+            closeFocusAnalysisReader()
+        } else if (smartFocusEnabled) {
+            ensureFocusAnalysisReader(inf)
+        }
         val outputs = mutableListOf(preview)
         focusAnalysisReader?.surface?.let { outputs += it }
         if (recording) {
@@ -525,6 +539,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     }
 
     private fun closeCamera() {
+        if (hdrActive) abortHdr("HDR was interrupted because the camera closed")
         closeSession()
         try {
             device?.close()
@@ -545,6 +560,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         closeFocusAnalysisReader()
         focusTapPoint = null
         focusTapPointExpiresMs = 0L
+        focusFeedbackPending = false
+        focusFeedbackToken++
         smartFocusTrackId = null
         smartFocusCandidate = null
         smartFocusAppliedCandidate = null
@@ -587,7 +604,11 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     }
 
     private fun ensureFocusAnalysisReader(inf: CamInfo) {
-        if (!smartFocusEnabled || focusAnalysisUnavailable) return
+        // Video sessions are intentionally kept to preview + encoder outputs. On constrained
+        // Camera2 HALs, adding a third YUV stream can make the entire session fail to configure.
+        // F remains available in video through HAL face metadata and touch-to-focus; object
+        // inference is reserved for still preview sessions where the extra stream is safe.
+        if (!smartFocusEnabled || focusAnalysisUnavailable || cfg.mode == Mode.VIDEO) return
         ensureFocusDetector()
         if (focusDetector == null) return
         val ratio = if (cfg.mode == Mode.VIDEO) cfg.video.ratio else cfg.photo.ratio
@@ -904,6 +925,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             result.get(CaptureResult.SCALER_CROP_REGION)?.let { lastCrop = Rect(it) }
             recordCaptureStats(result)
             if (cfg.smartLighting == SmartLighting.STRONG_AUTO) trackExposureValue(result)
+            reportTapFocusResult(result)
             updateVideoFaceRegion(result, info)
             updateFaceMetering(result, info)
         }
@@ -1077,7 +1099,13 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
         hdrSuppress = 0
         if (hdrActive) {
-            hdrImages.add(bytes)
+            if (imageTimestamp <= 0L) {
+                abortHdr("HDR received a JPEG without a valid sensor timestamp")
+                return
+            }
+            hdrPendingImages[imageTimestamp] = bytes
+            pairHdrFrames()
+            listener.onHdrProgress(hdrImagesByIndex.size, hdrExpected)
             finishHdrIfReady()
             return
         }
@@ -1258,8 +1286,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         val raw = astroReader ?: return abortAstroCapture("RAW reader unavailable")
         val isoRange = inf.isoRange ?: return abortAstroCapture("Manual ISO is unavailable")
         val expRange = inf.exposureRangeNs ?: return abortAstroCapture("Manual shutter is unavailable")
-        val exposure = 1_000_000_000L.coerceIn(expRange.lower, expRange.upper)
-        val iso = 1200.coerceIn(isoRange.lower, isoRange.upper)
+        // A moderate fixed exposure avoids clipping bright stars while collecting enough signal
+        // for the multi-frame stack. Clamp to the exact sensor limits; never request unsupported values.
+        val exposure = 1_500_000_000L.coerceIn(expRange.lower, expRange.upper)
+        val iso = 800.coerceIn(isoRange.lower, isoRange.upper)
         try {
             astroPendingResult = null
             astroPendingImage?.close(); astroPendingImage = null
@@ -1451,7 +1481,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         bg.post {
             val inf = info ?: return@post
             if (device == null || session == null) return@post
-            if (!inf.supportsAf && inf.maxAfRegions <= 0) return@post
+            if (!inf.supportsAf && inf.maxAfRegions <= 0) {
+                listener.onFocusResult(false)
+                return@post
+            }
             val crop = lastCrop ?: inf.activeArray
             val sx = crop.left + u * crop.width()
             val sy = crop.top + v * crop.height()
@@ -1461,7 +1494,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 (sx - halfX).toInt(), (sy - halfY).toInt(),
                 (sx + halfX).toInt(), (sy + halfY).toInt()
             )
-            if (!r.intersect(inf.activeArray)) return@post
+            if (!r.intersect(inf.activeArray)) {
+                listener.onFocusResult(false)
+                return@post
+            }
             val tapped = MeteringRectangle(r, MeteringRectangle.METERING_WEIGHT_MAX)
             userTapRegion = tapped
             afRegion = tapped
@@ -1476,9 +1512,17 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             smartFocusCandidate = null
             smartFocusAppliedCandidate = null
             val token = ++focusCancelToken
+            val feedbackToken = ++focusFeedbackToken
+            focusFeedbackPending = true
             updateRepeating(inf)
             // A single trigger is issued for the tap; it is never repeated on each preview frame.
             triggerAf(inf)
+            bg.postDelayed({
+                if (focusFeedbackPending && feedbackToken == focusFeedbackToken) {
+                    focusFeedbackPending = false
+                    listener.onFocusResult(null)
+                }
+            }, 1_600L)
             if (!smartFocusEnabled) {
                 bg.postDelayed({
                     if (token != focusCancelToken || device == null || session == null) return@postDelayed
@@ -1494,6 +1538,25 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                     } catch (_: Exception) { }
                     updateRepeating(inf)
                 }, holdMs)
+            }
+        }
+    }
+
+    private fun reportTapFocusResult(result: TotalCaptureResult) {
+        if (!focusFeedbackPending) return
+        val state = result.get(CaptureResult.CONTROL_AF_STATE) ?: return
+        when (state) {
+            CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED,
+            CameraMetadata.CONTROL_AF_STATE_PASSIVE_FOCUSED -> {
+                focusFeedbackPending = false
+                focusFeedbackToken++
+                listener.onFocusResult(true)
+            }
+            CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED,
+            CameraMetadata.CONTROL_AF_STATE_PASSIVE_UNFOCUSED -> {
+                focusFeedbackPending = false
+                focusFeedbackToken++
+                listener.onFocusResult(false)
             }
         }
     }
@@ -1809,17 +1872,16 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             hdrActive = true
             hdrExpected = evSteps.size
             hdrRefIndex = referenceIndex
-            hdrImages.clear()
-            hdrMeta.clear()
+            clearHdrPairingState()
             val token = ++hdrToken
             try {
-                val requests = evSteps.map { ev ->
+                val requests = evSteps.mapIndexed { index, ev ->
                     val b = buildRequest(cam, inf, CameraDevice.TEMPLATE_STILL_CAPTURE, still = true)
                     b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                     b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, ev.coerceIn(inf.evMin, inf.evMax))
                     b.set(CaptureRequest.JPEG_ORIENTATION, mediaOrientation(inf))
                     b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
-                    b.setTag(HDR_TAG)
+                    b.setTag(HdrRequestTag(token, index))
                     b.build()
                 }
                 s.captureBurst(requests, hdrCallback, bg)
@@ -2039,10 +2101,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         if (!hdrActive) return
         hdrActive = false
         hdrToken++
-        hdrSuppress = maxOf(0, hdrExpected - hdrImages.size)
+        val receivedImages = hdrImagesByIndex.size + hdrPendingImages.size
+        hdrSuppress = maxOf(0, hdrExpected - receivedImages)
         hdrSuppressUntil = nowMs() + 2000L
-        hdrImages.clear()
-        hdrMeta.clear()
+        clearHdrPairingState()
         try {
             session?.abortCaptures()
         } catch (e: IllegalStateException) {
@@ -2051,14 +2113,30 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         listener.onHdrDone(null, reason)
     }
 
+    private fun clearHdrPairingState() {
+        hdrPendingImages.clear()
+        hdrPendingMeta.clear()
+        hdrImagesByIndex.clear()
+        hdrMetaByIndex.clear()
+    }
+
+    private fun pairHdrFrames() {
+        val readyTimestamps = hdrPendingImages.keys.filter { it in hdrPendingMeta.keys }
+        readyTimestamps.forEach { timestamp ->
+            val jpeg = hdrPendingImages.remove(timestamp) ?: return@forEach
+            val capture = hdrPendingMeta.remove(timestamp) ?: return@forEach
+            hdrImagesByIndex[capture.index] = jpeg
+            hdrMetaByIndex[capture.index] = capture.exposureNs to capture.iso
+        }
+    }
+
     private fun finishHdrIfReady() {
-        if (hdrImages.size < hdrExpected || hdrMeta.size < hdrExpected) return
+        if (hdrImagesByIndex.size < hdrExpected || hdrMetaByIndex.size < hdrExpected) return
+        val images = (0 until hdrExpected).map { hdrImagesByIndex[it] ?: return }
+        val meta = (0 until hdrExpected).map { hdrMetaByIndex[it] ?: return }
         hdrActive = false
         hdrToken++
-        val images = ArrayList(hdrImages)
-        val meta = ArrayList(hdrMeta)
-        hdrImages.clear()
-        hdrMeta.clear()
+        clearHdrPairingState()
         val ref = hdrRefIndex
         hdrCancel = false
         hdrProcessing = true
@@ -2075,8 +2153,12 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                     cancelled = { hdrCancel }
                 )
                 val enhanced = if (gpuPhotos) {
+                    // HDR has already fused several exposures and rejected temporal outliers.
+                    // Running NAFNet over every 768px tile here adds substantial latency and can
+                    // erase fine texture a second time, so keep the edge-aware GL finish but skip NAFNet.
                     GlPhotoProcessor.process(app, bytes, SmartLighting.OFF, GradeParams.NONE, app.cacheDir,
-                        Prefs(app).faceAwareAi, Prefs(app).sceneSegmentation, Prefs(app).nafNetEnabled, Prefs(app).portraitMode) ?: bytes
+                        Prefs(app).faceAwareAi, Prefs(app).sceneSegmentation, nafNetEnabled = false,
+                        portraitEnabled = Prefs(app).portraitMode) ?: bytes
                 } else bytes
                 val uri = media.savePhoto(enhanced)
                 listener.onHdrDone(uri, if (uri == null) "HDR photo could not be saved" else null)
@@ -2090,25 +2172,34 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
     }
 
-    /** Records each HDR frame's measured exposure. Callbacks arrive in request order. */
+    /** Pairs each measured exposure with the JPEG frame bearing the same SENSOR_TIMESTAMP. */
     private val hdrCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
             result.get(CaptureResult.SCALER_CROP_REGION)?.let { lastCrop = Rect(it) }
-            if (request.tag != HDR_TAG || !hdrActive) return
-            val time = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+            val tag = request.tag as? HdrRequestTag ?: return
+            if (!hdrActive || tag.token != hdrToken) return
+            val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP)
+            if (timestamp == null || timestamp <= 0L) {
+                abortHdr("HDR capture result did not include a sensor timestamp")
+                return
+            }
+            val exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
-            hdrMeta.add(Pair(time, iso))
-            listener.onHdrProgress(hdrMeta.size, hdrExpected)
+            hdrPendingMeta[timestamp] = HdrFrameMeta(tag.index, exposureNs, iso)
+            pairHdrFrames()
+            listener.onHdrProgress(hdrImagesByIndex.size, hdrExpected)
             finishHdrIfReady()
         }
 
         override fun onCaptureFailed(s: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
-            if (request.tag == HDR_TAG) abortHdr("A bracket frame failed")
+            val tag = request.tag as? HdrRequestTag ?: return
+            if (hdrActive && tag.token == hdrToken) abortHdr("HDR bracket frame ${tag.index + 1} failed")
         }
     }
 }
 
-private val HDR_TAG = Any()
+private data class HdrRequestTag(val token: Long, val index: Int)
+private data class HdrFrameMeta(val index: Int, val exposureNs: Long, val iso: Int)
 private const val HDR_TIMEOUT_MS = 15_000L
 private const val PHOTO_CAPTURE_TIMEOUT_MS = 8_000L
 
