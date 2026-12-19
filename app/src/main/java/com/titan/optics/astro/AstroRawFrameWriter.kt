@@ -3,7 +3,7 @@ package com.titan.optics.astro
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
-import android.media.DngCreator
+import android.hardware.camera2.DngCreator
 import android.media.Image
 import androidx.exifinterface.media.ExifInterface
 import android.os.Build
@@ -70,7 +70,8 @@ object AstroRawFrameWriter {
         // SENSOR_DYNAMIC_BLACK_LEVEL is an RggbChannelVector, not a primitive array.
         // Keep the exact per-channel black levels; averaging them would introduce a CFA colour cast.
         val black = if (dynamicBlack != null) floatArrayOf(
-            dynamicBlack.red, dynamicBlack.greenEven, dynamicBlack.greenOdd, dynamicBlack.blue
+            dynamicBlack.getRed(), dynamicBlack.getGreenEven(),
+            dynamicBlack.getGreenOdd(), dynamicBlack.getBlue()
         ) else FloatArray(4) { i ->
             pattern?.getOffsetForIndex(i and 1, i shr 1)?.toFloat() ?: 0f
         }

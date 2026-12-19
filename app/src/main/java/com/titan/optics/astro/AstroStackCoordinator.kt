@@ -21,9 +21,18 @@ class AstroStackCoordinator(context: Context, private val callback: Callback) {
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "titan-astro-stack").apply { isDaemon = true } }
     @Volatile private var poller: ScheduledExecutorService? = null
+    @Volatile private var stackInProgress = false
 
+    @Synchronized
     fun stack(frames: List<AstroRawFrameWriter.Frame>) {
+        if (stackInProgress) {
+            main.post { callback.onFinished(null, null, "Astro stacking is already running") }
+            return
+        }
+        stackInProgress = true
+        AstroNative.prepareStack()
         worker.execute {
+            try {
             if (!AstroNative.available) {
                 main.post { callback.onFinished(null, null, "Astro processing library is unavailable") }
                 return@execute
@@ -62,7 +71,6 @@ class AstroStackCoordinator(context: Context, private val callback: Callback) {
                 null, null, null, output.absolutePath, progress.absolutePath, report.absolutePath,
                 plan.tile, plan.workers, 0, first.cfa
             )
-            poller?.shutdownNow(); poller = null
             if (result?.completed != true || !output.isFile || output.length() < first.width.toLong() * first.height * 4L) {
                 val code = result?.status ?: -1
                 main.post { callback.onFinished(null, null, "Astro stacking failed (code $code)") }
@@ -77,12 +85,16 @@ class AstroStackCoordinator(context: Context, private val callback: Callback) {
                 callback.onProgress(result.tilesTotal, result.tilesTotal)
                 callback.onFinished(output, preview.takeIf { exportStatus == 0 && it.isFile }, null)
             }
+            } finally {
+                poller?.shutdownNow()
+                poller = null
+                stackInProgress = false
+            }
         }
     }
 
     fun cancel() {
         AstroNative.cancelStack()
-        worker.shutdownNow()
         poller?.shutdownNow()
         poller = null
     }

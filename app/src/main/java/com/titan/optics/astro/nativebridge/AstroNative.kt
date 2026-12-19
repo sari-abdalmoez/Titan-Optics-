@@ -21,6 +21,10 @@ object AstroNative {
         return Plan(a[0], a[1], a[2] == 1, a[3], a[4])
     }
     fun recommendMode(d: DeviceProfile): Int = if (!available) 0 else runCatching { nativeRecommendMode(d.totalRam, d.availRam, d.cores, d.thermal) }.getOrDefault(0)
+    fun prepareStack() {
+        if (available) runCatching { nativeResetStackCancel() }
+    }
+
     fun stackProject(lights: Array<String>, w: Int, h: Int, dark: String?, flat: String?, bias: String?, output: String, progress: String, report: String, tile: Int, workers: Int, startTile: Int, cfa: Int = -1): StackResult? {
         if (!available) return null
         val a = runCatching { nativeStackProject(lights, w, h, dark, flat, bias, output, progress, report, tile, workers, startTile, cfa) }.getOrNull() ?: return null

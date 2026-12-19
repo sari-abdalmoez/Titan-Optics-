@@ -646,11 +646,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             Surface.ROTATION_270 -> 270
             else -> 0
         }
-        // Camera2 preview relative rotation: reverse display orientation for front cameras.
-        // sign = +1 for front, -1 for rear; relative = sensor - display * sign.
-        val sign = if (inf.isFront) 1 else -1
-        val relative = inf.sensorOrientation - displayDegrees * sign
-        return (relative % 360 + 360) % 360
+        return Selection.mediaOrientation(
+            inf.sensorOrientation,
+            inf.isFront,
+            displayDegrees
+        )
     }
 
     /** Rotates the sensor buffer into display orientation and center-crops it to fill the full preview. */
