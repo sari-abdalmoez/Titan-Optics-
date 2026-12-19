@@ -8,7 +8,8 @@ class VideoProfileTest {
     @Test fun bitrateIsClampedToTheSupportedRange() {
         assertEquals(37_950_000, VideoProfile.MAXIMUM.bitrate(33_000_000))
         assertEquals(80_000_000, VideoProfile.MAXIMUM.bitrate(100_000_000))
-        assertEquals(15_000_000, VideoProfile.SMART_BALANCED.bitrate(5_000_000))
+        assertEquals(5_000_000, VideoProfile.SMART_BALANCED.bitrate(5_000_000))
+        assertEquals(4_000_000, VideoProfile.SMART_BALANCED.bitrate(1_000_000))
         assertEquals(20_000_000, VideoProfile.SMART_BALANCED.bitrate(20_000_000))
     }
 

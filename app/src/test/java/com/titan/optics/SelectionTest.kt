@@ -17,7 +17,7 @@ class SelectionTest {
     fun videoDefaultsToLargestSafeModeOrSmallestAvailableWhenNoFullHdExists() {
         val options = listOf(Dim(3840, 2160), Dim(2560, 1440), Dim(1280, 720))
         assertEquals(2, Selection.defaultVideoIndex(options))
-        assertEquals(0, Selection.defaultVideoIndex(listOf(Dim(3840, 2160), Dim(2560, 1440))))
+        assertEquals(1, Selection.defaultVideoIndex(listOf(Dim(3840, 2160), Dim(2560, 1440))))
     }
 
     @Test
