@@ -33,6 +33,7 @@ import android.util.Log
 import android.util.Range
 import android.view.Surface
 import java.io.File
+import com.titan.optics.hdr.HdrRawFrameWriter
 import java.nio.ByteBuffer
 import com.titan.optics.astro.AstroRawFrameWriter
 import kotlin.math.abs
@@ -78,6 +79,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         fun onHdrDone(uri: Uri?, error: String?)
         fun onAstroCaptureProgress(done: Int, total: Int) {}
         fun onAstroCaptureFinished(frames: List<AstroRawFrameWriter.Frame>, error: String?) {}
+        /** RAW burst for HDR finished. [error] is null on success; files are packed uint16 frames. */
+        fun onHdrRawFinished(files: List<File>, meta: HdrRawFrameWriter.Meta?, exposureGain: Float, orientation: Int, error: String?) {}
     }
 
     private val manager = app.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -124,6 +127,14 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var astroReader: ImageReader? = null
     private val astroIo = Executors.newSingleThreadExecutor { r -> Thread(r, "titan-astro-raw").apply { isDaemon = true } }
     private var astroCaptureActive = false
+    // RAW burst HDR reuses the RAW reader/session machinery of Astro, with its own exposure policy and writer.
+    private var rawBurstHdr = false
+    private val hdrRawFiles = ArrayList<File>()
+    private var hdrRawMeta: HdrRawFrameWriter.Meta? = null
+    private var hdrRawExposureNs = 0L
+    private var hdrRawIso = 0
+    private var hdrRawGain = 1f
+    private var hdrRawOrientation = 0
     private var astroCaptureTarget = 0
     private var astroCaptureIndex = 0
     private var astroCaptureDir: File? = null
@@ -417,7 +428,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 astroCaptureActive = false
                 astroPendingImage?.close(); astroPendingImage = null
                 astroPendingResult = null
-                listener.onAstroCaptureFinished(astroFrames.toList(), "Astro capture interrupted")
+                dispatchRawBurstEnd("RAW capture interrupted")
             }
             if (recording) finishRecording(restart = false)
             closeCamera()
@@ -593,8 +604,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         } else if (astroCaptureActive) {
             val raw = ensureAstroReader(inf)
             if (raw == null) {
-                listener.onAstroCaptureFinished(emptyList(), "Camera RAW stream is unavailable")
                 astroCaptureActive = false
+                dispatchRawBurstEnd("Camera RAW stream is unavailable")
                 restartSession(after, onFailure, allowFocusAnalysisFallback)
                 return
             }
@@ -1511,8 +1522,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         val raw = astroReader ?: return abortAstroCapture("RAW reader unavailable")
         val isoRange = inf.isoRange ?: return abortAstroCapture("Manual ISO is unavailable")
         val expRange = inf.exposureRangeNs ?: return abortAstroCapture("Manual shutter is unavailable")
-        val exposure = 1_000_000_000L.coerceIn(expRange.lower, expRange.upper)
-        val iso = 1200.coerceIn(isoRange.lower, isoRange.upper)
+        val exposure = if (rawBurstHdr) hdrRawExposureNs else 1_000_000_000L.coerceIn(expRange.lower, expRange.upper)
+        val iso = if (rawBurstHdr) hdrRawIso else 1200.coerceIn(isoRange.lower, isoRange.upper)
         try {
             astroPendingResult = null
             astroPendingImage?.close(); astroPendingImage = null
@@ -1522,9 +1533,15 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                 set(CaptureRequest.SENSOR_SENSITIVITY, iso)
                 set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure)
-                set(CaptureRequest.SENSOR_FRAME_DURATION, (exposure + 50_000_000L).coerceAtMost(2_000_000_000L))
-                set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-                if (inf.minFocusDistance > 0f) set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
+                if (rawBurstHdr) {
+                    // Daylight/indoor scene: keep the autofocus result from the preview instead of locking infinity.
+                    set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(exposure, 33_333_333L))
+                    if (inf.supportsAf) set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                } else {
+                    set(CaptureRequest.SENSOR_FRAME_DURATION, (exposure + 50_000_000L).coerceAtMost(2_000_000_000L))
+                    set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                    if (inf.minFocusDistance > 0f) set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
+                }
                 if (inf.awbModes.contains(CameraMetadata.CONTROL_AWB_MODE_AUTO)) {
                     set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
                 }
@@ -1573,6 +1590,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         astroPendingResult = null
         astroFrameWriting = true
         val index = astroCaptureIndex + 1
+        if (rawBurstHdr) {
+            writeHdrRawFrame(image, result, chars, directory, index)
+            return
+        }
         try {
             astroIo.execute {
                 val orientation = info?.let { mediaOrientation(it) } ?: 0
@@ -1599,11 +1620,105 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
     }
 
+    /** Reports the end of a RAW burst to the Astro or the HDR listener and resets the HDR flag. */
+    private fun dispatchRawBurstEnd(error: String?) {
+        if (rawBurstHdr) {
+            rawBurstHdr = false
+            listener.onHdrRawFinished(hdrRawFiles.toList(), hdrRawMeta, hdrRawGain, hdrRawOrientation, error)
+        } else {
+            listener.onAstroCaptureFinished(astroFrames.toList(), error)
+        }
+    }
+
+    private fun writeHdrRawFrame(image: Image, result: TotalCaptureResult, chars: CameraCharacteristics, directory: File, index: Int) {
+        val needMeta = hdrRawMeta == null
+        try {
+            astroIo.execute {
+                val file = HdrRawFrameWriter.write(image, directory, index)
+                val meta = if (file != null && needMeta) HdrRawFrameWriter.buildMeta(chars, result, image.width, image.height) else null
+                image.close()
+                bg.post {
+                    astroFrameWriting = false
+                    if (!astroCaptureActive || !rawBurstHdr) return@post
+                    if (file == null || (needMeta && meta == null)) {
+                        abortAstroCapture("Could not save RAW frame $index")
+                        return@post
+                    }
+                    if (meta != null) hdrRawMeta = meta
+                    hdrRawFiles += file
+                    astroCaptureIndex++
+                    listener.onAstroCaptureProgress(astroCaptureIndex, astroCaptureTarget)
+                    if (astroCaptureIndex >= astroCaptureTarget) finishAstroCapture() else captureNextAstroFrame()
+                }
+            }
+        } catch (e: Exception) {
+            astroFrameWriting = false
+            image.close()
+            abortAstroCapture("RAW save queue is unavailable")
+        }
+    }
+
+    /**
+     * RAW burst for HDR: short, equal exposures (sharpness over brightness), merged natively at full RAW
+     * resolution. Returns an error through onHdrRawFinished so the caller can fall back to the JPEG HDR path.
+     */
+    fun captureHdrRaw(frameCount: Int, directory: File) {
+        bg.post {
+            val cam = device
+            val inf = info
+            fun fail(msg: String) { rawBurstHdr = true; hdrRawFiles.clear(); dispatchRawBurstEnd(msg) }
+            if (cam == null || inf == null || session == null) return@post fail("Camera is not ready")
+            if (recording || cfg.mode == Mode.VIDEO || astroCaptureActive || hdrActive) return@post fail("Camera is busy")
+            if (!inf.rawSupported || inf.rawSizes.isEmpty()) return@post fail("RAW_SENSOR is not supported")
+            val isoRange = inf.isoRange
+            val expRange = inf.exposureRangeNs
+            if (!inf.manualSensor || isoRange == null || expRange == null) return@post fail("Manual sensor control is not supported")
+            val aeT = lastExposureNs
+            val aeIso = lastIso
+            if (aeT == null || aeT <= 0L || aeIso == null || aeIso <= 0) return@post fail("No auto-exposure result yet")
+            val size = inf.rawSizes.filter { it.area <= com.titan.optics.hdr.HdrRawPipeline.MAX_RAW_PIXELS }.maxByOrNull { it.area }
+                ?: return@post fail("Smallest RAW size exceeds the burst merge limit")
+            try {
+                astroCharacteristics = manager.getCameraCharacteristics(inf.id)
+            } catch (e: Exception) {
+                return@post fail("Could not read RAW camera calibration")
+            }
+            // Keep the metered brightness but cap the shutter at 1/30 s to limit motion blur and expose 0.5 EV lower
+            // to protect highlights; the shortfall is returned as a digital gain that is applied after merging.
+            val targetProduct = aeT.toDouble() * aeIso * 0.7
+            val t = minOf(aeT, 33_333_333L).coerceIn(expRange.lower, expRange.upper)
+            val iso = (targetProduct / t).toInt().coerceIn(isoRange.lower, isoRange.upper)
+            hdrRawExposureNs = t
+            hdrRawIso = iso
+            hdrRawGain = ((aeT.toDouble() * aeIso) / (t.toDouble() * iso)).toFloat().coerceIn(0.5f, 4f)
+            hdrRawOrientation = mediaOrientation(inf)
+            Log.i("TitanHdrRaw", "burst ${size.w}x${size.h} ae=${aeT}ns/ISO$aeIso -> ${t}ns/ISO$iso gain=$hdrRawGain frames=$frameCount")
+            hdrRawFiles.clear()
+            hdrRawMeta = null
+            astroCaptureTarget = frameCount.coerceIn(3, 8)
+            astroCaptureIndex = 0
+            astroCaptureDir = directory
+            astroRawSize = size
+            astroFrames.clear()
+            astroPendingResult = null
+            astroPendingImage?.close(); astroPendingImage = null
+            astroFrameWriting = false
+            rawBurstHdr = true
+            astroCaptureActive = true
+            restartSession(after = {
+                listener.onAstroCaptureProgress(0, astroCaptureTarget)
+                captureNextAstroFrame()
+            }, onFailure = {
+                astroCaptureActive = false
+                dispatchRawBurstEnd("Camera could not configure RAW capture")
+            })
+        }
+    }
+
     private fun finishAstroCapture() {
         astroCaptureActive = false
-        val frames = astroFrames.toList()
         restartSession()
-        listener.onAstroCaptureFinished(frames, null)
+        dispatchRawBurstEnd(null)
     }
 
     private fun abortAstroCapture(message: String) {
@@ -1613,7 +1728,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         astroPendingResult = null
         astroFrameWriting = false
         restartSession()
-        listener.onAstroCaptureFinished(astroFrames.toList(), message)
+        dispatchRawBurstEnd(message)
     }
 
     fun capturePhoto() {

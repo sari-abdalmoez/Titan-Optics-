@@ -25,8 +25,11 @@ object NafNetGpuDenoiser {
     private const val TILE = 256
     private const val OVERLAP = 32
     private const val STRIDE = TILE - OVERLAP
-    private const val MID_HEAP_BYTES = 256L * 1024L * 1024L
-    private const val HIGH_HEAP_BYTES = 384L * 1024L * 1024L
+    private const val MIN_MEMORY_CLASS = 192
+    private const val MIN_HEAP_BYTES = 192L * 1024L * 1024L
+    private const val MIN_CORES = 4
+    private const val MIN_FREE_BYTES = 64L * 1024L * 1024L
+    private const val MAX_SOURCE_PIXELS = 1_500_000L
 
     private data class RuntimeState(
         val model: CompiledModel,
@@ -40,7 +43,8 @@ object NafNetGpuDenoiser {
     /** Returns a restored bitmap or null when the optional model should be skipped. */
     @Synchronized
     fun restore(context: Context, source: Bitmap, faceMask: Bitmap? = null, hairMask: Bitmap? = null): Bitmap? {
-        if (permanentlyUnavailable || !hasModel(context)) return null
+        if (permanentlyUnavailable) { logSkipOnce("runtime marked unavailable after an earlier failure"); return null }
+        if (!hasModel(context)) { logSkipOnce("model asset $ASSET_NAME missing"); return null }
         if (!hasDeviceBudget(context, source)) return null
         val state = getRuntime(context) ?: return null
         var result: Bitmap? = null
@@ -173,19 +177,39 @@ object NafNetGpuDenoiser {
     }
 
     private fun hasDeviceBudget(context: Context, source: Bitmap): Boolean {
-        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        if (activityManager == null) { logSkipOnce("no ActivityManager"); return false }
         // Do not launch a heavyweight still-image model while the device is already thermally severe.
         // Classic spatial processing remains available and the captured JPEG is never discarded.
         val power = context.getSystemService(PowerManager::class.java)
-        if (power != null && power.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) return false
-        val heap = Runtime.getRuntime().maxMemory()
-        val cores = Runtime.getRuntime().availableProcessors()
-        if (activityManager.memoryClass < 256 || heap < MID_HEAP_BYTES || cores < 6) return false
-        val pixelCount = source.width.toLong() * source.height.toLong()
-        val maxPixels = if (activityManager.memoryClass >= 384 && heap >= HIGH_HEAP_BYTES) 4_000_000L
-            else 1_500_000L
-        // Model compilation and two overlap buffers need extra headroom beyond the normal GL pipeline.
-        return pixelCount in 1L..maxPixels && heap - Runtime.getRuntime().totalMemory() + Runtime.getRuntime().freeMemory() > 96L * 1024L * 1024L
+        if (power != null && power.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) {
+            logSkipOnce("thermal status ${power.currentThermalStatus}"); return false
+        }
+        val rt = Runtime.getRuntime()
+        val heap = rt.maxMemory()
+        val cores = rt.availableProcessors()
+        val free = heap - rt.totalMemory() + rt.freeMemory()
+        // The model is processed in fixed 256x256 tiles, so the real working set is small (the 62 MB model file
+        // is memory-mapped by LiteRT). The previous gate (memoryClass >= 256, heap >= 256 MB, 6 cores) rejected
+        // typical 3-4 GB phones silently, with no log line to show which condition failed.
+        val ok = activityManager.memoryClass >= MIN_MEMORY_CLASS && heap >= MIN_HEAP_BYTES && cores >= MIN_CORES &&
+            free > MIN_FREE_BYTES
+        if (!ok) {
+            logSkipOnce("memoryClass=${activityManager.memoryClass} (need $MIN_MEMORY_CLASS) " +
+                "heap=${heap shr 20}MB (need ${MIN_HEAP_BYTES shr 20}) cores=$cores (need $MIN_CORES) " +
+                "free=${free shr 20}MB (need ${MIN_FREE_BYTES shr 20})")
+            return false
+        }
+        // The caller passes tiles of roughly 0.8 MP. Larger bitmaps would need many more inferences.
+        return source.width.toLong() * source.height <= MAX_SOURCE_PIXELS
+    }
+
+    @Volatile private var lastSkipReason: String? = null
+    private fun logSkipOnce(reason: String) {
+        if (reason != lastSkipReason) {
+            lastSkipReason = reason
+            Log.w(TAG, "NAFNet skipped: $reason")
+        }
     }
 
     private fun getRuntime(context: Context): RuntimeState? {

@@ -2,6 +2,11 @@ package com.titan.optics
 
 import android.Manifest
 import android.app.AlertDialog
+import android.app.Dialog
+import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowManager
+import android.widget.ScrollView
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -49,6 +54,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import java.util.Locale
 import java.io.File
 import com.titan.optics.astro.AstroRawFrameWriter
+import com.titan.optics.hdr.HdrRawFrameWriter
+import com.titan.optics.hdr.HdrRawNative
+import com.titan.optics.hdr.HdrRawPipeline
 import com.titan.optics.astro.AstroStackCoordinator
 import com.titan.optics.astro.nativebridge.AstroNative
 import com.titan.optics.astro.nativebridge.DeviceProfile
@@ -710,19 +718,19 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             it.setDisplay(vw.toInt(), vh.toInt(), previewRotation(inf), inf.isFront)
             return
         }
-        val rot = previewRotation(inf)
-        // TextureView's matrix is a view-to-buffer sampling transform. The previous code
-        // supplied buffer-to-view pixel coordinates; because TextureView already sizes its
-        // content to the view, that applied a second scale and produced a narrow/offset image
-        // with large black areas (visible in the supplied screenshots).
-        val m = Matrix().apply {
-            setValues(
-                Selection.previewViewToBufferTransform(
-                    previewDim, vw, vh, rot, mirror = inf.isFront
-                )
-            )
+        // Camera2 already rotates TextureView content to the natural display orientation, so the sensor
+        // orientation must not be applied again here (that made the preview sideways). Only the display
+        // rotation change, centre-crop and front mirroring are applied.
+        val extra = when (texture.display?.rotation) {
+            Surface.ROTATION_90 -> 270
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 90
+            else -> 0
         }
-        Log.d(PREVIEW_TAG, "TextureView sampling matrix: buffer=${previewDim.w}x${previewDim.h} view=${vw.toInt()}x${vh.toInt()} rotation=$rot front=${inf.isFront}")
+        val m = Matrix().apply {
+            setValues(Selection.textureViewContentTransform(previewDim, vw, vh, extra, mirror = inf.isFront))
+        }
+        Log.d(PREVIEW_TAG, "TextureView content matrix: buffer=${previewDim.w}x${previewDim.h} view=${vw.toInt()}x${vh.toInt()} extraRotation=$extra sensor=${inf.sensorOrientation} front=${inf.isFront}")
         texture.setTransform(m)
     }
 
@@ -1002,7 +1010,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         resBtn.text = if (settings.mode != Mode.VIDEO) {
             Selection.megapixelText(settings.photo).replace(" ", "")
         } else {
-            "${Selection.videoLabel(settings.video)} ${settings.fps}"
+            "${Selection.videoLabel(settings.video)} · ${settings.fps} ▾"
         }
         settingsBtn.alpha = if (settings.proIso != null) 1f else 0.85f
         focusModeBtn.visibility = if (settings.mode == Mode.PRO) View.GONE else View.VISIBLE
@@ -1251,12 +1259,35 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 return
             }
             hdrRunning = true
-            val bracket = hdrEvSteps(inf)
-            showHdrProgress(0, bracket.size)
-            engine.captureHdr(bracket, referenceIndex = bracket.indexOf(0).coerceAtLeast(0))
+            if (rawHdrCapable(inf)) {
+                // Preferred path: RAW burst merged at full RAW resolution. Any failure falls back to the JPEG bracket.
+                showHdrProgress(0, RAW_HDR_FRAMES)
+                val dir = File(cacheDir, "hdr_raw").apply { deleteRecursively(); mkdirs() }
+                engine.captureHdrRaw(RAW_HDR_FRAMES, dir)
+                return
+            }
+            startJpegHdr(inf)
         } else {
             takePhoto()
         }
+    }
+
+    private fun startJpegHdr(inf: CamInfo) {
+        val bracket = hdrEvSteps(inf)
+        showHdrProgress(0, bracket.size)
+        engine.captureHdr(bracket, referenceIndex = bracket.indexOf(0).coerceAtLeast(0))
+    }
+
+    /** RAW burst HDR needs RAW, manual exposure, a RAW size the native merge can hold, and spare memory. */
+    private fun rawHdrCapable(inf: CamInfo): Boolean {
+        if (!HdrRawNative.available || !inf.rawSupported || !inf.manualSensor) return false
+        if (inf.isoRange == null || inf.exposureRangeNs == null) return false
+        if (inf.rawSizes.none { it.area <= HdrRawPipeline.MAX_RAW_PIXELS }) return false
+        val mem = android.app.ActivityManager.MemoryInfo()
+        (getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager).getMemoryInfo(mem)
+        // Frames (2 B/px each), the merged mosaic, pyramids and the output bitmap need roughly 30 B/px.
+        val needed = inf.rawSizes.filter { it.area <= HdrRawPipeline.MAX_RAW_PIXELS }.maxOf { it.area } * 30L
+        return !mem.lowMemory && mem.availMem > needed + 200L * 1024L * 1024L
     }
 
     /**
@@ -1328,6 +1359,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     override fun onAstroCaptureProgress(done: Int, total: Int) {
+        if (hdrRunning) {
+            runOnUiThread { showHdrProgress(done, total) }
+            return
+        }
         runOnUiThread {
             astroCapturing = done < total
             astroBanner.text = "ASTRO · RAW capture $done/$total"
@@ -1821,102 +1856,172 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
     }
 
+    /**
+     * iOS-style bottom sheet: every recording size above 720p that passed the existing camera + encoder +
+     * concurrent-stream validation (videoOptions), grouped by category, with the frame rates that this
+     * size really supports. Selecting a chip applies exactly what the previous dialog applied.
+     */
     private fun showVideoSelector() {
-        if (settings.mode != Mode.VIDEO || videoOptions.isEmpty() || recording) return
-        val dialog = AlertDialog.Builder(this).create()
+        if (settings.mode != Mode.VIDEO || recording) return
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(12), dp(18), dp(16))
+            setPadding(dp(16), dp(10), dp(16), dp(16))
             background = GradientDrawable().apply {
                 setColor(Color.rgb(28, 28, 30))
-                cornerRadius = dp(24).toFloat()
+                cornerRadii = floatArrayOf(dp(24).toFloat(), dp(24).toFloat(), dp(24).toFloat(), dp(24).toFloat(), 0f, 0f, 0f, 0f)
             }
         }
+        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(listBox)
+        }
+        val maxListHeight = (resources.displayMetrics.heightPixels * 0.55f).toInt()
 
-        fun addSection(title: String, labels: List<String>, selected: Int, onSelected: (Int) -> Unit) {
-            panel.addView(TextView(this).apply {
-                text = title
-                setTextColor(Ui.WHITE_SOFT)
-                textSize = 14f
-                setPadding(dp(4), dp(8), dp(4), dp(6))
-            })
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+        fun pill(label: String, selected: Boolean, minW: Int = 56, onClick: () -> Unit) = TextView(this).apply {
+            text = label
+            gravity = Gravity.CENTER
+            textSize = 13f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(if (selected) Color.BLACK else Ui.WHITE)
+            minimumWidth = dp(minW)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(if (selected) Ui.YELLOW else Color.rgb(58, 58, 60))
             }
-            val scroll = HorizontalScrollView(this).apply {
-                isHorizontalScrollBarEnabled = false
-                addView(row)
-            }
-            labels.forEachIndexed { index, label ->
-                val chip = TextView(this).apply {
-                    text = label
-                    gravity = Gravity.CENTER
-                    textSize = 14f
-                    setTextColor(if (index == selected) Color.rgb(16, 24, 48) else Ui.WHITE)
-                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        setColor(if (index == selected) Color.rgb(218, 224, 255) else Color.rgb(44, 44, 48))
-                    }
-                    layoutParams = LinearLayout.LayoutParams(dp(64), dp(64)).apply {
-                        marginStart = dp(4)
-                        marginEnd = dp(4)
-                    }
-                    setOnClickListener { onSelected(index) }
-                }
-                row.addView(chip)
-            }
-            panel.addView(scroll)
+            setOnClickListener { onClick() }
         }
 
-        fun refresh() {
+        fun choose(size: Dim, fps: Int) {
+            val index = videoOptions.indexOf(size)
+            if (index < 0) return
+            videoIndex = index
+            settings = settings.copy(video = size, videoFallbacks = videoFallbacksFor(index), fps = fps)
+            prefs.videoFps = settings.fps
+            applyPreviewLayout()
+            applySettings()
+            updateTopBar()
+        }
+
+        lateinit var refresh: () -> Unit
+        refresh = {
             panel.removeAllViews()
-            panel.addView(TextView(this).apply {
-                text = "Unsupported modes fall back to the closest recording the camera can provide."
-                setTextColor(Ui.GREY)
-                textSize = 12f
-                setPadding(dp(4), 0, dp(4), dp(8))
+            listBox.removeAllViews()
+            // Handle + title row
+            panel.addView(View(this).apply {
+                background = GradientDrawable().apply { cornerRadius = dp(3).toFloat(); setColor(Color.rgb(99, 99, 102)) }
+                layoutParams = LinearLayout.LayoutParams(dp(36), dp(5)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(10) }
             })
-            addSection(
-                "Video resolution",
-                videoOptions.map { "${Selection.videoLabel(it)}  ${it.w}×${it.h}" },
-                videoOptions.indexOf(settings.video).coerceAtLeast(0)
-            ) { selected ->
-                videoIndex = selected
-                val size = videoOptions[selected]
-                val fps = pickFps(size)
-                settings = settings.copy(
-                    video = size,
-                    videoFallbacks = videoFallbacksFor(selected),
-                    fps = fps
-                )
-                prefs.videoFps = settings.fps
-                applyPreviewLayout()
-                applySettings()
-                updateTopBar()
-                refresh()
+            val titleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            titleRow.addView(TextView(this).apply {
+                text = "Video  ·  " + if (info?.isFront == true) "Front camera" else "Rear camera"
+                setTextColor(Ui.WHITE); textSize = 18f; typeface = Typeface.DEFAULT_BOLD
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            titleRow.addView(TextView(this).apply {
+                text = "Done"; setTextColor(Ui.YELLOW); textSize = 16f; typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(12), dp(8), 0, dp(8))
+                setOnClickListener { dialog.dismiss() }
+            })
+            panel.addView(titleRow)
+
+            // Codec: only offered when the device has an HEVC encoder; switching rebuilds the validated list.
+            if (hevcSupported()) {
+                val codecRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(10), 0, dp(4))
+                }
+                codecRow.addView(pill("H.264", !settings.hevc, 72) { if (settings.hevc) { toggleHevc(); refresh() } })
+                codecRow.addView(View(this), LinearLayout.LayoutParams(dp(8), 1))
+                codecRow.addView(pill("H.265 · HEVC", settings.hevc, 110) { if (!settings.hevc) { toggleHevc(); refresh() } })
+                panel.addView(codecRow)
             }
-            val rates = fpsOptionsFor(settings.video)
-            if (rates.isNotEmpty()) addSection("Frame rate", rates.map { "$it" }, rates.indexOf(settings.fps).coerceAtLeast(0)) { selected ->
-                val index = videoOptions.indexOf(settings.video).coerceAtLeast(0)
-                settings = settings.copy(
-                    fps = rates[selected],
-                    videoFallbacks = videoFallbacksFor(index)
-                )
-                prefs.videoFps = settings.fps
-                applySettings()
-                updateTopBar()
-                refresh()
+
+            val options = videoOptions.filter { Selection.isAbove720p(it) }
+            if (options.isEmpty()) {
+                listBox.addView(TextView(this).apply {
+                    text = "No recording mode above 720p passed validation for this camera and codec."
+                    setTextColor(Ui.GREY); textSize = 14f
+                    setPadding(dp(4), dp(16), dp(4), dp(16))
+                })
+            }
+            // Smallest first so the sheet reads like iOS: HD+ ... Full HD ... 4K.
+            val grouped = options.sortedBy { it.area }.groupBy { Selection.videoCategory(it) }
+            grouped.forEach { (category, sizes) ->
+                listBox.addView(TextView(this).apply {
+                    text = category.uppercase(Locale.US)
+                    setTextColor(Ui.GREY); textSize = 12f; typeface = Typeface.DEFAULT_BOLD
+                    letterSpacing = 0.08f
+                    setPadding(dp(6), dp(14), dp(6), dp(6))
+                })
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(Color.rgb(44, 44, 46)) }
+                }
+                sizes.forEach { size ->
+                    val active = size == settings.video
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(14), dp(10), dp(14), dp(10))
+                        setOnClickListener {
+                            val keep = fpsOptionsFor(size).contains(settings.fps)
+                            choose(size, if (keep) settings.fps else pickFps(size))
+                            refresh()
+                        }
+                    }
+                    row.addView(TextView(this).apply {
+                        text = (if (active) "✓  " else "") + "${size.w}×${size.h}"
+                        setTextColor(if (active) Ui.YELLOW else Ui.WHITE)
+                        textSize = 16f; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    })
+                    val rates = fpsOptionsFor(size)
+                    val chips = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(0, dp(8), 0, 0)
+                    }
+                    rates.forEach { fps ->
+                        chips.addView(pill("$fps fps", active && settings.fps == fps) {
+                            choose(size, fps); refresh()
+                        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) })
+                    }
+                    row.addView(chips)
+                    card.addView(row)
+                    if (size != sizes.last()) card.addView(View(this).apply {
+                        setBackgroundColor(Color.rgb(58, 58, 60))
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply { marginStart = dp(14) }
+                    })
+                }
+                listBox.addView(card)
+            }
+            listBox.addView(TextView(this).apply {
+                text = "Only modes the camera, the encoder and the concurrent preview stream accept are listed. " +
+                    "If a mode fails while recording, the next lower validated mode is used."
+                setTextColor(Ui.GREY); textSize = 12f
+                setPadding(dp(6), dp(12), dp(6), 0)
+            })
+            panel.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            // Keep the sheet inside the screen: long lists scroll instead of growing past the display.
+            scroll.post {
+                val lp = scroll.layoutParams
+                val want = if (listBox.height > maxListHeight) maxListHeight else ViewGroup.LayoutParams.WRAP_CONTENT
+                if (lp.height != want) { lp.height = want; scroll.layoutParams = lp }
             }
         }
 
         refresh()
-        dialog.setTitle("Video")
-        dialog.setView(panel)
-        dialog.setButton(AlertDialog.BUTTON_NEGATIVE, "Done") { _, _ -> }
+        dialog.setContentView(panel)
+        dialog.window?.apply {
+            setBackgroundDrawableResource(android.R.color.transparent)
+            setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+            setWindowAnimations(android.R.style.Animation_InputMethod)
+            setDimAmount(0.5f)
+        }
         dialog.show()
-        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
     }
 
     private fun showFilterDialog() {
@@ -2209,6 +2314,53 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             } else {
                 toast("Recording was not saved")
             }
+        }
+    }
+
+    override fun onHdrRawFinished(files: List<File>, meta: HdrRawFrameWriter.Meta?, exposureGain: Float, orientation: Int, error: String?) {
+        runOnUiThread {
+            if (error != null || meta == null || files.size < 3) {
+                Log.w("TitanHdrRaw", "RAW burst unavailable ($error); falling back to the JPEG bracket HDR")
+                files.forEach { it.delete() }
+                fallbackToJpegHdr(error)
+                return@runOnUiThread
+            }
+            evLabel.text = "HDR: merging RAW burst"
+            evLabel.visibility = View.VISIBLE
+            io.execute {
+                val result = try {
+                    HdrRawPipeline.process(files, meta, exposureGain, orientation, cacheDir)
+                } catch (t: Throwable) {
+                    HdrRawPipeline.Result(null, t.message ?: t.javaClass.simpleName)
+                }
+                files.forEach { it.delete() }
+                val uri = result.jpeg?.let { runCatching { media.savePhoto(it) }.getOrNull() }
+                runOnUiThread {
+                    if (uri != null) {
+                        hdrRunning = false
+                        hideHdrProgress()
+                        refreshThumb(uri)
+                        toast("HDR photo saved (RAW burst)")
+                    } else {
+                        Log.w("TitanHdrRaw", "RAW merge failed (${result.error}); using the JPEG bracket HDR")
+                        fallbackToJpegHdr(result.error)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun fallbackToJpegHdr(reason: String?) {
+        val inf = info
+        if (inf != null && hdrSupported(inf)) {
+            // The engine is still restoring its photo session after the RAW burst; give it a moment.
+            ui.postDelayed({
+                if (hdrRunning) { toast("RAW HDR unavailable (${reason ?: "unknown"}); using standard HDR"); startJpegHdr(inf) }
+            }, 700L)
+        } else {
+            hdrRunning = false
+            hideHdrProgress()
+            toast("HDR failed: ${reason ?: "unknown"}")
         }
     }
 
@@ -2505,4 +2657,5 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 }
 
 private const val PREVIEW_TAG = "TitanPreview"
+private const val RAW_HDR_FRAMES = 6
 private const val PREVIEW_FRAME_TIMEOUT_MS = 4_500L

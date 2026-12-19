@@ -1,6 +1,5 @@
 package com.titan.optics
 
-
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
 import android.opengl.EGLConfig
@@ -20,8 +19,6 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-
-private const val GL_RENDERER_LOG_TAG = "TitanGlRenderer"
 
 /**
  * Draws the camera with OpenGL ES 2.0 onto the preview TextureView.
@@ -424,9 +421,9 @@ class GlRenderer(
                 encoderTargetFps, fps, encoderFrameCount, gapMs
             )
             if (fps < encoderTargetFps * 0.90 || gapMs > 2_000.0 / encoderTargetFps) {
-                Log.w(GL_RENDERER_LOG_TAG, message)
+                Log.w(PREVIEW_TAG, message)
             } else {
-                Log.i(GL_RENDERER_LOG_TAG, message)
+                Log.i(PREVIEW_TAG, message)
             }
             encoderLastReportNs = now
         }
@@ -435,7 +432,7 @@ class GlRenderer(
     private fun failEncoder(reason: String) {
         if (encoderBroken) return
         encoderBroken = true
-        Log.w(GL_RENDERER_LOG_TAG, "GPU encoder failed: $reason")
+        Log.w(PREVIEW_TAG, "GPU encoder failed: $reason")
         encFailure?.invoke(reason)
     }
 
@@ -448,7 +445,7 @@ class GlRenderer(
             try {
                 result = block()
             } catch (e: Exception) {
-                Log.w(GL_RENDERER_LOG_TAG, "GL task failed: ${e.message}")
+                Log.w(PREVIEW_TAG, "GL task failed: ${e.message}")
                 result = false
             } finally {
                 done.countDown()

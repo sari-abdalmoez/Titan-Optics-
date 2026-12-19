@@ -117,8 +117,12 @@ object GlPhotoProcessor {
             small.getPixels(px, 0, analysisW, 0, 0, analysisW, analysisH)
             val hist = parallelHistogram(px)
             val stats = SmartLightingAnalyzer.stats(hist)
-            val tone = if (level == SmartLighting.OFF) ToneParams(0f, 0f, 1f, 0f)
-                else SmartLightingAnalyzer.target(stats, level)
+            // Smart Lighting is forced OFF in Prefs, which left the whole photo pass without any tonal change
+            // (only a mild denoise/detail). When enhancement is running, use a gentle statistics-driven tone
+            // target; bright, well-exposed scenes get almost none because the target adapts to the histogram.
+            val effectiveLevel = if (level == SmartLighting.OFF) SmartLighting.MEDIUM else level
+            val tone = SmartLightingAnalyzer.target(stats, effectiveLevel)
+            Log.i(TAG, "tone level=$effectiveLevel p50=${stats.p50} target=$tone")
             base = Bitmap.createScaledBitmap(small, BASE_W, BASE_H, true)
 
             val orientation = ExifInterface(ByteArrayInputStream(jpeg))
@@ -164,9 +168,7 @@ object GlPhotoProcessor {
                         var tilePerson: Bitmap? = null
                         var restored: Bitmap? = null
                         try {
-                            val decodedTile = regionDecoder.decodeRegion(region, options)
-                                ?: error("JPEG tile decode failed at $x,$y")
-                            sourceTile = decodedTile
+                            sourceTile = regionDecoder.decodeRegion(region, options) ?: error("JPEG tile decode failed at $x,$y")
                             tileBase = cropProxy(base, region, w, h)
                             tileFace = cropProxy(aiHints?.faceMask, region, w, h)
                             tileHair = cropProxy(aiHints?.hairMask, region, w, h)
@@ -174,11 +176,10 @@ object GlPhotoProcessor {
 
                             val useNaf = nafNetEnabled && stats.p50 < 105
                             restored = if (useNaf) NafNetGpuDenoiser.restore(
-                                context, decodedTile, tileFace, tileHair
+                                context, sourceTile, tileFace, tileHair
                             ) else null
-                            val renderSource: Bitmap = restored ?: decodedTile
-                            val baseTile = tileBase ?: error("Base proxy tile decode failed")
-                            val draw = gl.draw(renderSource, baseTile, tileFace, tileHair, tilePerson, tone, grade, tuning, portraitEnabled)
+                            val renderSource = restored ?: sourceTile
+                            val draw = gl.draw(renderSource, tileBase, tileFace, tileHair, tilePerson, tone, grade, tuning, portraitEnabled)
 
                             // Only the core is copied. The 24px context border lets the spatial filter
                             // see real neighboring pixels and prevents seams between independently processed tiles.
@@ -534,7 +535,7 @@ object GlPhotoProcessor {
         }
 
         override fun close() {
-            runCatching {
+            try {
                 val contextCurrent = display != EGL14.EGL_NO_DISPLAY &&
                     context != EGL14.EGL_NO_CONTEXT && EGL14.eglGetCurrentContext() == context
                 if (contextCurrent) {
@@ -548,6 +549,7 @@ object GlPhotoProcessor {
                     if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
                     EGL14.eglTerminate(display)
                 }
+                // Cleanup must not hide the result.
             }
         }
 

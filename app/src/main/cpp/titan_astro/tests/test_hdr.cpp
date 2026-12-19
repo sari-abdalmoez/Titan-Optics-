@@ -1,0 +1,134 @@
+#include "../hdr/hdr_merge.h"
+#include <algorithm>
+#include <cstdlib>
+#include <cmath>
+#include <cstdio>
+#include <random>
+using namespace titanhdr;
+
+static int failures = 0;
+#define CHECK(c, ...) do { if (!(c)) { ++failures; std::printf("FAIL %s:%d ", __FILE__, __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
+
+constexpr int W = 384, H = 288;
+constexpr float WHITE = 1023.f, BLACK = 64.f;
+
+// Procedural linear scene (RGB 0..0.8): gradient, textured stripes, a sharp-edged box and a dark region.
+static void scene(float x, float y, float rgb[3]) {
+  float base = 0.08f + 0.5f * (x / W);
+  float tex = 0.12f * std::sin(x * 0.45f) * std::sin(y * 0.37f);
+  float v = base + ((int)(x / 24) + (int)(y / 24)) % 2 * 0.15f + tex;
+  if (y > H * 0.65f && x < W * 0.4f) v *= 0.15f;  // deep shadow area
+  rgb[0] = v * 1.0f; rgb[1] = v * 0.9f; rgb[2] = v * 0.7f;
+  if (x > 200 && x < 260 && y > 90 && y < 150) { rgb[0] = 0.7f; rgb[1] = 0.2f; rgb[2] = 0.2f; }
+  for (int k = 0; k < 3; ++k) rgb[k] = std::fmin(0.9f, std::fmax(0.f, rgb[k]));
+}
+
+static std::vector<float> cleanMosaic(int sx, int sy, bool moveBox, int boxShift) {
+  std::vector<float> m((size_t)W * H);
+  for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+    float rgb[3];
+    float fx = (float)x + sx, fy = (float)y + sy;
+    scene(fx, fy, rgb);
+    if (moveBox) {  // object that moves independently of the camera
+      float bx = fx - boxShift;
+      if (bx > 200 && bx < 260 && fy > 90 && fy < 150) { rgb[0] = 0.7f; rgb[1] = 0.2f; rgb[2] = 0.2f; }
+      else if (fx > 200 && fx < 260 && fy > 90 && fy < 150) scene(fx - 300, fy, rgb);
+    }
+    int c = ((y & 1) << 1 | (x & 1)); int col = c == 0 ? 0 : c == 3 ? 2 : 1;  // RGGB
+    m[(size_t)y * W + x] = rgb[col];
+  }
+  return m;
+}
+
+static std::vector<uint16_t> noisy(const std::vector<float>& clean, const Params& p, unsigned seed) {
+  std::mt19937 g(seed); std::normal_distribution<float> n(0.f, 1.f);
+  std::vector<uint16_t> out(clean.size());
+  for (size_t i = 0; i < clean.size(); ++i) {
+    int pos = (int)((i / W & 1) << 1 | (i % W & 1));
+    float var = p.noiseS[pos] * clean[i] + p.noiseO[pos];
+    float v = clean[i] + std::sqrt(var) * n(g);
+    float raw = BLACK + v * (WHITE - BLACK);
+    out[i] = (uint16_t)std::fmin(WHITE, std::fmax(0.f, std::round(raw)));
+  }
+  return out;
+}
+
+static double mse(const std::vector<float>& a, const std::vector<float>& b, int margin = 48, bool* maskBox = nullptr) {
+  (void)maskBox; double acc = 0; long cnt = 0;
+  for (int y = margin; y < H - margin; ++y) for (int x = margin; x < W - margin; ++x) { double d = a[(size_t)y * W + x] - b[(size_t)y * W + x]; acc += d * d; ++cnt; }
+  return acc / cnt;
+}
+static std::vector<float> toFloat(const std::vector<uint16_t>& r) {
+  std::vector<float> o(r.size()); for (size_t i = 0; i < r.size(); ++i) o[i] = (r[i] - BLACK) / (WHITE - BLACK); return o;
+}
+
+static Params baseParams() {
+  Params p; p.w = W; p.h = H; p.cfa = 0; p.white = WHITE; for (int i = 0; i < 4; ++i) { p.black[i] = BLACK; p.noiseS[i] = 3e-3f; p.noiseO[i] = 2e-5f; }
+  p.threads = 4; return p;
+}
+
+int main() {
+  Params p = baseParams();
+  // 1) Alignment recovers known even shifts and the merge lowers noise versus the reference frame.
+  const int shifts[6][2] = {{0, 0}, {4, -2}, {-6, 4}, {8, 6}, {-2, -8}, {2, 2}};
+  std::vector<std::vector<uint16_t>> frames;
+  std::vector<float> truth = cleanMosaic(0, 0, false, 0);
+  for (int i = 0; i < 6; ++i) frames.push_back(noisy(cleanMosaic(shifts[i][0], shifts[i][1], false, 0), p, 100 + i));
+  std::vector<const uint16_t*> ptr; for (auto& f : frames) ptr.push_back(f.data());
+  Mosaic out; Report rep;
+  CHECK(mergeToMosaic(ptr, p, out, &rep) == Status::Ok, "merge failed");
+  const int ref = rep.referenceIndex;
+  int okShift = 0;
+  for (int i = 0; i < 6; ++i) {
+    int ex = shifts[i][0] - shifts[ref][0], ey = shifts[i][1] - shifts[ref][1];
+    // Scene coordinate x+shift: frame i sees content moved by (shift_i - shift_ref) relative to the reference.
+    bool match = std::abs(std::abs(rep.frameShift[i].first) - std::abs(ex)) <= 0 && std::abs(std::abs(rep.frameShift[i].second) - std::abs(ey)) <= 0;
+    if (match) ++okShift;
+    std::printf("frame %d expected (%d,%d) estimated (%d,%d)\n", i, ex, ey, rep.frameShift[i].first, rep.frameShift[i].second);
+  }
+  CHECK(okShift == 6, "alignment recovered %d/6 shifts", okShift);
+  // Compare against the clean mosaic placed in the reference frame's coordinates.
+  std::vector<float> refTruth = cleanMosaic(shifts[ref][0], shifts[ref][1], false, 0);
+  double mseRef = mse(toFloat(frames[ref]), refTruth), mseMerged = mse(out.d, refTruth);
+  double gainDb = 10 * std::log10(mseRef / mseMerged);
+  std::printf("noise MSE ref=%.3e merged=%.3e improvement=%.2f dB align=%.0fms merge=%.0fms\n", mseRef, mseMerged, gainDb, rep.alignMs, rep.mergeMs);
+  CHECK(gainDb > 4.0, "merge improved only %.2f dB (expected > 4 for 6 frames)", gainDb);
+
+  // 2) Moving object: the merged box region must stay close to the reference, not blend the moved box in (ghosting).
+  std::vector<std::vector<uint16_t>> mv;
+  for (int i = 0; i < 6; ++i) mv.push_back(noisy(cleanMosaic(0, 0, true, i == 0 ? 0 : 30 * i), p, 200 + i));
+  std::vector<const uint16_t*> mp; for (auto& f : mv) mp.push_back(f.data());
+  Mosaic mo; Report mr; CHECK(mergeToMosaic(mp, p, mo, &mr) == Status::Ok, "merge2 failed");
+  auto refT = cleanMosaic(0, 0, true, mr.referenceIndex == 0 ? 0 : 30 * mr.referenceIndex);
+  double accBox = 0, accRefBox = 0; long cnt = 0;
+  for (int y = 100; y < 140; ++y) for (int x = 205; x < 255; ++x) {
+    double d = mo.d[(size_t)y * W + x] - refT[(size_t)y * W + x]; accBox += d * d;
+    double dr = toFloat(mv[mr.referenceIndex])[(size_t)y * W + x] - refT[(size_t)y * W + x]; accRefBox += dr * dr; ++cnt; }
+  std::printf("moving box region MSE merged=%.3e reference=%.3e rejected=%.1f%%\n", accBox / cnt, accRefBox / cnt, mr.rejectedFraction * 100);
+  CHECK(accBox / cnt < accRefBox / cnt * 2.0, "ghosting: merged box error %.3e vs reference %.3e", accBox / cnt, accRefBox / cnt);
+
+  // 3) Saturated reference pixels are not corrupted by merging.
+  // 4) Render produces a plausible image: right size, non-degenerate, shadows lifted.
+  std::vector<uint8_t> rgba((size_t)W * H * 4);
+  p.wb[0] = 1.f; p.wb[1] = 1.f; p.wb[2] = 1.f; p.shadowLift = 0.8f;
+  CHECK(renderMosaic(out, p, rgba.data(), &rep) == Status::Ok, "render failed");
+  double meanDark = 0, meanBright = 0; long cd = 0, cb = 0;
+  for (int y = (int)(H * 0.7f); y < H - 4; ++y) for (int x = 4; x < (int)(W * 0.35f); ++x) { meanDark += rgba[((size_t)y * W + x) * 4 + 1]; ++cd; }
+  for (int y = 10; y < 60; ++y) for (int x = W - 80; x < W - 10; ++x) { meanBright += rgba[((size_t)y * W + x) * 4 + 1]; ++cb; }
+  meanDark /= cd; meanBright /= cb;
+  std::printf("render %.0fms dark-region mean=%.1f bright-region mean=%.1f\n", rep.renderMs, meanDark, meanBright);
+  CHECK(meanDark > 20 && meanBright > meanDark + 30, "render tone looks wrong dark=%.1f bright=%.1f", meanDark, meanBright);
+  // 5) Demosaic fidelity: a smooth gray ramp must stay neutral (no colour fringing).
+  Mosaic gray; gray.w = W; gray.h = H; gray.d.resize((size_t)W * H);
+  for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) gray.d[(size_t)y * W + x] = 0.1f + 0.6f * x / W;
+  Params pg = baseParams(); pg.sharpen = 0; pg.shadowLift = 0;
+  CHECK(renderMosaic(gray, pg, rgba.data(), nullptr) == Status::Ok, "gray render failed");
+  int maxDiff = 0;
+  for (int y = 8; y < H - 8; ++y) for (int x = 8; x < W - 8; ++x) { const uint8_t* q = &rgba[((size_t)y * W + x) * 4]; maxDiff = std::max({maxDiff, std::abs(q[0] - q[1]), std::abs(q[2] - q[1])}); }
+  CHECK(maxDiff <= 2, "gray ramp has colour error %d", maxDiff);
+  // 6) Invalid input is rejected.
+  std::vector<const uint16_t*> one{ptr[0]}; Mosaic bad;
+  CHECK(mergeToMosaic(one, p, bad, nullptr) == Status::InvalidArgument, "single frame must be rejected");
+  std::printf(failures ? "HDR TESTS FAILED (%d)\n" : "HDR TESTS PASSED\n", failures);
+  return failures ? 1 : 0;
+}

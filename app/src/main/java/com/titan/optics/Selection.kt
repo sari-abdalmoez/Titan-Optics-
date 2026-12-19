@@ -100,6 +100,53 @@ object Selection {
             }
     }
 
+    /**
+     * Forward transform for [android.view.TextureView.setTransform] (content in view coordinates to view).
+     *
+     * Camera2 already delivers SurfaceTexture/TextureView content rotated into the device's natural display
+     * orientation, and TextureView initially stretches that content over the whole view. This therefore must NOT
+     * rotate by the sensor orientation again (doing so showed the preview sideways). It only (1) undoes the
+     * stretch, (2) applies an optional display-rotation correction [extraRotation] (0 while the activity is
+     * portrait-locked), (3) uniformly scales to fill the view with a centred crop, and (4) mirrors the front camera.
+     *
+     * @param buffer camera stream size as configured (landscape sensor size, e.g. 1440x1080); the content the
+     *        TextureView shows is that size with width/height swapped.
+     * @return the 3x3 matrix as 9 row-major values (a b c / d e f / 0 0 1).
+     */
+    fun textureViewContentTransform(
+        buffer: Dim,
+        viewWidth: Float,
+        viewHeight: Float,
+        extraRotation: Int,
+        mirror: Boolean
+    ): FloatArray {
+        require(viewWidth > 0f && viewHeight > 0f)
+        val q = ((extraRotation % 360) + 360) % 360
+        require(q % 90 == 0) { "Rotation must be a quarter turn" }
+        // Upright (natural-orientation) content size: the short side is the width.
+        val uw = minOf(buffer.w, buffer.h).toFloat()
+        val uh = maxOf(buffer.w, buffer.h).toFloat()
+        val sideways = q == 90 || q == 270
+        val rw = if (sideways) uh else uw
+        val rh = if (sideways) uw else uh
+        val scale = maxOf(viewWidth / rw, viewHeight / rh)
+        val cos = when (q) { 90, 270 -> 0f; 180 -> -1f; else -> 1f }
+        val sin = when (q) { 90 -> 1f; 270 -> -1f; else -> 0f }
+        val kx = uw / viewWidth
+        val ky = uh / viewHeight
+        val a = scale * cos * kx
+        val b = -scale * sin * ky
+        val d = scale * sin * kx
+        val e = scale * cos * ky
+        val c = viewWidth / 2f - (a * viewWidth / 2f + b * viewHeight / 2f)
+        val f = viewHeight / 2f - (d * viewWidth / 2f + e * viewHeight / 2f)
+        return if (mirror) {
+            floatArrayOf(-a, -b, viewWidth - c, d, e, f, 0f, 0f, 1f)
+        } else {
+            floatArrayOf(a, b, c, d, e, f, 0f, 0f, 1f)
+        }
+    }
+
     /** Source-buffer to view transform: quarter-turn, center-crop, then optional front-camera mirror. */
     fun previewTransform(
         buffer: Dim,
@@ -243,6 +290,32 @@ object Selection {
 
     /** First preferred value the sensor reports, or null if none of them is available. */
     fun pickMode(available: IntArray, vararg preferred: Int): Int? = preferred.firstOrNull { available.contains(it) }
+
+    /** Only modes strictly above 720p are offered in the resolution sheet. */
+    fun isAbove720p(d: Dim): Boolean = minOf(d.w, d.h) > 720
+
+    /**
+     * Display category for a recording size. The category comes from the size itself, so the sheet never
+     * claims a mode the camera did not report.
+     */
+    fun videoCategory(d: Dim): String {
+        val w = maxOf(d.w, d.h)
+        val h = minOf(d.w, d.h)
+        return when {
+            w >= 4096 && h >= 2160 -> "DCI 4K"
+            w >= 3840 && h >= 2160 -> "UHD 4K"
+            w >= 2880 && h >= 1440 -> "3K"
+            w >= 2560 && h >= 1440 && w * 9 == h * 16 -> "QHD · 1440p"
+            w >= 2560 && h >= 1440 -> "2.5K"
+            h >= 1440 -> "1440p · 4:3"
+            w == 2048 && h == 1080 -> "2K"
+            w == 1920 && h == 1080 -> "Full HD"
+            w > 1920 && h >= 1080 -> "Full HD+"
+            h >= 1080 -> "Full HD · 4:3"
+            h > 720 && w > 1280 -> "HD+"
+            else -> "Other"
+        }
+    }
 
     fun videoLabel(d: Dim): String {
         val w = maxOf(d.w, d.h)

@@ -1,0 +1,379 @@
+#include "hdr_merge.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <new>
+#include <thread>
+
+namespace titanhdr {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+double msSince(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+constexpr int kTile = 16;        // tile size in half-resolution (per colour plane) pixels = 32 sensor pixels
+constexpr float kSat = 0.97f;    // samples at/above this normalised level are treated as clipped
+
+// Colour at each 2x2 raster position for every Camera2 CFA arrangement. 0=R 1=G 2=B.
+const int kCfaColor[4][4] = {{0, 1, 1, 2}, {1, 0, 2, 1}, {1, 2, 0, 1}, {2, 1, 1, 0}};
+
+inline int colorAt(int cfa, int x, int y) { return kCfaColor[cfa][((y & 1) << 1) | (x & 1)]; }
+
+template <class F>
+void parallelFor(int n, int threads, F fn) {
+  threads = std::max(1, std::min(threads, n));
+  if (threads == 1) { for (int i = 0; i < n; ++i) fn(i); return; }
+  std::vector<std::thread> pool;
+  std::atomic_int counter{0};
+  auto worker = [&]() { for (;;) { int i = counter.fetch_add(1); if (i >= n) break; fn(i); } };
+  try { for (int t = 1; t < threads; ++t) pool.emplace_back(worker); } catch (...) {}
+  worker();
+  for (auto& t : pool) t.join();
+}
+
+struct Plane {
+  int w = 0, h = 0;
+  std::vector<float> d;
+  float at(int x, int y) const {
+    x = std::min(std::max(x, 0), w - 1);
+    y = std::min(std::max(y, 0), h - 1);
+    return d[(size_t)y * w + x];
+  }
+};
+
+inline float norm(const Params& p, const uint16_t* f, int x, int y, int stride) {
+  const int pos = ((y & 1) << 1) | (x & 1);
+  const float range = std::max(1.f, p.white - p.black[pos]);
+  return ((float)f[(size_t)y * stride + x] - p.black[pos]) / range;
+}
+
+Plane makeProxy(const Params& p, const uint16_t* f, int W, int H, int stride) {
+  Plane out; out.w = W / 2; out.h = H / 2; out.d.resize((size_t)out.w * out.h);
+  for (int y = 0; y < out.h; ++y)
+    for (int x = 0; x < out.w; ++x) {
+      const int sx = 2 * x, sy = 2 * y;
+      out.d[(size_t)y * out.w + x] = 0.25f * (norm(p, f, sx, sy, stride) + norm(p, f, sx + 1, sy, stride) +
+                                               norm(p, f, sx, sy + 1, stride) + norm(p, f, sx + 1, sy + 1, stride));
+    }
+  return out;
+}
+
+Plane down2(const Plane& s) {
+  Plane o; o.w = std::max(1, s.w / 2); o.h = std::max(1, s.h / 2); o.d.resize((size_t)o.w * o.h);
+  for (int y = 0; y < o.h; ++y)
+    for (int x = 0; x < o.w; ++x)
+      o.d[(size_t)y * o.w + x] = 0.25f * (s.at(2 * x, 2 * y) + s.at(2 * x + 1, 2 * y) + s.at(2 * x, 2 * y + 1) + s.at(2 * x + 1, 2 * y + 1));
+  return o;
+}
+
+double sharpness(const Plane& s) {
+  double acc = 0;
+  for (int y = 1; y + 1 < s.h; y += 2)
+    for (int x = 1; x + 1 < s.w; x += 2)
+      acc += std::fabs(s.d[(size_t)y * s.w + x + 1] - s.d[(size_t)y * s.w + x - 1]) +
+             std::fabs(s.d[(size_t)(y + 1) * s.w + x] - s.d[(size_t)(y - 1) * s.w + x]);
+  return acc;
+}
+
+float sad(const Plane& ref, const Plane& alt, int x0, int y0, int x1, int y1, int dx, int dy) {
+  float acc = 0;
+  for (int y = y0; y < y1; ++y)
+    for (int x = x0; x < x1; ++x) acc += std::fabs(ref.at(x, y) - alt.at(x + dx, y + dy));
+  return acc;
+}
+
+struct Vec { int dx = 0, dy = 0; };
+
+// Coarse-to-fine block matching of every 16x16 (half-resolution) tile; vectors are in half-resolution pixels.
+std::vector<Vec> alignTiles(const Plane* const* pr, const Plane* const* pa, int tx, int ty, int threads) {
+  std::vector<Vec> v((size_t)tx * ty);
+  const int radius[3] = {1, 2, 4};
+  const int margin = 2;
+  parallelFor(ty, threads, [&](int j) {
+    for (int i = 0; i < tx; ++i) {
+      Vec cur;
+      for (int lvl = 2; lvl >= 0; --lvl) {
+        if (lvl < 2) { cur.dx *= 2; cur.dy *= 2; }
+        const int s = kTile >> lvl;
+        const int ox = (i * kTile) >> lvl, oy = (j * kTile) >> lvl;
+        const int x0 = ox - margin, y0 = oy - margin, x1 = ox + s + margin, y1 = oy + s + margin;
+        float best = 1e30f; Vec bv = cur;
+        // Prefer the carried vector on ties so flat regions do not wander.
+        const float zeroCost = sad(*pr[lvl], *pa[lvl], x0, y0, x1, y1, cur.dx, cur.dy);
+        best = zeroCost;
+        for (int dy = -radius[lvl]; dy <= radius[lvl]; ++dy)
+          for (int dx = -radius[lvl]; dx <= radius[lvl]; ++dx) {
+            if (!dx && !dy) continue;
+            const float c = sad(*pr[lvl], *pa[lvl], x0, y0, x1, y1, cur.dx + dx, cur.dy + dy);
+            if (c < best * 0.98f) { best = c; bv = {cur.dx + dx, cur.dy + dy}; }
+          }
+        cur = bv;
+      }
+      v[(size_t)j * tx + i] = cur;
+    }
+  });
+  return v;
+}
+
+}  // namespace
+
+Status mergeToMosaic(const std::vector<const uint16_t*>& frames, const Params& p, Mosaic& out, Report* rep) {
+  if (frames.size() < 2 || p.w < 64 || p.h < 64 || p.white <= 1.f) return Status::InvalidArgument;
+  for (auto* f : frames) if (!f) return Status::InvalidArgument;
+  const int W = p.w & ~1, H = p.h & ~1, stride = p.w;
+  const int hw = W / 2, hh = H / 2;
+  const int n = (int)frames.size();
+  const int threads = std::max(1, p.threads);
+
+  auto t0 = Clock::now();
+  // Build the pyramids frame by frame, moving the half-resolution proxy into level 0 (no duplicate copies).
+  std::vector<Plane> pyr[3];
+  int ref = 0; double bestSharp = -1;
+  try {
+    for (int i = 0; i < n; ++i) {
+      Plane pr0 = makeProxy(p, frames[i], W, H, stride);
+      const double sh = sharpness(pr0);
+      if (sh > bestSharp) { bestSharp = sh; ref = i; }
+      Plane l1 = down2(pr0), l2 = down2(l1);
+      pyr[0].push_back(std::move(pr0)); pyr[1].push_back(std::move(l1)); pyr[2].push_back(std::move(l2));
+    }
+  } catch (const std::bad_alloc&) { return Status::OutOfMemory; }
+  const int tx = (hw + kTile - 1) / kTile, ty = (hh + kTile - 1) / kTile;
+  std::vector<std::vector<Vec>> vec(n);
+  const Plane* const pr[3] = {&pyr[0][ref], &pyr[1][ref], &pyr[2][ref]};
+  for (int i = 0; i < n; ++i) {
+    if (i == ref) { vec[i].assign((size_t)tx * ty, Vec()); continue; }
+    const Plane* const pa[3] = {&pyr[0][i], &pyr[1][i], &pyr[2][i]};
+    vec[i] = alignTiles(pr, pa, tx, ty, threads);
+  }
+  if (rep) {
+    rep->referenceIndex = ref;
+    rep->alignMs = msSince(t0);
+    rep->frameShift.assign(n, {0, 0});
+    for (int i = 0; i < n; ++i) {
+      std::vector<int> xs, ys;
+      for (auto& v : vec[i]) { xs.push_back(v.dx); ys.push_back(v.dy); }
+      std::nth_element(xs.begin(), xs.begin() + xs.size() / 2, xs.end());
+      std::nth_element(ys.begin(), ys.begin() + ys.size() / 2, ys.end());
+      rep->frameShift[i] = {xs[xs.size() / 2] * 2, ys[ys.size() / 2] * 2};  // sensor pixels
+    }
+  }
+
+  auto t1 = Clock::now();
+  try { out.d.assign((size_t)W * H, 0.f); } catch (const std::bad_alloc&) { return Status::OutOfMemory; }
+  out.w = W; out.h = H;
+  std::vector<double> rejected(ty, 0.0), total(ty, 0.0);
+  parallelFor(ty, threads, [&](int j) {
+    constexpr int B = kTile + 2;  // tile plus a one-pixel border for the 3x3 disagreement average
+    std::vector<float> dd((size_t)B * B);
+    std::vector<float> sumV((size_t)4 * kTile * kTile), sumW((size_t)4 * kTile * kTile);
+    for (int i = 0; i < tx; ++i) {
+      const int px0 = i * kTile, py0 = j * kTile;
+      const int tw = std::min(kTile, hw - px0), th = std::min(kTile, hh - py0);
+      for (int pos = 0; pos < 4; ++pos)
+        for (int y = 0; y < th; ++y)
+          for (int x = 0; x < tw; ++x) {
+            const float r = norm(p, frames[ref], 2 * (px0 + x) + (pos & 1), 2 * (py0 + y) + (pos >> 1), stride);
+            sumV[(size_t)pos * kTile * kTile + y * kTile + x] = r;
+            sumW[(size_t)pos * kTile * kTile + y * kTile + x] = 1.f;
+          }
+      for (int f = 0; f < n; ++f) {
+        if (f == ref) continue;
+        const Vec v = vec[f][(size_t)j * tx + i];
+        for (int pos = 0; pos < 4; ++pos) {
+          const int cx = pos & 1, cy = pos >> 1;
+          auto sample = [&](const uint16_t* fr, int qx, int qy, bool& ok) {
+            if (qx < 0 || qy < 0 || qx >= hw || qy >= hh) { ok = false; return 0.f; }
+            return norm(p, fr, 2 * qx + cx, 2 * qy + cy, stride);
+          };
+          for (int y = -1; y <= th; ++y)
+            for (int x = -1; x <= tw; ++x) {
+              bool okR = true, okA = true;
+              const float r = sample(frames[ref], std::min(std::max(px0 + x, 0), hw - 1), std::min(std::max(py0 + y, 0), hh - 1), okR);
+              const float a = sample(frames[f], px0 + x + v.dx, py0 + y + v.dy, okA);
+              const float d = okA ? (a - r) : 0.f;
+              dd[(size_t)(y + 1) * B + (x + 1)] = d * d;
+            }
+          for (int y = 0; y < th; ++y)
+            for (int x = 0; x < tw; ++x) {
+              bool okA = true;
+              const int ax = px0 + x + v.dx, ay = py0 + y + v.dy;
+              const float a = sample(frames[f], ax, ay, okA);
+              const size_t k = (size_t)pos * kTile * kTile + y * kTile + x;
+              total[j] += 1;
+              const float r = norm(p, frames[ref], 2 * (px0 + x) + cx, 2 * (py0 + y) + cy, stride);
+              if (!okA || a >= kSat || r >= kSat) { rejected[j] += 1; continue; }
+              float acc = 0;
+              for (int yy = 0; yy < 3; ++yy) for (int xx = 0; xx < 3; ++xx) acc += dd[(size_t)(y + yy) * B + (x + xx)];
+              const float meanD2 = acc / 9.f;
+              const float var = p.noiseS[pos] * std::max(r, 0.f) + p.noiseO[pos] + 1e-7f;
+              const float ratio = meanD2 / (2.f * var);
+              const float w = std::exp(-0.5f * ratio / (p.rejectK * p.rejectK));
+              if (w < 0.1f) rejected[j] += 1;
+              sumV[k] += w * a;
+              sumW[k] += w;
+            }
+        }
+        // Row 0 of dd is rebuilt per (frame,pos); nothing carries over.
+      }
+      for (int pos = 0; pos < 4; ++pos)
+        for (int y = 0; y < th; ++y)
+          for (int x = 0; x < tw; ++x) {
+            const size_t k = (size_t)pos * kTile * kTile + y * kTile + x;
+            const int sx = 2 * (px0 + x) + (pos & 1), sy = 2 * (py0 + y) + (pos >> 1);
+            out.d[(size_t)sy * W + sx] = sumV[k] / sumW[k];
+          }
+    }
+  });
+  if (rep) {
+    rep->mergeMs = msSince(t1);
+    double r = 0, t = 0; for (int j = 0; j < ty; ++j) { r += rejected[j]; t += total[j]; }
+    rep->rejectedFraction = t > 0 ? r / t : 0;
+  }
+  return Status::Ok;
+}
+
+namespace {
+
+// Malvar-He-Cutler demosaic of one pixel. Reads reflect at the borders with parity preserved.
+struct Mos {
+  const float* d; int w, h, cfa;
+  float m(int x, int y) const {
+    if (x < 0) x = -x;
+    if (x >= w) x = 2 * (w - 1) - x;
+    if (y < 0) y = -y;
+    if (y >= h) y = 2 * (h - 1) - y;
+    x = std::min(std::max(x, 0), w - 1); y = std::min(std::max(y, 0), h - 1);
+    return d[(size_t)y * w + x];
+  }
+};
+
+void demosaicPixel(const Mos& s, int x, int y, float rgb[3]) {
+  auto M = [&](int dx, int dy) { return s.m(x + dx, y + dy); };
+  const int c = colorAt(s.cfa, x, y);
+  const float c0 = M(0, 0);
+  auto gAtRB = [&]() {
+    return (-M(0, -2) + 2 * M(0, -1) - M(-2, 0) + 2 * M(-1, 0) + 4 * c0 + 2 * M(1, 0) - M(2, 0) + 2 * M(0, 1) - M(0, 2)) / 8.f;
+  };
+  auto otherAtRB = [&]() {  // R at B or B at R
+    return (-1.5f * M(0, -2) + 2 * M(-1, -1) + 2 * M(1, -1) - 1.5f * M(-2, 0) + 6 * c0 - 1.5f * M(2, 0) + 2 * M(-1, 1) + 2 * M(1, 1) - 1.5f * M(0, 2)) / 8.f;
+  };
+  auto horizAtG = [&]() {  // colour that sits left/right of this green
+    return (0.5f * M(0, -2) - M(-1, -1) - M(1, -1) - M(-2, 0) + 4 * M(-1, 0) + 5 * c0 + 4 * M(1, 0) - M(2, 0) - M(-1, 1) - M(1, 1) + 0.5f * M(0, 2)) / 8.f;
+  };
+  auto vertAtG = [&]() {   // colour that sits above/below this green
+    return (0.5f * M(-2, 0) - M(-1, -1) - M(-1, 1) - M(0, -2) + 4 * M(0, -1) + 5 * c0 + 4 * M(0, 1) - M(0, 2) - M(1, -1) - M(1, 1) + 0.5f * M(2, 0)) / 8.f;
+  };
+  if (c == 0) { rgb[0] = c0; rgb[1] = gAtRB(); rgb[2] = otherAtRB(); }
+  else if (c == 2) { rgb[2] = c0; rgb[1] = gAtRB(); rgb[0] = otherAtRB(); }
+  else {
+    rgb[1] = c0;
+    if (colorAt(s.cfa, x + 1, y) == 0) { rgb[0] = horizAtG(); rgb[2] = vertAtG(); }
+    else { rgb[2] = horizAtG(); rgb[0] = vertAtG(); }
+  }
+}
+
+inline float oetf(float v) {
+  v = std::min(std::max(v, 0.f), 1.f);
+  return v <= 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1.f / 2.4f) - 0.055f;
+}
+
+}  // namespace
+
+Status renderMosaic(const Mosaic& m, const Params& p, uint8_t* rgba, Report* rep) {
+  if (!rgba || m.w < 64 || m.h < 64 || m.d.size() != (size_t)m.w * m.h) return Status::InvalidArgument;
+  auto t0 = Clock::now();
+  const int W = m.w, H = m.h;
+  const Mos s{m.d.data(), W, H, p.cfa};
+  // Low-resolution luminance of the merged mosaic drives a smooth shadow-lift gain map (cells of 16x16 sensor pixels).
+  const int cell = 16, gx = (W + cell - 1) / cell, gy = (H + cell - 1) / cell;
+  std::vector<float> base((size_t)gx * gy, 0.f), tmp((size_t)gx * gy, 0.f);
+  for (int j = 0; j < gy; ++j)
+    for (int i = 0; i < gx; ++i) {
+      double acc = 0; int cnt = 0;
+      for (int y = j * cell; y < std::min(H, (j + 1) * cell); ++y)
+        for (int x = i * cell; x < std::min(W, (i + 1) * cell); ++x) {
+          const int c = colorAt(p.cfa, x, y);
+          acc += m.d[(size_t)y * W + x] * p.wb[c] * (c == 1 ? 0.5 : 0.25) * (c == 1 ? 1.0 : 1.0);
+          ++cnt;
+        }
+      // Weights above give G 0.5 per sample but there are two G per four samples: normalise to mean luma.
+      base[(size_t)j * gx + i] = (float)(acc / std::max(1, cnt) * 2.0);
+    }
+  for (int pass = 0; pass < 3; ++pass) {  // wide blur keeps the gain smooth so local contrast is untouched
+    for (int j = 0; j < gy; ++j)
+      for (int i = 0; i < gx; ++i) {
+        float a = 0; int c = 0;
+        for (int dj = -1; dj <= 1; ++dj) for (int di = -1; di <= 1; ++di) {
+          int jj = std::min(std::max(j + dj, 0), gy - 1), ii = std::min(std::max(i + di, 0), gx - 1);
+          a += base[(size_t)jj * gx + ii]; ++c;
+        }
+        tmp[(size_t)j * gx + i] = a / c;
+      }
+    base.swap(tmp);
+  }
+  const float target = 0.22f, expo = std::max(0.05f, p.exposureGain);
+  const float expn = 0.5f * std::min(std::max(p.shadowLift, 0.f), 1.f);
+  std::vector<float> gain((size_t)gx * gy);
+  for (size_t k = 0; k < gain.size(); ++k) {
+    const float lum = std::max(base[k] * expo, 0.01f);
+    gain[k] = lum < target ? std::min(4.f, std::pow(target / lum, expn)) : 1.f;
+  }
+  auto gainAt = [&](int x, int y) {
+    const float fx = (x + 0.5f) / cell - 0.5f, fy = (y + 0.5f) / cell - 0.5f;
+    int i0 = (int)std::floor(fx), j0 = (int)std::floor(fy);
+    const float ax = fx - i0, ay = fy - j0;
+    auto g = [&](int i, int j) { i = std::min(std::max(i, 0), gx - 1); j = std::min(std::max(j, 0), gy - 1); return gain[(size_t)j * gx + i]; };
+    return (1 - ay) * ((1 - ax) * g(i0, j0) + ax * g(i0 + 1, j0)) + ay * ((1 - ax) * g(i0, j0 + 1) + ax * g(i0 + 1, j0 + 1));
+  };
+
+  const int strip = 64, nstrips = (H + strip - 1) / strip;
+  const float sh = std::min(std::max(p.sharpen, 0.f), 1.f) * 0.8f;
+  parallelFor(nstrips, std::max(1, p.threads), [&](int sIdx) {
+    const int y0 = sIdx * strip, y1 = std::min(H, y0 + strip);
+    const int r0 = std::max(0, y0 - 1), r1 = std::min(H, y1 + 1);
+    const int rows = r1 - r0;
+    std::vector<float> buf((size_t)rows * W * 3);
+    for (int y = r0; y < r1; ++y)
+      for (int x = 0; x < W; ++x) {
+        float c[3]; demosaicPixel(s, x, y, c);
+        float cam[3] = {std::max(c[0], 0.f) * p.wb[0], std::max(c[1], 0.f) * p.wb[1], std::max(c[2], 0.f) * p.wb[2]};
+        float lin[3];
+        for (int k = 0; k < 3; ++k) lin[k] = std::max(0.f, p.ccm[k * 3] * cam[0] + p.ccm[k * 3 + 1] * cam[1] + p.ccm[k * 3 + 2] * cam[2]);
+        const float g = expo * gainAt(x, y);
+        float* o = &buf[((size_t)(y - r0) * W + x) * 3];
+        for (int k = 0; k < 3; ++k) {
+          float v = oetf(lin[k] * g);
+          // Gentle S-curve in the display domain: more mid contrast, black and white untouched.
+          const float sm = v * v * (3.f - 2.f * v);
+          o[k] = v + 0.25f * (sm - v);
+        }
+      }
+    for (int y = y0; y < y1; ++y)
+      for (int x = 0; x < W; ++x) {
+        const float* c = &buf[((size_t)(y - r0) * W + x) * 3];
+        float out[3] = {c[0], c[1], c[2]};
+        if (sh > 0.f) {
+          auto lumaAt = [&](int xx, int yy) {
+            xx = std::min(std::max(xx, 0), W - 1); yy = std::min(std::max(yy, r0), r1 - 1);
+            const float* q = &buf[((size_t)(yy - r0) * W + xx) * 3];
+            return 0.2126f * q[0] + 0.7152f * q[1] + 0.0722f * q[2];
+          };
+          const float centre = lumaAt(x, y);
+          const float blur = (4 * centre + 2 * (lumaAt(x - 1, y) + lumaAt(x + 1, y) + lumaAt(x, y - 1) + lumaAt(x, y + 1)) +
+                              lumaAt(x - 1, y - 1) + lumaAt(x + 1, y - 1) + lumaAt(x - 1, y + 1) + lumaAt(x + 1, y + 1)) / 16.f;
+          const float delta = std::min(0.06f, std::max(-0.06f, (centre - blur) * sh));
+          for (int k = 0; k < 3; ++k) out[k] += delta;
+        }
+        uint8_t* q = &rgba[((size_t)y * W + x) * 4];
+        for (int k = 0; k < 3; ++k) q[k] = (uint8_t)std::lround(std::min(std::max(out[k], 0.f), 1.f) * 255.f);
+        q[3] = 255;
+      }
+  });
+  if (rep) rep->renderMs = msSince(t0);
+  return Status::Ok;
+}
+
+}  // namespace titanhdr

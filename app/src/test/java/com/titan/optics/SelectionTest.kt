@@ -17,8 +17,7 @@ class SelectionTest {
     fun videoDefaultsToLargestSafeModeOrSmallestAvailableWhenNoFullHdExists() {
         val options = listOf(Dim(3840, 2160), Dim(2560, 1440), Dim(1280, 720))
         assertEquals(2, Selection.defaultVideoIndex(options))
-        val noFullHd = listOf(Dim(3840, 2160), Dim(2560, 1440))
-        assertEquals(Dim(2560, 1440), noFullHd[Selection.defaultVideoIndex(noFullHd)])
+        assertEquals(0, Selection.defaultVideoIndex(listOf(Dim(3840, 2160), Dim(2560, 1440))))
     }
 
     @Test
@@ -361,5 +360,47 @@ class SelectionTest {
         assertEquals(270, Selection.mediaOrientation(270, true, 0))
         assertEquals(0, Selection.mediaOrientation(270, true, 90))
         assertEquals(180, Selection.mediaOrientation(90, false, 270))
+    }
+
+    @Test
+    fun textureViewContentTransformKeepsAspectAndCoversTheView() {
+        val buffers = listOf(Dim(1920, 1080), Dim(1440, 1080))
+        val views = listOf(720f to 1280f, 720f to 960f, 720f to 1500f)
+        for (buffer in buffers) for ((w, h) in views) for (q in listOf(0, 90, 180, 270)) for (mirror in listOf(false, true)) {
+            val m = Selection.textureViewContentTransform(buffer, w, h, q, mirror)
+            val xs = ArrayList<Float>(); val ys = ArrayList<Float>()
+            for ((x, y) in listOf(0f to 0f, w to 0f, 0f to h, w to h)) {
+                xs += m[0] * x + m[1] * y + m[2]
+                ys += m[3] * x + m[4] * y + m[5]
+            }
+            assertTrue(xs.min() <= 0.01f && xs.max() >= w - 0.01f)
+            assertTrue(ys.min() <= 0.01f && ys.max() >= h - 0.01f)
+            val uw = minOf(buffer.w, buffer.h).toFloat(); val uh = maxOf(buffer.w, buffer.h).toFloat()
+            val expected = if (q == 90 || q == 270) uh / uw else uw / uh
+            assertEquals(expected, (xs.max() - xs.min()) / (ys.max() - ys.min()), 0.001f)
+        }
+    }
+
+    @Test
+    fun textureViewContentTransformIsIdentityForMatchingPortraitBuffer() {
+        val m = Selection.textureViewContentTransform(Dim(1920, 1080), 720f, 1280f, 0, false)
+        assertEquals(1f, m[0], 1e-4f); assertEquals(1f, m[4], 1e-4f)
+        assertEquals(0f, m[2], 1e-3f); assertEquals(0f, m[5], 1e-3f)
+        val mirrored = Selection.textureViewContentTransform(Dim(1920, 1080), 720f, 1280f, 0, true)
+        assertEquals(-1f, mirrored[0], 1e-4f); assertEquals(720f, mirrored[2], 1e-3f)
+    }
+
+    @Test
+    fun resolutionSheetExcludes720pAndBelowAndCategorisesSizes() {
+        assertTrue(!Selection.isAbove720p(Dim(1280, 720)))
+        assertTrue(!Selection.isAbove720p(Dim(640, 480)))
+        assertTrue(Selection.isAbove720p(Dim(1600, 900)))
+        assertEquals("HD+", Selection.videoCategory(Dim(1600, 900)))
+        assertEquals("Full HD", Selection.videoCategory(Dim(1920, 1080)))
+        assertEquals("Full HD+", Selection.videoCategory(Dim(2400, 1080)))
+        assertEquals("2K", Selection.videoCategory(Dim(2048, 1080)))
+        assertEquals("QHD · 1440p", Selection.videoCategory(Dim(2560, 1440)))
+        assertEquals("UHD 4K", Selection.videoCategory(Dim(3840, 2160)))
+        assertEquals("DCI 4K", Selection.videoCategory(Dim(4096, 2160)))
     }
 }

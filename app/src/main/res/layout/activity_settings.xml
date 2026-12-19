@@ -109,7 +109,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             style="@style/SettingsSection"
-            android:text="DISPLAY" />
+            android:text="CAMERA CONTROLS &amp; PRO TOOLS" />
 
         <LinearLayout
             android:id="@+id/row_grid"
@@ -232,7 +232,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             style="@style/SettingsSection"
-            android:text="PHOTO CAPTURE" />
+            android:text="PHOTO · HDR &amp; PROCESSING" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -273,7 +273,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             style="@style/SettingsSection"
-            android:text="PHOTO AI" />
+            android:text="AI &amp; SMART FOCUS" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -352,7 +352,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             style="@style/SettingsSection"
-            android:text="STABILIZATION" />
+            android:text="VIDEO · STABILIZATION" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -415,7 +415,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             style="@style/SettingsSection"
-            android:text="DIAGNOSTICS" />
+            android:text="APP · DIAGNOSTICS" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -449,7 +449,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             style="@style/SettingsSection"
-            android:text="VIDEO QUALITY" />
+            android:text="VIDEO · QUALITY &amp; GPU" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -553,7 +553,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             style="@style/SettingsSection"
-            android:text="VIDEO" />
+            android:text="VIDEO · CODEC" />
 
         <LinearLayout
             android:layout_width="match_parent"
