@@ -164,22 +164,18 @@ object GlPhotoProcessor {
                         var tilePerson: Bitmap? = null
                         var restored: Bitmap? = null
                         try {
-                            val decodedSource = regionDecoder.decodeRegion(region, options)
-                                ?: error("JPEG tile decode failed at $x,$y")
-                            sourceTile = decodedSource
-                            val decodedBase = cropProxy(base, region, w, h)
-                                ?: error("Base proxy unavailable at $x,$y")
-                            tileBase = decodedBase
+                            sourceTile = regionDecoder.decodeRegion(region, options) ?: error("JPEG tile decode failed at $x,$y")
+                            tileBase = cropProxy(base, region, w, h)
                             tileFace = cropProxy(aiHints?.faceMask, region, w, h)
                             tileHair = cropProxy(aiHints?.hairMask, region, w, h)
                             tilePerson = cropProxy(aiHints?.personMask, region, w, h)
 
                             val useNaf = nafNetEnabled && stats.p50 < 105
                             restored = if (useNaf) NafNetGpuDenoiser.restore(
-                                context, decodedSource, tileFace, tileHair
+                                context, sourceTile, tileFace, tileHair
                             ) else null
-                            val renderSource = restored ?: decodedSource
-                            val draw = gl.draw(renderSource, decodedBase, tileFace, tileHair, tilePerson, tone, grade, tuning, portraitEnabled)
+                            val renderSource = restored ?: sourceTile
+                            val draw = gl.draw(renderSource, tileBase, tileFace, tileHair, tilePerson, tone, grade, tuning, portraitEnabled)
 
                             // Only the core is copied. The 24px context border lets the spatial filter
                             // see real neighboring pixels and prevents seams between independently processed tiles.
@@ -550,8 +546,6 @@ object GlPhotoProcessor {
                     EGL14.eglTerminate(display)
                 }
                 // Cleanup must not hide the result.
-            } catch (_: Exception) {
-                // EGL cleanup is best-effort; preserve the processing result.
             }
         }
 
