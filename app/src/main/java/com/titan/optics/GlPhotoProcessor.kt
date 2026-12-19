@@ -179,7 +179,8 @@ object GlPhotoProcessor {
                                 context, sourceTile, tileFace, tileHair
                             ) else null
                             val renderSource = restored ?: sourceTile
-                            val draw = gl.draw(renderSource, tileBase, tileFace, tileHair, tilePerson, tone, grade, tuning, portraitEnabled)
+                            val baseTile = tileBase ?: error("Base proxy tile decode failed")
+                            val draw = gl.draw(renderSource, baseTile, tileFace, tileHair, tilePerson, tone, grade, tuning, portraitEnabled)
 
                             // Only the core is copied. The 24px context border lets the spatial filter
                             // see real neighboring pixels and prevents seams between independently processed tiles.
@@ -550,6 +551,8 @@ object GlPhotoProcessor {
                     EGL14.eglTerminate(display)
                 }
                 // Cleanup must not hide the result.
+            } catch (_: Exception) {
+                // EGL teardown is best-effort; never mask the processing result.
             }
         }
 

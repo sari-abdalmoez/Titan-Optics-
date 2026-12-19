@@ -565,6 +565,7 @@ class GlRenderer(
     }
 
     private companion object {
+        private const val PREVIEW_TAG = "TitanPreview"
         /** EGL_RECORDABLE_ANDROID from EGL_ANDROID_recordable (not exposed as a constant by EGL14). */
         const val EGL_RECORDABLE_ANDROID = 0x3142
         /** The luminance histogram readback (a GPU sync point) runs on one frame in this many. */

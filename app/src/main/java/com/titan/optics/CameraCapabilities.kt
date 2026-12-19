@@ -73,7 +73,7 @@ object CameraCapabilities {
                     CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING
                 ),
                 tonemapModes = c.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0),
-                colorCorrectionModes = c.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_MODES) ?: IntArray(0),
+                colorCorrectionModes = IntArray(0), // API 36 key; compileSdk is 35.
                 isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
                 exposureRangeNs = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
                 photoSizes = map.getOutputSizes(ImageFormat.JPEG).toDims(),
@@ -96,8 +96,9 @@ object CameraCapabilities {
                 previewMaxFps = previewMaxFps(map),
                 rawSizes = rawSizes,
                 rawSupported = rawSizes.isNotEmpty(),
-                fpsRangeSessionParameterSupported = c.get(CameraCharacteristics.REQUEST_AVAILABLE_SESSION_KEYS)
-                    ?.contains(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE) == true
+                fpsRangeSessionParameterSupported = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    c.getAvailableSessionKeys()?.contains(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE) == true
+                } else false
             )
         } catch (e: CameraAccessException) {
             null
