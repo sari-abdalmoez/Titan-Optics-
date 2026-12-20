@@ -101,6 +101,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private lateinit var shutter: ShutterView
     private lateinit var pauseBtn: ImageButton
     private lateinit var flipBtn: ImageButton
+    private lateinit var toolsBtn: ImageButton
     private lateinit var modePhoto: TextView
     private lateinit var modeVideo: TextView
     private lateinit var modeMore: TextView
@@ -124,6 +125,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private var info: CamInfo? = null
     private var preferBack = true
     private var running = false
+    @Volatile private var activityResumed = false
     private var previewDim = Dim(1440, 1080)
     private var settings = CaptureSettings(photo = Dim(1, 1), video = Dim(1, 1))
     private var photoOptions: List<Dim> = emptyList()
@@ -144,6 +146,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private var astroActive = false
     private var astroCapturing = false
     private var astroStacking = false
+    private var astroCaptureFolder: File? = null
     private lateinit var astroBanner: TextView
     private var astroStackCoordinator: AstroStackCoordinator? = null
     private var gl: GlRenderer? = null
@@ -260,6 +263,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         shutter = findViewById(R.id.shutter)
         pauseBtn = findViewById(R.id.pause_btn)
         flipBtn = findViewById(R.id.flip_btn)
+        toolsBtn = findViewById(R.id.tools_btn)
         modePhoto = findViewById(R.id.mode_photo)
         modeVideo = findViewById(R.id.mode_video)
         modeMore = findViewById(R.id.mode_more)
@@ -281,6 +285,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         orientationListener?.enable()
         grid.visibility = if (prefs.grid) View.VISIBLE else View.GONE
         updateProPanel() // Refresh Pro scope toggles after returning from Settings.
@@ -297,6 +302,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     override fun onPause() {
+        activityResumed = false
         super.onPause()
         orientationListener?.disable()
         probeToken++          // a video test interrupted by leaving the app must not record false failures
@@ -961,19 +967,19 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(22).toFloat()
-            setColor(0xFFF4D44D.toInt())
+            setColor(0x40FFFFFF)
         }
     }
 
     private fun updateModeUi() {
         val isPhoto = settings.mode != Mode.VIDEO
-        modePhoto.setTextColor(if (isPhoto && !astroActive) Color.BLACK else Ui.GREY)
+        modePhoto.setTextColor(if (isPhoto && !astroActive) Ui.YELLOW else Ui.WHITE_SOFT)
         modePhoto.setTypeface(null, if (isPhoto && !astroActive) Typeface.BOLD else Typeface.NORMAL)
         modePhoto.background = modeSelectionBackground(isPhoto && !astroActive)
-        modeVideo.setTextColor(if (!isPhoto) Color.BLACK else Ui.GREY)
+        modeVideo.setTextColor(if (!isPhoto) Ui.YELLOW else Ui.WHITE_SOFT)
         modeVideo.setTypeface(null, if (!isPhoto) Typeface.BOLD else Typeface.NORMAL)
         modeVideo.background = modeSelectionBackground(!isPhoto)
-        modeMore.setTextColor(if (astroActive) Color.BLACK else Ui.GREY)
+        modeMore.setTextColor(if (astroActive) Ui.YELLOW else Ui.WHITE_SOFT)
         modeMore.setTypeface(null, if (astroActive) Typeface.BOLD else Typeface.NORMAL)
         modeMore.background = modeSelectionBackground(astroActive)
         modeVideo.visibility = if (videoAvailable()) View.VISIBLE else View.GONE
@@ -1018,9 +1024,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         focusModeBtn.text = if (fOn) "F✓" else "F"
         focusModeBtn.setTextColor(if (fOn) Color.BLACK else Ui.WHITE)
         focusModeBtn.background = GradientDrawable().apply {
-            cornerRadius = dp(10).toFloat()
-            setColor(if (fOn) Ui.YELLOW else Color.rgb(38, 38, 42))
-            setStroke(dp(1), if (fOn) Ui.YELLOW else Color.DKGRAY)
+            shape = GradientDrawable.OVAL
+            setColor(if (fOn) Ui.YELLOW else Color.argb(179, 28, 28, 30))
         }
         focusModeBtn.alpha = if (recording) 0.45f else 1f
         focusModeBtn.isEnabled = !recording
@@ -1062,13 +1067,14 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private fun updateFlipVisibility() {
         val both = CameraCapabilities.pickFront(cameras) != null && CameraCapabilities.pickBack(cameras) != null
-        flipBtn.visibility = if (both) View.VISIBLE else View.GONE
+        flipBtn.visibility = if (both) View.VISIBLE else View.INVISIBLE
     }
 
     private fun setupClicks() {
         shutter.setOnClickListener { onShutter() }
         thumb.setOnClickListener { openLatest() }
         flipBtn.setOnClickListener { switchCamera() }
+        toolsBtn.setOnClickListener { showCameraTools() }
         flashBtn.setOnClickListener {
             if (settings.mode == Mode.VIDEO) {
                 if (info?.eisAvailable == true) toggleEis()
@@ -1227,7 +1233,9 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
         if (settings.mode != Mode.VIDEO) {
             if (hdrRunning) {
-                engine.cancelHdr()
+                // A second shutter tap must never cancel an in-flight burst or merge.
+                // Cancellation is an explicit recovery action, not the primary capture button.
+                toast("HDR is still capturing or processing. Please wait for the finished image.")
                 return
             }
             if (countdown > 0) {
@@ -1320,7 +1328,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         astroBanner.text = "✦ ASTRO MODE · tap shutter to capture RAW frames"
         astroBanner.visibility = View.VISIBLE
         modeMore.text = "ASTRO"
-        toast("Astro mode ready · 12 RAW frames will stack automatically")
+        toast("Astro mode ready · up to 15 RAW frames will stack automatically")
     }
 
     private fun exitAstroMode() {
@@ -1340,10 +1348,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val profile = DeviceProfile.read(this)
         val mode = AstroNative.recommendMode(profile)
         val chosen = inf.rawSizes.sortedByDescending { it.area }.firstOrNull { size ->
-            val plan = AstroNative.planStack(size.w, size.h, 12, profile, mode)
+            val plan = AstroNative.planStack(size.w, size.h, ASTRO_FRAME_COUNT, profile, mode)
             // Budget for each DNG+linear frame, the stacked F32 master, PNG export,
             // and one temporary MediaStore copy of a DNG while publishing it.
-            val estimatedBytes = size.area * (6L * 12L + 12L)
+            val estimatedBytes = size.area * (6L * ASTRO_FRAME_COUNT + 12L)
             val availableBytes = runCatching { StatFs(filesDir.absolutePath).availableBytes }.getOrDefault(0L)
             plan?.feasible == true && availableBytes > estimatedBytes + 256L * 1024L * 1024L
         }
@@ -1352,10 +1360,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             return
         }
         val folder = File(filesDir, "astro/capture-${System.currentTimeMillis()}")
+        astroCaptureFolder = folder
         astroCapturing = true
         astroBanner.text = "ASTRO · preparing RAW capture…"
         astroBanner.visibility = View.VISIBLE
-        engine.captureAstro(12, folder, chosen)
+        engine.captureAstro(ASTRO_FRAME_COUNT, folder, chosen)
     }
 
     override fun onAstroCaptureProgress(done: Int, total: Int) {
@@ -1374,6 +1383,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         runOnUiThread {
             astroCapturing = false
             if (frames.size < 3) {
+                // An unusable partial burst cannot be stacked; remove its private RAW/DNG files
+                // so repeated camera failures do not silently consume storage.
+                runCatching { astroCaptureFolder?.deleteRecursively() }
+                astroCaptureFolder = null
                 astroBanner.text = "ASTRO · ${error ?: "Not enough RAW frames"}"
                 toast(error ?: "Not enough RAW frames to stack")
                 return@runOnUiThread
@@ -1384,7 +1397,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             astroStacking = true
             // RAW frames stay in app-private storage while stacking. Only the final stacked image is
             // published to the gallery, so the user never receives a folder of unmerged frames.
-            val captureFolder = frames.first().rawFile.parentFile
+            val captureFolder = frames.first().rawFile.parentFile ?: astroCaptureFolder
             astroBanner.text = "ASTRO · stacking ${frames.size} RAW frames…"
             val coordinator = AstroStackCoordinator(this, object : AstroStackCoordinator.Callback {
                 override fun onProgress(done: Int, total: Int) {
@@ -1414,6 +1427,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                             if (saved != null) runCatching { captureFolder?.deleteRecursively() }
                             runOnUiThread {
                                 if (saved != null) {
+                                    astroCaptureFolder = null
                                     astroBanner.text = "✦ ASTRO COMPLETE · ${frames.size} RAW frames stacked into 1 image"
                                     toast("Astro image saved to Pictures/TitanOptics/Astro")
                                 } else {
@@ -2024,6 +2038,166 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         dialog.show()
     }
 
+    /**
+     * "Camera tools" sheet (the ... button): one tile per existing camera function. Every tile calls the same
+     * function as the matching toolbar button / dialog and shows the live state; unsupported tools are dimmed
+     * and explain why when tapped.
+     */
+    private fun showCameraTools() {
+        val inf = info ?: return
+        if (recording) return
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(20))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(238, 28, 28, 30))
+                cornerRadii = floatArrayOf(dp(28).toFloat(), dp(28).toFloat(), dp(28).toFloat(), dp(28).toFloat(), 0f, 0f, 0f, 0f)
+            }
+        }
+        val gridBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val evBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(gridBox) }
+        val isVideo = settings.mode == Mode.VIDEO
+
+        class Tool(
+            val label: String, val value: String, val icon: Int, val glyph: String?, val active: Boolean,
+            val enabled: Boolean, val unavailable: String, val closes: Boolean, val action: () -> Unit
+        )
+
+        fun tools(): List<Tool> {
+            val list = mutableListOf<Tool>()
+            list += Tool("Flash", if (inf.hasFlash) settings.flash.label else "N/A", R.drawable.ic_flash, null,
+                inf.hasFlash && settings.flash != FlashMode.OFF, inf.hasFlash && !isVideo,
+                if (isVideo) "Flash is used for photos" else "This camera has no flash", false) { cycleFlash() }
+            list += Tool("Timer", when (timerIndex) { 1 -> "3s"; 2 -> "10s"; else -> "Off" }, R.drawable.ic_timer, null,
+                timerIndex != 0, true, "", false) { cycleTimer() }
+            list += Tool("Exposure", String.format(Locale.US, "%+.1f", settings.ev * inf.evStep), R.drawable.ic_exposure, null,
+                settings.ev != 0, inf.evMax > inf.evMin, "Exposure compensation is not supported", false) {
+                evBox.visibility = if (evBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            }
+            list += Tool("Aspect", if (ratio169) "16:9" else "4:3", R.drawable.ic_aspect, null,
+                false, !isVideo, "Aspect applies to photos", false) { toggleRatio() }
+            list += Tool("HDR", if (prefs.hdr) "On" else "Off", 0, "HDR", prefs.hdr,
+                !isVideo && hdrSupported(inf), if (isVideo) "HDR is a photo feature" else "HDR is not supported by this camera's exposure range", false) { toggleHdr() }
+            list += Tool("Filters", settings.filter.label, R.drawable.ic_filter, null,
+                settings.filter != CinematicFilter.ORIGINAL, true, "", true) { showFilterDialog() }
+            list += Tool("Grid", if (prefs.grid) "On" else "Off", R.drawable.ic_grid, null, prefs.grid, true, "", false) { toggleGrid() }
+            list += Tool("Smart Focus", if (prefs.smartFocus) "On" else "Off", 0, "ƒ", prefs.smartFocus,
+                settings.mode != Mode.PRO, "Exit Pro mode to use Smart Focus", false) { toggleSmartFocus() }
+            if (inf.oisAvailable) list += Tool("OIS", if (settings.ois) "On" else "Off", 0, "OIS", settings.ois, true, "", false) { toggleOis() }
+            if (inf.eisAvailable) list += Tool("EIS", if (settings.eis) "On" else "Off", 0, "EIS", settings.eis, true, "", false) { toggleEis() }
+            list += Tool("Pro", if (settings.mode == Mode.PRO) "On" else "", R.drawable.ic_pro, null, settings.mode == Mode.PRO,
+                proAvailable(inf), "Pro mode is not available on this camera", true) { enterPro() }
+            return list
+        }
+
+        lateinit var refresh: () -> Unit
+        refresh = {
+            panel.removeAllViews()
+            gridBox.removeAllViews()
+            panel.addView(View(this).apply {
+                background = GradientDrawable().apply { cornerRadius = dp(3).toFloat(); setColor(Color.rgb(99, 99, 102)) }
+                layoutParams = LinearLayout.LayoutParams(dp(36), dp(5)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(14) }
+            })
+            tools().chunked(3).forEach { rowTools ->
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(14)) }
+                rowTools.forEach { t ->
+                    val tile = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        gravity = Gravity.CENTER_HORIZONTAL
+                        alpha = if (t.enabled) 1f else 0.4f
+                        setOnClickListener {
+                            if (!t.enabled) { toast(t.unavailable); return@setOnClickListener }
+                            if (t.closes) dialog.dismiss()
+                            t.action()
+                            if (!t.closes) refresh()
+                        }
+                    }
+                    val circle = FrameLayout(this).apply {
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(if (t.active) Ui.YELLOW else Color.rgb(58, 58, 60))
+                        }
+                        layoutParams = LinearLayout.LayoutParams(dp(64), dp(64))
+                    }
+                    if (t.icon != 0) circle.addView(ImageView(this).apply {
+                        setImageResource(t.icon)
+                        setColorFilter(if (t.active) Color.BLACK else Color.WHITE)
+                        setPadding(dp(18), dp(18), dp(18), dp(18))
+                    }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                    else circle.addView(TextView(this).apply {
+                        text = t.glyph
+                        gravity = Gravity.CENTER
+                        textSize = if (t.glyph!!.length > 2) 15f else 22f
+                        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD_ITALIC)
+                        setTextColor(if (t.active) Color.BLACK else Color.WHITE)
+                    }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                    tile.addView(circle)
+                    tile.addView(TextView(this).apply {
+                        text = t.label.uppercase(Locale.US)
+                        setTextColor(Ui.WHITE); textSize = 12f; typeface = Typeface.DEFAULT_BOLD
+                        letterSpacing = 0.06f; gravity = Gravity.CENTER
+                        setPadding(0, dp(6), 0, 0)
+                    })
+                    tile.addView(TextView(this).apply {
+                        text = t.value
+                        setTextColor(if (t.active) Ui.YELLOW else Ui.GREY); textSize = 12f
+                        gravity = Gravity.CENTER; maxLines = 1
+                    })
+                    row.addView(tile, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                }
+                // Keep the last short row aligned with the grid.
+                repeat(3 - rowTools.size) { row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f)) }
+                gridBox.addView(row)
+            }
+            // Exposure compensation slider: same setEv() as the vertical drag gesture on the preview.
+            evBox.removeAllViews()
+            if (inf.evMax > inf.evMin) {
+                evBox.addView(TextView(this).apply {
+                    text = String.format(Locale.US, "Exposure  %+.1f EV", settings.ev * inf.evStep)
+                    setTextColor(Ui.WHITE); textSize = 14f
+                    setPadding(dp(4), dp(4), dp(4), dp(4))
+                })
+                evBox.addView(SeekBar(this).apply {
+                    max = inf.evMax - inf.evMin
+                    progress = settings.ev - inf.evMin
+                    setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                        override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
+                            if (!fromUser) return
+                            setEv(inf.evMin + value)
+                            (evBox.getChildAt(0) as? TextView)?.text =
+                                String.format(Locale.US, "Exposure  %+.1f EV", settings.ev * inf.evStep)
+                        }
+                        override fun onStartTrackingTouch(bar: SeekBar?) {}
+                        override fun onStopTrackingTouch(bar: SeekBar?) {}
+                    })
+                })
+            }
+            panel.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            panel.addView(evBox)
+            scroll.post {
+                val max = (resources.displayMetrics.heightPixels * 0.6f).toInt()
+                val lp = scroll.layoutParams
+                val want = if (gridBox.height > max) max else ViewGroup.LayoutParams.WRAP_CONTENT
+                if (lp.height != want) { lp.height = want; scroll.layoutParams = lp }
+            }
+        }
+
+        refresh()
+        dialog.setContentView(panel)
+        dialog.setOnDismissListener { updateTopBar() }
+        dialog.window?.apply {
+            setBackgroundDrawableResource(android.R.color.transparent)
+            setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+            setWindowAnimations(android.R.style.Animation_InputMethod)
+            setDimAmount(0.35f)
+        }
+        dialog.show()
+    }
+
     private fun showFilterDialog() {
         val inf = info ?: return
         val dialog = AlertDialog.Builder(this).create()
@@ -2230,6 +2404,15 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
     }
 
+    override fun onCameraReady() {
+        runOnUiThread {
+            if (activityResumed && !isFinishing && texture.isAvailable && surface != null) {
+                running = true
+                hideStatus()
+            }
+        }
+    }
+
     override fun onPhotoCaptureError(message: String) {
         runOnUiThread {
             // A still-photo failure must not set running=false or replace a working preview
@@ -2268,6 +2451,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             pausedTotalMs = 0L
             recTimer.visibility = View.VISIBLE
             pauseBtn.visibility = View.VISIBLE
+            toolsBtn.visibility = View.INVISIBLE
             pauseBtn.setImageResource(R.drawable.ic_pause)
             thumb.visibility = View.INVISIBLE
             flipBtn.isEnabled = false
@@ -2295,6 +2479,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             ui.removeCallbacks(tick)
             recTimer.visibility = View.GONE
             pauseBtn.visibility = View.GONE
+            toolsBtn.visibility = View.VISIBLE
             thumb.visibility = View.VISIBLE
             flipBtn.isEnabled = true
             flipBtn.alpha = 1f
@@ -2317,7 +2502,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
     }
 
-    override fun onHdrRawFinished(files: List<File>, meta: HdrRawFrameWriter.Meta?, exposureGain: Float, orientation: Int, error: String?) {
+    override fun onHdrRawFinished(files: List<File>, meta: HdrRawFrameWriter.Meta?, exposureScales: FloatArray, orientation: Int, error: String?) {
         runOnUiThread {
             if (error != null || meta == null || files.size < 3) {
                 Log.w("TitanHdrRaw", "RAW burst unavailable ($error); falling back to the JPEG bracket HDR")
@@ -2329,7 +2514,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             evLabel.visibility = View.VISIBLE
             io.execute {
                 val result = try {
-                    HdrRawPipeline.process(files, meta, exposureGain, orientation, cacheDir)
+                    HdrRawPipeline.process(files, meta, exposureScales, orientation, cacheDir)
                 } catch (t: Throwable) {
                     HdrRawPipeline.Result(null, t.message ?: t.javaClass.simpleName)
                 }
@@ -2657,5 +2842,6 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 }
 
 private const val PREVIEW_TAG = "TitanPreview"
-private const val RAW_HDR_FRAMES = 6
+private const val RAW_HDR_FRAMES = 5
+private const val ASTRO_FRAME_COUNT = 15
 private const val PREVIEW_FRAME_TIMEOUT_MS = 4_500L

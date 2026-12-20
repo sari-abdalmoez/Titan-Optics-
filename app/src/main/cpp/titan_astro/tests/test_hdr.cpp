@@ -53,6 +53,20 @@ static std::vector<uint16_t> noisy(const std::vector<float>& clean, const Params
   return out;
 }
 
+static std::vector<uint16_t> exposureNoisy(const std::vector<float>& clean, const Params& p, float exposure, unsigned seed) {
+  std::mt19937 g(seed); std::normal_distribution<float> n(0.f, 1.f);
+  std::vector<uint16_t> out(clean.size());
+  for (size_t i = 0; i < clean.size(); ++i) {
+    int pos = (int)((i / W & 1) << 1 | (i % W & 1));
+    float signal = clean[i] * exposure;
+    float var = p.noiseS[pos] * std::max(signal, 0.f) + p.noiseO[pos];
+    float v = signal + std::sqrt(var) * n(g);
+    float raw = BLACK + v * (WHITE - BLACK);
+    out[i] = (uint16_t)std::fmin(WHITE, std::fmax(0.f, std::round(raw)));
+  }
+  return out;
+}
+
 static double mse(const std::vector<float>& a, const std::vector<float>& b, int margin = 48, bool* maskBox = nullptr) {
   (void)maskBox; double acc = 0; long cnt = 0;
   for (int y = margin; y < H - margin; ++y) for (int x = margin; x < W - margin; ++x) { double d = a[(size_t)y * W + x] - b[(size_t)y * W + x]; acc += d * d; ++cnt; }
@@ -126,7 +140,24 @@ int main() {
   int maxDiff = 0;
   for (int y = 8; y < H - 8; ++y) for (int x = 8; x < W - 8; ++x) { const uint8_t* q = &rgba[((size_t)y * W + x) * 4]; maxDiff = std::max({maxDiff, std::abs(q[0] - q[1]), std::abs(q[2] - q[1])}); }
   CHECK(maxDiff <= 2, "gray ramp has colour error %d", maxDiff);
-  // 6) Invalid input is rejected.
+  // 6) A multi-exposure RAW bracket is normalized to common radiance before alignment/merge.
+  Params bracketParams = baseParams();
+  const float evScale[5] = {0.25f, 0.5f, 1.f, 2.f, 4.f};
+  std::vector<std::vector<uint16_t>> bracket;
+  std::vector<const uint16_t*> bracketPtrs;
+  for (int i = 0; i < 5; ++i) {
+    bracket.push_back(exposureNoisy(truth, bracketParams, evScale[i], 500 + i));
+    bracketParams.frameScale.push_back(1.f / evScale[i]);
+  }
+  for (auto& f : bracket) bracketPtrs.push_back(f.data());
+  Mosaic bracketOut; Report bracketReport;
+  CHECK(mergeToMosaic(bracketPtrs, bracketParams, bracketOut, &bracketReport) == Status::Ok,
+        "multi-exposure bracket merge failed");
+  double bracketMse = mse(bracketOut.d, truth);
+  std::printf("multi-exposure RAW bracket MSE=%.3e rejected=%.1f%%\n", bracketMse, bracketReport.rejectedFraction * 100);
+  CHECK(bracketMse < 0.02, "multi-exposure normalization produced high radiance error %.3e", bracketMse);
+
+  // 7) Invalid input is rejected.
   std::vector<const uint16_t*> one{ptr[0]}; Mosaic bad;
   CHECK(mergeToMosaic(one, p, bad, nullptr) == Status::InvalidArgument, "single frame must be rejected");
   std::printf(failures ? "HDR TESTS FAILED (%d)\n" : "HDR TESTS PASSED\n", failures);

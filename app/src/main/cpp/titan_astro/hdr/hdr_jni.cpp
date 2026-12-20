@@ -4,6 +4,7 @@
 #include <android/bitmap.h>
 #include <android/log.h>
 #include <cstdio>
+#include <cmath>
 #include <new>
 #include <string>
 #include <vector>
@@ -23,17 +24,20 @@ bool readFloats(JNIEnv* env, jfloatArray a, float* dst, int n) {
 extern "C" JNIEXPORT jintArray JNICALL
 Java_com_titan_optics_hdr_HdrRawNative_nativeMerge(JNIEnv* env, jclass, jobjectArray paths, jint w, jint h, jint cfa,
     jfloatArray black, jfloat white, jfloatArray wb, jfloatArray ccm, jfloatArray noiseS, jfloatArray noiseO,
-    jfloat exposureGain, jfloat shadowLift, jfloat sharpen, jint threads, jobject bitmap) {
+    jfloatArray frameScales, jfloat shadowLift, jfloat sharpen, jint threads, jobject bitmap) {
   jint out[6] = {1, 0, 0, 0, 0, 0};
   auto result = [&]() { jintArray r = env->NewIntArray(6); if (r) env->SetIntArrayRegion(r, 0, 6, out); return r; };
   try {
     titanhdr::Params p;
-    p.w = w; p.h = h; p.cfa = cfa; p.white = white; p.exposureGain = exposureGain; p.shadowLift = shadowLift;
+    p.w = w; p.h = h; p.cfa = cfa; p.white = white; p.shadowLift = shadowLift;
     p.sharpen = sharpen; p.threads = threads;
     if (!readFloats(env, black, p.black, 4) || !readFloats(env, wb, p.wb, 3) || !readFloats(env, ccm, p.ccm, 9) ||
-        !readFloats(env, noiseS, p.noiseS, 4) || !readFloats(env, noiseO, p.noiseO, 4) || !paths) return result();
+        !readFloats(env, noiseS, p.noiseS, 4) || !readFloats(env, noiseO, p.noiseO, 4) || !paths || !frameScales) return result();
     const jsize n = env->GetArrayLength(paths);
-    if (n < 2 || w < 64 || h < 64) return result();
+    if (n < 3 || w < 64 || h < 64 || env->GetArrayLength(frameScales) != n) return result();
+    p.frameScale.resize((size_t)n);
+    env->GetFloatArrayRegion(frameScales, 0, n, p.frameScale.data());
+    for (float scale : p.frameScale) if (!std::isfinite(scale) || scale <= 0.f) return result();
     AndroidBitmapInfo info{};
     if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
         info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || (int)info.width != (w & ~1) || (int)info.height != (h & ~1) ||

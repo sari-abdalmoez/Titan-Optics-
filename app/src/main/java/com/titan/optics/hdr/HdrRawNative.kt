@@ -10,8 +10,8 @@ object HdrRawNative {
     @JvmStatic external fun nativeMerge(
         paths: Array<String>, w: Int, h: Int, cfa: Int,
         black: FloatArray, white: Float, wb: FloatArray, ccm: FloatArray,
-        noiseS: FloatArray, noiseO: FloatArray,
-        exposureGain: Float, shadowLift: Float, sharpen: Float, threads: Int,
+        noiseS: FloatArray, noiseO: FloatArray, exposureScales: FloatArray,
+        shadowLift: Float, sharpen: Float, threads: Int,
         bitmap: Bitmap
     ): IntArray?
 }

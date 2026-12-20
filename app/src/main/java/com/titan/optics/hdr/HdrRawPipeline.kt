@@ -14,9 +14,11 @@ object HdrRawPipeline {
 
     class Result(val jpeg: ByteArray?, val error: String?, val stats: String = "")
 
-    fun process(files: List<File>, meta: HdrRawFrameWriter.Meta, exposureGain: Float, orientationDegrees: Int, cacheDir: File): Result {
+    fun process(files: List<File>, meta: HdrRawFrameWriter.Meta, exposureScales: FloatArray, orientationDegrees: Int, cacheDir: File): Result {
         if (!HdrRawNative.available) return Result(null, "native HDR library unavailable")
         if (files.size < 3) return Result(null, "only ${files.size} RAW frames captured")
+        if (exposureScales.size != files.size || exposureScales.any { !it.isFinite() || it <= 0f })
+            return Result(null, "RAW exposure metadata does not match the captured frames")
         val w = meta.width and 1.inv()
         val h = meta.height and 1.inv()
         if (w.toLong() * h > MAX_RAW_PIXELS) return Result(null, "RAW frame too large for the burst merge")
@@ -28,7 +30,7 @@ object HdrRawPipeline {
             val r = HdrRawNative.nativeMerge(
                 files.map { it.absolutePath }.toTypedArray(), meta.width, meta.height, meta.cfa,
                 meta.black, meta.white, meta.wb, meta.ccm, meta.noiseS, meta.noiseO,
-                exposureGain, 0.6f, 0.25f, threads, bitmap
+                exposureScales, 0.45f, 0.16f, threads, bitmap
             ) ?: return Result(null, "native merge returned no result")
             if (r[0] != 0) return Result(null, "native merge failed (status ${r[0]})")
             val mergedMs = (System.nanoTime() - t0) / 1_000_000

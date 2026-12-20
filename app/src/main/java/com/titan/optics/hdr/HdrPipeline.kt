@@ -2,6 +2,7 @@ package com.titan.optics.hdr
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Log
 import androidx.exifinterface.media.ExifInterface
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -56,21 +57,28 @@ object HdrPipeline {
         fun check() {
             if (cancelled()) throw HdrException("HDR cancelled")
         }
+        var previousStageNs = System.nanoTime()
+        fun reportStage(name: String) {
+            val now = System.nanoTime()
+            Log.i("TitanHdrPerf", "stage=$name elapsedMs=${(now - previousStageNs) / 1_000_000L}")
+            previousStageNs = now
+            stage(name)
+        }
 
-        stage("Decoding")
+        reportStage("Decoding")
         val workEdge = adaptiveWorkingEdge()
         val frames = try {
             jpegs.map { check(); decodeWorking(it, workEdge) }
         } catch (oom: OutOfMemoryError) {
             if (workEdge <= WORK_LONG_EDGE) throw oom
-            stage("Retrying at safe HDR resolution")
+            reportStage("Retrying at safe HDR resolution")
             jpegs.map { check(); decodeWorking(it, WORK_LONG_EDGE) }
         }
         val w = frames[0].w
         val h = frames[0].h
         if (frames.any { it.w != w || it.h != h }) throw HdrException("Frames differ in size")
 
-        stage("Aligning")
+        reportStage("Aligning")
         val refPlane = Plane(w, h, linearLuma(frames[referenceIndex].rgb, w, h))
         for (i in frames.indices) {
             if (i == referenceIndex) continue
@@ -82,24 +90,24 @@ object HdrPipeline {
         }
         val rgbs = frames.map { it.rgb }
 
-        stage("Merging")
+        reportStage("Merging")
         check()
         val refExposure = exposures[referenceIndex]
         val rel = FloatArray(exposures.size) { exposures[it] / refExposure }
         val fused = HdrFusion.fuse(rgbs, rel, w, h, ghost = true)
 
-        stage("Tone mapping")
+        reportStage("Tone mapping")
         check()
         val anchored = HdrFusion.anchored(fused.radiance, rgbs[referenceIndex], w, h)
 
-        stage("Saving full resolution")
+        reportStage("Saving full resolution")
         val orientation = ExifInterface(ByteArrayInputStream(jpegs[referenceIndex]))
             .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
         val jpeg = try {
             renderFullResolution(jpegs[referenceIndex], anchored, w, h, ::check)
         } catch (e: OutOfMemoryError) {
             // Not enough memory for the full-size pass: fall back to the working size rather than failing.
-            stage("Saving (reduced size)")
+            reportStage("Saving (reduced size)")
             renderWorkingSize(rgbs[referenceIndex], anchored, w, h)
         }
         return withOrientation(jpeg, orientation, cacheDir)

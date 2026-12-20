@@ -6,6 +6,7 @@
 #include <cstring>
 #include <new>
 #include <thread>
+#include <limits>
 
 namespace titanhdr {
 namespace {
@@ -43,19 +44,27 @@ struct Plane {
   }
 };
 
-inline float norm(const Params& p, const uint16_t* f, int x, int y, int stride) {
+inline float normRaw(const Params& p, const uint16_t* f, int x, int y, int stride) {
   const int pos = ((y & 1) << 1) | (x & 1);
   const float range = std::max(1.f, p.white - p.black[pos]);
   return ((float)f[(size_t)y * stride + x] - p.black[pos]) / range;
 }
 
-Plane makeProxy(const Params& p, const uint16_t* f, int W, int H, int stride) {
+inline float scaleAt(const Params& p, int frame) {
+  return p.frameScale.size() > (size_t)frame ? std::clamp(p.frameScale[(size_t)frame], 0.015625f, 64.f) : 1.f;
+}
+
+inline float norm(const Params& p, const uint16_t* f, int x, int y, int stride, float scale = 1.f) {
+  return normRaw(p, f, x, y, stride) * scale;
+}
+
+Plane makeProxy(const Params& p, const uint16_t* f, int W, int H, int stride, float scale) {
   Plane out; out.w = W / 2; out.h = H / 2; out.d.resize((size_t)out.w * out.h);
   for (int y = 0; y < out.h; ++y)
     for (int x = 0; x < out.w; ++x) {
       const int sx = 2 * x, sy = 2 * y;
-      out.d[(size_t)y * out.w + x] = 0.25f * (norm(p, f, sx, sy, stride) + norm(p, f, sx + 1, sy, stride) +
-                                               norm(p, f, sx, sy + 1, stride) + norm(p, f, sx + 1, sy + 1, stride));
+      out.d[(size_t)y * out.w + x] = 0.25f * (norm(p, f, sx, sy, stride, scale) + norm(p, f, sx + 1, sy, stride, scale) +
+                                               norm(p, f, sx, sy + 1, stride, scale) + norm(p, f, sx + 1, sy + 1, stride, scale));
     }
   return out;
 }
@@ -77,10 +86,17 @@ double sharpness(const Plane& s) {
   return acc;
 }
 
-float sad(const Plane& ref, const Plane& alt, int x0, int y0, int x1, int y1, int dx, int dy) {
+float sad(const Plane& ref, const Plane& alt, int x0, int y0, int x1, int y1, int dx, int dy,
+          float cutoff = std::numeric_limits<float>::infinity()) {
   float acc = 0;
-  for (int y = y0; y < y1; ++y)
-    for (int x = x0; x < x1; ++x) acc += std::fabs(ref.at(x, y) - alt.at(x + dx, y + dy));
+  for (int y = y0; y < y1; ++y) {
+    for (int x = x0; x < x1; ++x) {
+      acc += std::fabs(ref.at(x, y) - alt.at(x + dx, y + dy));
+      // Exact branch-and-bound: once a partial SAD is already above the best complete
+      // candidate, this displacement cannot win, so remaining pixels need not be read.
+      if (acc >= cutoff) return acc;
+    }
+  }
   return acc;
 }
 
@@ -100,13 +116,14 @@ std::vector<Vec> alignTiles(const Plane* const* pr, const Plane* const* pa, int 
         const int ox = (i * kTile) >> lvl, oy = (j * kTile) >> lvl;
         const int x0 = ox - margin, y0 = oy - margin, x1 = ox + s + margin, y1 = oy + s + margin;
         float best = 1e30f; Vec bv = cur;
-        // Prefer the carried vector on ties so flat regions do not wander.
-        const float zeroCost = sad(*pr[lvl], *pa[lvl], x0, y0, x1, y1, cur.dx, cur.dy);
-        best = zeroCost;
+        // Full hierarchical search retains the original registration accuracy. Candidate SADs
+        // use exact branch-and-bound: a candidate is abandoned only after its partial error has
+        // already exceeded the best complete score, reducing work without changing the winner.
+        best = sad(*pr[lvl], *pa[lvl], x0, y0, x1, y1, cur.dx, cur.dy);
         for (int dy = -radius[lvl]; dy <= radius[lvl]; ++dy)
           for (int dx = -radius[lvl]; dx <= radius[lvl]; ++dx) {
             if (!dx && !dy) continue;
-            const float c = sad(*pr[lvl], *pa[lvl], x0, y0, x1, y1, cur.dx + dx, cur.dy + dy);
+            const float c = sad(*pr[lvl], *pa[lvl], x0, y0, x1, y1, cur.dx + dx, cur.dy + dy, best * 0.98f);
             if (c < best * 0.98f) { best = c; bv = {cur.dx + dx, cur.dy + dy}; }
           }
         cur = bv;
@@ -122,6 +139,7 @@ std::vector<Vec> alignTiles(const Plane* const* pr, const Plane* const* pa, int 
 Status mergeToMosaic(const std::vector<const uint16_t*>& frames, const Params& p, Mosaic& out, Report* rep) {
   if (frames.size() < 2 || p.w < 64 || p.h < 64 || p.white <= 1.f) return Status::InvalidArgument;
   for (auto* f : frames) if (!f) return Status::InvalidArgument;
+  if (!p.frameScale.empty() && p.frameScale.size() != frames.size()) return Status::InvalidArgument;
   const int W = p.w & ~1, H = p.h & ~1, stride = p.w;
   const int hw = W / 2, hh = H / 2;
   const int n = (int)frames.size();
@@ -133,7 +151,7 @@ Status mergeToMosaic(const std::vector<const uint16_t*>& frames, const Params& p
   int ref = 0; double bestSharp = -1;
   try {
     for (int i = 0; i < n; ++i) {
-      Plane pr0 = makeProxy(p, frames[i], W, H, stride);
+      Plane pr0 = makeProxy(p, frames[i], W, H, stride, scaleAt(p, i));
       const double sh = sharpness(pr0);
       if (sh > bestSharp) { bestSharp = sh; ref = i; }
       Plane l1 = down2(pr0), l2 = down2(l1);
@@ -175,45 +193,64 @@ Status mergeToMosaic(const std::vector<const uint16_t*>& frames, const Params& p
       for (int pos = 0; pos < 4; ++pos)
         for (int y = 0; y < th; ++y)
           for (int x = 0; x < tw; ++x) {
-            const float r = norm(p, frames[ref], 2 * (px0 + x) + (pos & 1), 2 * (py0 + y) + (pos >> 1), stride);
-            sumV[(size_t)pos * kTile * kTile + y * kTile + x] = r;
-            sumW[(size_t)pos * kTile * kTile + y * kTile + x] = 1.f;
+            const int sx = 2 * (px0 + x) + (pos & 1), sy = 2 * (py0 + y) + (pos >> 1);
+            const float raw = normRaw(p, frames[ref], sx, sy, stride);
+            const bool usable = raw < kSat;
+            const float r = raw * scaleAt(p, ref);
+            const size_t k = (size_t)pos * kTile * kTile + y * kTile + x;
+            sumV[k] = usable ? r : 0.f;
+            sumW[k] = usable ? 1.f : 0.f;
           }
       for (int f = 0; f < n; ++f) {
         if (f == ref) continue;
         const Vec v = vec[f][(size_t)j * tx + i];
         for (int pos = 0; pos < 4; ++pos) {
           const int cx = pos & 1, cy = pos >> 1;
-          auto sample = [&](const uint16_t* fr, int qx, int qy, bool& ok) {
+          auto sampleRaw = [&](const uint16_t* fr, int qx, int qy, bool& ok) {
             if (qx < 0 || qy < 0 || qx >= hw || qy >= hh) { ok = false; return 0.f; }
-            return norm(p, fr, 2 * qx + cx, 2 * qy + cy, stride);
+            return normRaw(p, fr, 2 * qx + cx, 2 * qy + cy, stride);
           };
           for (int y = -1; y <= th; ++y)
             for (int x = -1; x <= tw; ++x) {
               bool okR = true, okA = true;
-              const float r = sample(frames[ref], std::min(std::max(px0 + x, 0), hw - 1), std::min(std::max(py0 + y, 0), hh - 1), okR);
-              const float a = sample(frames[f], px0 + x + v.dx, py0 + y + v.dy, okA);
-              const float d = okA ? (a - r) : 0.f;
+              const int rx = std::min(std::max(px0 + x, 0), hw - 1);
+              const int ry = std::min(std::max(py0 + y, 0), hh - 1);
+              const float rRaw = sampleRaw(frames[ref], rx, ry, okR);
+              const float aRaw = sampleRaw(frames[f], px0 + x + v.dx, py0 + y + v.dy, okA);
+              // Saturated reference pixels cannot provide a useful motion residual; let darker
+              // bracket frames fill them instead of rejecting every alternate exposure.
+              const float d = (okA && okR && rRaw < kSat && aRaw < kSat)
+                  ? (aRaw * scaleAt(p, f) - rRaw * scaleAt(p, ref)) : 0.f;
               dd[(size_t)(y + 1) * B + (x + 1)] = d * d;
             }
           for (int y = 0; y < th; ++y)
             for (int x = 0; x < tw; ++x) {
               bool okA = true;
               const int ax = px0 + x + v.dx, ay = py0 + y + v.dy;
-              const float a = sample(frames[f], ax, ay, okA);
+              const float aRaw = sampleRaw(frames[f], ax, ay, okA);
               const size_t k = (size_t)pos * kTile * kTile + y * kTile + x;
               total[j] += 1;
-              const float r = norm(p, frames[ref], 2 * (px0 + x) + cx, 2 * (py0 + y) + cy, stride);
-              if (!okA || a >= kSat || r >= kSat) { rejected[j] += 1; continue; }
-              float acc = 0;
-              for (int yy = 0; yy < 3; ++yy) for (int xx = 0; xx < 3; ++xx) acc += dd[(size_t)(y + yy) * B + (x + xx)];
-              const float meanD2 = acc / 9.f;
-              const float var = p.noiseS[pos] * std::max(r, 0.f) + p.noiseO[pos] + 1e-7f;
-              const float ratio = meanD2 / (2.f * var);
-              const float w = std::exp(-0.5f * ratio / (p.rejectK * p.rejectK));
-              if (w < 0.1f) rejected[j] += 1;
-              sumV[k] += w * a;
-              sumW[k] += w;
+              const int rx = 2 * (px0 + x) + cx, ry = 2 * (py0 + y) + cy;
+              const float rRaw = normRaw(p, frames[ref], rx, ry, stride);
+              if (!okA || aRaw >= kSat) { rejected[j] += 1; continue; }
+              const float a = aRaw * scaleAt(p, f);
+              float confidence = 1.f;
+              if (rRaw < kSat) {
+                float acc = 0;
+                for (int yy = 0; yy < 3; ++yy) for (int xx = 0; xx < 3; ++xx) acc += dd[(size_t)(y + yy) * B + (x + xx)];
+                const float meanD2 = acc / 9.f;
+                const float refScale = scaleAt(p, ref), altScale = scaleAt(p, f);
+                const float refVar = (p.noiseS[pos] * std::max(rRaw, 0.f) + p.noiseO[pos]) * refScale * refScale;
+                const float altVar = (p.noiseS[pos] * std::max(aRaw, 0.f) + p.noiseO[pos]) * altScale * altScale;
+                const float var = refVar + altVar + 1e-7f;
+                const float ratio = meanD2 / (2.f * var);
+                confidence = std::exp(-0.5f * ratio / (p.rejectK * p.rejectK));
+                // Bound SNR preference so a long-exposure frame helps shadows without dominating.
+                confidence *= std::clamp(std::sqrt(refVar / std::max(altVar, 1e-7f)), 0.5f, 2.f);
+              }
+              if (confidence < 0.1f) rejected[j] += 1;
+              sumV[k] += confidence * a;
+              sumW[k] += confidence;
             }
         }
         // Row 0 of dd is rebuilt per (frame,pos); nothing carries over.
@@ -223,7 +260,8 @@ Status mergeToMosaic(const std::vector<const uint16_t*>& frames, const Params& p
           for (int x = 0; x < tw; ++x) {
             const size_t k = (size_t)pos * kTile * kTile + y * kTile + x;
             const int sx = 2 * (px0 + x) + (pos & 1), sy = 2 * (py0 + y) + (pos >> 1);
-            out.d[(size_t)sy * W + sx] = sumV[k] / sumW[k];
+            if (sumW[k] > 1e-8f) out.d[(size_t)sy * W + sx] = sumV[k] / sumW[k];
+            else out.d[(size_t)sy * W + sx] = norm(p, frames[ref], sx, sy, stride, scaleAt(p, ref));
           }
     }
   });

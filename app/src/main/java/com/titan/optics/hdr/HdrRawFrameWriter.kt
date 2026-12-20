@@ -85,14 +85,13 @@ object HdrRawFrameWriter {
         }
         // Camera RGB (white balanced) -> XYZ D50 (DNG forward matrix) -> linear sRGB.
         val ccm = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
-        val daylight = setOf(1, 20, 21, 22, 23)  // DAYLIGHT, D55, D65, D75, D50
-        val ill1 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1)?.toInt()
-        val fm1 = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)
-        val fm2 = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2)
-        val fm = if (fm2 != null && ill1 != null && ill1 !in daylight) fm2 else (fm1 ?: fm2)
+        val fm = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)
+            ?: chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2)
         if (fm != null) {
             val f = FloatArray(9)
-            for (row in 0 until 3) for (col in 0 until 3) f[row * 3 + col] = fm.getElement(col, row).toFloat()
+            // ColorSpaceTransform.getElement() is indexed (row, column). Transposing this
+            // matrix swaps cross-channel terms and produces incorrect RAW colour rendering.
+            for (row in 0 until 3) for (col in 0 until 3) f[row * 3 + col] = fm.getElement(row, col).toFloat()
             for (r in 0 until 3) for (c in 0 until 3) {
                 var acc = 0f
                 for (k in 0 until 3) acc += XYZ_D50_TO_SRGB[r * 3 + k] * f[k * 3 + c]
@@ -101,7 +100,7 @@ object HdrRawFrameWriter {
         } else {
             val t = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
             if (t != null) {
-                for (row in 0 until 3) for (col in 0 until 3) ccm[row * 3 + col] = t.getElement(col, row).toFloat()
+                for (row in 0 until 3) for (col in 0 until 3) ccm[row * 3 + col] = t.getElement(row, col).toFloat()
             } else fallback = true
         }
         val s = FloatArray(4) { 3e-4f }

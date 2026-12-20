@@ -16,6 +16,9 @@ struct Params {
   float ccm[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};  // white-balanced camera RGB -> linear sRGB (row major)
   float noiseS[4] = {2e-4f, 2e-4f, 2e-4f, 2e-4f};  // Camera2 noise profile per CFA position: var = S*x + O (x in 0..1)
   float noiseO[4] = {4e-6f, 4e-6f, 4e-6f, 4e-6f};
+  // Per-frame radiance normalization: anchor(exposure*ISO) / frame(exposure*ISO).
+  // Empty means all frames have equal exposure, preserving the original API semantics.
+  std::vector<float> frameScale;
   float rejectK = 2.0f;      // larger = accept more disagreement between frames before rejecting
   float exposureGain = 1.0f; // digital gain applied before tone mapping (compensates deliberate underexposure)
   float shadowLift = 0.6f;   // 0..1 strength of the smooth shadow lift
