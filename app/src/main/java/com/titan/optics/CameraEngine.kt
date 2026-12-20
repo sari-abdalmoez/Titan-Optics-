@@ -721,7 +721,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                         return
                     }
                     Log.e("TitanCameraSession", "Configure failed camera=${inf.id} mode=${cfg.mode} outputs=${outputs.size} " +
-                        "preview=${previewDim} photo=${sessionPhotoSize ?: cfg.photo} reader=${readerSize} " +
+                        "previewInput=${idleInputSize} photo=${sessionPhotoSize ?: cfg.photo} reader=${readerSize} " +
                         "raw=${astroRawSize} focusSize=${focusAnalysisSize} focus=${focusAnalysisReader != null} " +
                         "recording=$recording gpu=$gpuRecording astro=$astroCaptureActive generation=$generation")
                     if (focusAnalysisReader != null && allowFocusAnalysisFallback) {
