@@ -246,7 +246,8 @@ class SelectionTest {
         val sixtyFour = Selection.photoOptions(
             listOf(Dim(4624, 3468), Dim(9248, 6936)), false, Dim(9248, 6936)
         )
-        assertEquals(listOf(Dim(4624, 3468), Dim(9248, 6936)), sixtyFour)
+        // 9248x6936 is 64 MP, above the 50 MP ceiling, so only the 16 MP combined stream remains.
+        assertEquals(listOf(Dim(4624, 3468)), sixtyFour)
     }
 
     @Test
@@ -256,7 +257,25 @@ class SelectionTest {
             false,
             Dim(12000, 9000)
         )
-        assertEquals(listOf(Dim(4000, 3000), Dim(12000, 9000)), options)
+        // Photo modes are capped at 50 MP, so the 108 MP stream is not offered.
+        assertEquals(listOf(Dim(4000, 3000), Dim(6000, 4500)), options)
+    }
+
+    @Test
+    fun photoOptionsDropSubTwelveMegapixelSizesWhenLargerExist() {
+        val sizes = listOf(Dim(1920, 1080), Dim(2592, 1944), Dim(4000, 3000), Dim(8160, 6120))
+        val options = Selection.photoOptions(sizes, false, Dim(8160, 6120))
+        assertTrue(options.all { it.area >= Selection.MIN_PHOTO_PIXELS })
+        assertEquals(listOf(Dim(4000, 3000), Dim(8160, 6120)), options)
+        // A camera with nothing that large keeps its real sizes.
+        assertEquals(listOf(Dim(2592, 1944)), Selection.photoOptions(listOf(Dim(1920, 1080), Dim(2592, 1944)), false, null))
+    }
+
+    @Test
+    fun photoOptionsHaveNoSixteenNineWhenOnlyTinyWideSizesExist() {
+        val sizes = listOf(Dim(1920, 1080), Dim(4000, 3000), Dim(8160, 6120))
+        val wide = Selection.photoOptions(sizes, true, Dim(8160, 6120))
+        assertTrue(wide.none { Selection.isRatio(it, Selection.photoRatio(true)) })
     }
 
     @Test
@@ -436,5 +455,21 @@ class SelectionTest {
         assertEquals("QHD · 1440p", Selection.videoCategory(Dim(2560, 1440)))
         assertEquals("UHD 4K", Selection.videoCategory(Dim(3840, 2160)))
         assertEquals("DCI 4K", Selection.videoCategory(Dim(4096, 2160)))
+    }
+
+    @Test
+    fun videoMarketingNamesFollowTheReferenceLabels() {
+        assertEquals("HD+", Selection.videoMarketingName(Dim(1600, 900)))
+        assertEquals("FullHD", Selection.videoMarketingName(Dim(1920, 1080)))
+        assertEquals("FullHD", Selection.videoMarketingName(Dim(1440, 1080)))
+        assertEquals("FullHD+", Selection.videoMarketingName(Dim(2400, 1080)))
+        assertEquals("2K", Selection.videoMarketingName(Dim(2048, 1080)))
+        assertEquals("2K+", Selection.videoMarketingName(Dim(2560, 1080)))
+        assertEquals("2K+", Selection.videoMarketingName(Dim(2304, 1296)))
+        assertEquals("QHD", Selection.videoMarketingName(Dim(2560, 1440)))
+        assertEquals("4K", Selection.videoMarketingName(Dim(3840, 2160)))
+        assertEquals("FHD+", Selection.videoShortLabel(Dim(2400, 1080)))
+        assertEquals("16:9", Selection.ratioLabel(Dim(1920, 1080)))
+        assertEquals("4:3", Selection.ratioLabel(Dim(1440, 1080)))
     }
 }

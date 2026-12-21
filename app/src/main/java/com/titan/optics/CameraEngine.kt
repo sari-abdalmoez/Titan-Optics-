@@ -125,6 +125,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private val closingDevices = HashSet<CameraDevice>()
     /** Full device re-opens already tried for the current start(); reset on every successful session. */
     private var configureReopenAttempts = 0
+    private var precaptureToken = 0L
+    private var precaptureSeen = false
+    private var precaptureFrames = 0
     /** Latest requested camera open that is waiting for a previous device to finish closing. */
     private var pendingOpenCameraId: String? = null
     private var pendingOpenCameraToken: Long = -1L
@@ -485,6 +488,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
     }
 
+    private fun isDeviceFault(reason: Int): Boolean =
+        reason == CameraAccessException.CAMERA_ERROR || reason == CameraAccessException.CAMERA_DISCONNECTED ||
+            reason == CameraAccessException.CAMERA_IN_USE || reason == CameraAccessException.MAX_CAMERAS_IN_USE
+
     private fun recoverFromConfigureFailure(inf: CamInfo): Boolean {
         if (configureReopenAttempts >= MAX_CONFIGURE_REOPENS || surface == null ||
             recording || astroCaptureActive || hdrActive) return false
@@ -718,6 +725,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                         runCatching { s.close() }
                         if (session === s) session = null
                         Log.e("TitanCameraSession", "setRepeatingRequest failed reason=${e.reason} camera=${inf.id} generation=$generation", e)
+                        if (onFailure == null && isDeviceFault(e.reason) && recoverFromConfigureFailure(inf)) return
                         if (onFailure == null) listener.onCameraError("Preview failed (reason ${e.reason})")
                         onFailure?.invoke()
                         return
@@ -740,7 +748,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                         return
                     }
                     Log.e("TitanCameraSession", "Configure failed camera=${inf.id} mode=${cfg.mode} outputs=${outputs.size} " +
-                        "preview=${idleInputSize} photo=${sessionPhotoSize ?: cfg.photo} reader=${readerSize} " +
+                        "preview=${previewDim} photo=${sessionPhotoSize ?: cfg.photo} reader=${readerSize} " +
                         "raw=${astroRawSize} focusSize=${focusAnalysisSize} focus=${focusAnalysisReader != null} " +
                         "recording=$recording gpu=$gpuRecording astro=$astroCaptureActive generation=$generation")
                     if (focusAnalysisReader != null && allowFocusAnalysisFallback) {
@@ -806,6 +814,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             }
         } catch (e: CameraAccessException) {
             Log.e("TitanCameraSession", "createCaptureSession reason=${e.reason} outputs=${outputs.size} mode=${cfg.mode}", e)
+            // CAMERA_ERROR / DISCONNECTED / IN_USE mean the device (not the stream list) is unusable, typically
+            // because another camera app just held the sensor. Smaller photo sizes cannot fix that; reopen the device.
+            if (onFailure == null && isDeviceFault(e.reason) && recoverFromConfigureFailure(inf)) return
             if (focusAnalysisReader != null && allowFocusAnalysisFallback) {
                 Log.w("TitanFocus", "YUV analysis session failed; retrying normal camera session", e)
                 focusAnalysisUnavailable = true
@@ -826,6 +837,11 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 }
             }
             if (onFailure == null) listener.onCameraError("Camera session error (reason ${e.reason})")
+            onFailure?.invoke()
+        } catch (e: IllegalStateException) {
+            Log.e("TitanCameraSession", "createCaptureSession on a closed or errored device camera=${inf.id}", e)
+            if (onFailure == null && recoverFromConfigureFailure(inf)) return
+            if (onFailure == null) listener.onCameraError("Camera session error (device closed)")
             onFailure?.invoke()
         } catch (e: IllegalArgumentException) {
             Log.e("TitanCameraSession", "createCaptureSession rejected outputs=${outputs.size} mode=${cfg.mode}", e)
@@ -860,6 +876,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             // Already closed.
         }
         session = null
+        precaptureToken = 0L
         sessionGeneration++
     }
 
@@ -1157,10 +1174,17 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
 
         val torch = inf.hasFlash && cfg.flash == FlashMode.TORCH
-        set(
-            CaptureRequest.FLASH_MODE,
-            if (torch) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF
-        )
+        val manualAe = inf.manualSensor && iso != null && exposureNs != null
+        val aeFlash = !torch && !manualAe && inf.hasFlash && cfg.mode != Mode.VIDEO && !recording &&
+            (cfg.flash == FlashMode.AUTO || cfg.flash == FlashMode.ON)
+        when {
+            torch -> set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
+            // Forced flash: ask for a single fire with the still. AUTO is left to AE_MODE_ON_AUTO_FLASH, and
+            // an explicit FLASH_MODE_OFF is never sent together with an AE flash mode.
+            aeFlash && still && cfg.flash == FlashMode.ON -> set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_SINGLE)
+            aeFlash -> Unit
+            else -> set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
+        }
         val focus = cfg.proFocus
         // Manual lens distance must never silently override continuous autofocus while recording.
         // In video, preserve the HAL video-AF path unless a future explicit manual-video mode is selected.
@@ -1215,13 +1239,16 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
     }
 
+    /**
+     * The flash AE modes must be active in the repeating preview as well as in the still: ON_AUTO_FLASH only
+     * reports FLASH_REQUIRED, and the AE precapture sequence only meters for the flash, when the preview already
+     * runs in that mode. Video and recording never use the AE flash modes (they would pop the flash).
+     */
     private fun aeMode(inf: CamInfo, still: Boolean): Int {
-        val flash = if (inf.hasFlash) cfg.flash else FlashMode.OFF
+        val flash = if (inf.hasFlash && cfg.mode != Mode.VIDEO && !recording) cfg.flash else FlashMode.OFF
         return when (flash) {
-            FlashMode.AUTO ->
-                if (still) CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH else CameraMetadata.CONTROL_AE_MODE_ON
-            FlashMode.ON ->
-                if (still) CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH else CameraMetadata.CONTROL_AE_MODE_ON
+            FlashMode.AUTO -> CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH
+            FlashMode.ON -> CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH
             else -> CameraMetadata.CONTROL_AE_MODE_ON
         }
     }
@@ -1268,6 +1295,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             reportTapFocusResult(result)
             updateVideoFaceRegion(result, info)
             updateFaceMetering(result, info)
+            if (precaptureToken != 0L) onPrecaptureResult(result)
         }
     }
 
@@ -1892,7 +1920,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             }
             // Keep ISO fixed across the Bayer bracket. A per-frame ISO change can alter dynamic
             // black level and the sensor noise profile while the native merge uses one calibration.
-            val plan = RawHdrExposurePlanner.create(
+            val plan = HdrRawExposurePlanner.create(
                 meteredExposureNs = aeT,
                 meteredIso = aeIso,
                 exposureMinNs = expRange.lower,
@@ -1946,6 +1974,65 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         dispatchRawBurstEnd(message)
     }
 
+    private fun sendStillCapture(cam: CameraDevice, inf: CamInfo, s: CameraCaptureSession, token: Long) {
+        val b = buildRequest(cam, inf, CameraDevice.TEMPLATE_STILL_CAPTURE, still = true)
+        b.set(CaptureRequest.JPEG_ORIENTATION, mediaOrientation(inf))
+        b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+        b.setTag(token)
+        activePhotoSequenceId = s.capture(b.build(), stillCaptureCallback, bg)
+    }
+
+    /**
+     * Standard Camera2 flash sequence: trigger AE precapture while the preview runs in a flash AE mode, wait until
+     * AE leaves PRECAPTURE (CONVERGED or FLASH_REQUIRED), then send the still. The wait is bounded, so a HAL that
+     * never reports the state cannot lock the shutter.
+     */
+    private fun startFlashPrecapture(cam: CameraDevice, inf: CamInfo, s: CameraCaptureSession, token: Long) {
+        precaptureToken = token
+        precaptureSeen = false
+        precaptureFrames = 0
+        val b = buildRequest(cam, inf, CameraDevice.TEMPLATE_PREVIEW, still = false)
+        b.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+        s.capture(b.build(), captureCallback, bg)
+        Log.i("TitanFlash", "AE precapture started flash=${cfg.flash}")
+        bg.postDelayed({
+            if (precaptureToken == token) {
+                Log.w("TitanFlash", "AE precapture timed out; capturing anyway")
+                finishFlashPrecapture(token)
+            }
+        }, FLASH_PRECAPTURE_TIMEOUT_MS)
+    }
+
+    private fun onPrecaptureResult(result: TotalCaptureResult) {
+        val token = precaptureToken
+        if (token == 0L) return
+        val ae = result.get(CaptureResult.CONTROL_AE_STATE)
+        precaptureFrames++
+        if (ae == CaptureResult.CONTROL_AE_STATE_PRECAPTURE) precaptureSeen = true
+        val settled = ae == null || ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+            ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED || ae == CaptureResult.CONTROL_AE_STATE_LOCKED
+        // Some HALs never report PRECAPTURE; after a few frames a settled state is accepted.
+        if (settled && (precaptureSeen || precaptureFrames >= 6)) {
+            Log.i("TitanFlash", "AE precapture done state=$ae frames=$precaptureFrames flashRequired=" +
+                (ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED))
+            finishFlashPrecapture(token)
+        }
+    }
+
+    private fun finishFlashPrecapture(token: Long) {
+        if (precaptureToken != token) return
+        precaptureToken = 0L
+        val cam = device; val inf = info; val s = session
+        if (!photoCaptureInProgress || token != photoCaptureToken || cam == null || inf == null || s == null) return
+        try {
+            sendStillCapture(cam, inf, s, token)
+        } catch (e: CameraAccessException) {
+            releaseFailedPhotoCapture("Capture failed (reason ${e.reason})")
+        } catch (e: RuntimeException) {
+            releaseFailedPhotoCapture("Capture failed: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
     fun capturePhoto() {
         bg.post {
             val cam = device
@@ -1974,11 +2061,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             try {
                 pendingPhotoJpegs.clear()
                 activePhotoFrame = null
-                val b = buildRequest(cam, inf, CameraDevice.TEMPLATE_STILL_CAPTURE, still = true)
-                b.set(CaptureRequest.JPEG_ORIENTATION, mediaOrientation(inf))
-                b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
-                b.setTag(token)
-                activePhotoSequenceId = s.capture(b.build(), stillCaptureCallback, bg)
+                val needsPrecapture = inf.hasFlash && cfg.mode != Mode.VIDEO &&
+                    (cfg.flash == FlashMode.AUTO || cfg.flash == FlashMode.ON) &&
+                    !(inf.manualSensor && cfg.proIso != null && cfg.proExposureNs != null)
+                if (needsPrecapture) startFlashPrecapture(cam, inf, s, token) else sendStillCapture(cam, inf, s, token)
                 // The timeout covers only Camera2 delivery. AI and saving are separate jobs and
                 // must not keep this shutter request locked.
                 bg.postDelayed({
@@ -1986,8 +2072,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                         Log.w("TitanPhoto", "Still capture request timed out before an image arrived")
                         releaseFailedPhotoCapture("Camera did not return a photo. Try again.")
                     }
-                }, PHOTO_CAPTURE_TIMEOUT_MS)
+                }, PHOTO_CAPTURE_TIMEOUT_MS + FLASH_PRECAPTURE_TIMEOUT_MS)
             } catch (e: CameraAccessException) {
+                precaptureToken = 0L
                 releaseFailedPhotoCapture("Capture failed (reason ${e.reason})")
             } catch (e: RuntimeException) {
                 releaseFailedPhotoCapture("Capture failed: ${e.message ?: e.javaClass.simpleName}")
@@ -2871,8 +2958,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 /** Maximum wait before reporting the pending open; it does not open over a device still awaiting onClosed(). */
 private const val CLOSE_WAIT_MAX_MS = 6_000L
 private const val CLOSE_POLL_MS = 60L
-private const val MAX_CONFIGURE_REOPENS = 3
 private const val MAX_OPEN_RETRIES = 7
+private const val MAX_CONFIGURE_REOPENS = 3
+private const val FLASH_PRECAPTURE_TIMEOUT_MS = 2000L
 
 private data class HdrRequestTag(val token: Long, val index: Int)
 private data class HdrFrameMeta(val index: Int, val exposureNs: Long, val iso: Int)

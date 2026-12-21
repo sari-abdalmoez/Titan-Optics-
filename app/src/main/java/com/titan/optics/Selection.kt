@@ -35,9 +35,19 @@ object Selection {
      * output size reflects such a mode. The full-resolution choice is omitted when no distinct stream
      * exists; no synthetic sizes are ever created.
      */
+    /** Photo modes below this are dropped when the camera offers anything larger (12 MP class, with a little slack). */
+    const val MIN_PHOTO_PIXELS = 11_500_000L
+    /** Largest photo mode offered; bigger sensor-native streams (e.g. 108 MP) are not listed. */
+    const val MAX_PHOTO_PIXELS = 52_000_000L
+
     fun photoOptions(sizes: List<Dim>, ratio169: Boolean, sensorPixelArray: Dim? = null): List<Dim> {
         val requestedRatio = photoRatio(ratio169)
-        val valid = sizes.filter { it.w > 0 && it.h > 0 }.distinct()
+        val advertised = sizes.filter { it.w > 0 && it.h > 0 }.distinct()
+        // 12-50 MP only. A camera that offers nothing that large (a front camera, say) keeps its real sizes
+        // instead of showing an empty list; sizes are never invented.
+        val capped = advertised.filter { it.area <= MAX_PHOTO_PIXELS }.ifEmpty { advertised }
+        val big = capped.filter { it.area >= MIN_PHOTO_PIXELS }
+        val valid = if (big.isNotEmpty()) big else capped
         if (valid.isEmpty()) return emptyList()
         val exactRatio = valid.filter { isRatio(it, requestedRatio) }
         // Some HALs expose only one native aspect ratio. If there is no exact match, keep both
@@ -355,6 +365,43 @@ object Selection {
 
     /** First preferred value the sensor reports, or null if none of them is available. */
     fun pickMode(available: IntArray, vararg preferred: Int): Int? = preferred.firstOrNull { available.contains(it) }
+
+    /** Marketing name of a recording size: FullHD, FullHD+, 2K, 2K+, QHD, QHD+, 4K (HD+ for 720p < h < 1080). */
+    fun videoMarketingName(d: Dim): String {
+        val w = maxOf(d.w, d.h)
+        val h = minOf(d.w, d.h)
+        return when {
+            h >= 2160 -> "4K"
+            h >= 1800 -> "QHD+"
+            h >= 1440 -> "QHD"
+            h >= 1200 -> "2K+"
+            h >= 1080 -> when {
+                w == 2048 -> "2K"
+                w > 2400 -> "2K+"
+                w > 1920 -> "FullHD+"
+                else -> "FullHD"
+            }
+            h > 720 -> "HD+"
+            else -> "HD"
+        }
+    }
+
+    /** "16:9", "4:3", "20:9" ... for a size, used to tell apart two sizes that share a marketing name. */
+    fun ratioLabel(d: Dim): String {
+        val r = maxOf(d.w, d.h).toFloat() / minOf(d.w, d.h)
+        return when {
+            kotlin.math.abs(r - 16f / 9f) < 0.03f -> "16:9"
+            kotlin.math.abs(r - 4f / 3f) < 0.03f -> "4:3"
+            kotlin.math.abs(r - 2f) < 0.04f -> "18:9"
+            kotlin.math.abs(r - 20f / 9f) < 0.04f -> "20:9"
+            kotlin.math.abs(r - 21f / 9f) < 0.05f -> "21:9"
+            kotlin.math.abs(r - 1f) < 0.03f -> "1:1"
+            else -> String.format(java.util.Locale.US, "%.2f:1", r)
+        }
+    }
+
+    /** Short form for badges and the toolbar chip. */
+    fun videoShortLabel(d: Dim): String = videoMarketingName(d).replace("FullHD", "FHD")
 
     /** Only modes strictly above 720p are offered in the resolution sheet. */
     fun isAbove720p(d: Dim): Boolean = minOf(d.w, d.h) > 720

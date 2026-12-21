@@ -10,6 +10,7 @@ import android.widget.ScrollView
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
@@ -580,7 +581,13 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             showStatus("No camera found on this device")
             return
         }
-        val photoList = Selection.photoOptions(cam.photoSizes, ratio169, cam.sensorPixelArraySize)
+        var photoList = Selection.photoOptions(cam.photoSizes, ratio169, cam.sensorPixelArraySize)
+        if (ratio169 && photoList.none { Selection.isRatio(it, Selection.photoRatio(true)) }) {
+            // This camera has no 16:9 output in the 12-50 MP range; start in 4:3 instead of mixing ratios.
+            ratio169 = false
+            prefs.ratio169 = false
+            photoList = Selection.photoOptions(cam.photoSizes, false, cam.sensorPixelArraySize)
+        }
         if (photoList.isEmpty()) {
             showStatus("This camera has no photo output size")
             return
@@ -1001,27 +1008,34 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private fun updateTopBar() {
         val videoMode = settings.mode == Mode.VIDEO
         flashBtn.visibility = if (videoMode || info?.hasFlash == true) View.VISIBLE else View.GONE
-        flashBtn.text = if (videoMode) "ϟ" else when (settings.flash) {
-            FlashMode.OFF -> "ϟ̸"
-            FlashMode.AUTO -> "ϟA"
-            FlashMode.ON -> "ϟ"
-            FlashMode.TORCH -> "ϟ●"
-        }
-        flashBtn.setTextColor(
-            if (videoMode) {
-                if (settings.eis && info?.eisAvailable == true) Ui.YELLOW else Ui.GREY
-            } else if (settings.flash == FlashMode.OFF) Ui.GREY else Ui.YELLOW
+        // Large vector icons (28 dp inside a 48 dp touch target); the label next to the icon shows the mode.
+        val flashOn = !videoMode && settings.flash != FlashMode.OFF
+        val flashColor = if (videoMode) {
+            if (settings.eis && info?.eisAvailable == true) Ui.YELLOW else Ui.GREY
+        } else if (settings.flash == FlashMode.OFF) Ui.GREY else Ui.YELLOW
+        flashBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(
+            if (videoMode || flashOn) R.drawable.ic_top_flash else R.drawable.ic_top_flash_off, 0, 0, 0
         )
-        timerBtn.text = when (timerIndex) {
-            1 -> "◷ 3s"
-            2 -> "◷ 10s"
-            else -> "◷"
+        flashBtn.text = if (videoMode) "" else when (settings.flash) {
+            FlashMode.AUTO -> "A"
+            FlashMode.TORCH -> "●"
+            else -> ""
         }
+        flashBtn.setTextColor(flashColor)
+        flashBtn.compoundDrawableTintList = android.content.res.ColorStateList.valueOf(flashColor)
+        timerBtn.text = when (timerIndex) {
+            1 -> "3s"
+            2 -> "10s"
+            else -> ""
+        }
+        val timerColor = if (timerIndex == 0) Color.WHITE else Ui.YELLOW
+        timerBtn.setTextColor(timerColor)
+        timerBtn.compoundDrawableTintList = android.content.res.ColorStateList.valueOf(timerColor)
         ratioBtn.text = if (ratio169) "16:9" else "4:3"
         resBtn.text = if (settings.mode != Mode.VIDEO) {
             Selection.megapixelText(settings.photo).replace(" ", "")
         } else {
-            "${Selection.videoLabel(settings.video)} · ${settings.fps} ▾"
+            "${Selection.videoShortLabel(settings.video)} · ${settings.fps} ▾"
         }
         settingsBtn.alpha = if (settings.proIso != null) 1f else 0.85f
         focusModeBtn.visibility = if (settings.mode == Mode.PRO) View.GONE else View.VISIBLE
@@ -1264,13 +1278,46 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     /** Multi-frame bracketed computational HDR for still photos. */
+    /** 64x48 preview sample: >=3% near-white and >=20% near-black means a window or sky against a dark room. */
+    private fun sceneIsBacklit(): Boolean {
+        if (!texture.isAvailable) return false
+        val sample = Bitmap.createBitmap(64, 48, Bitmap.Config.ARGB_8888)
+        return try {
+            texture.getBitmap(sample)
+            val px = IntArray(64 * 48)
+            sample.getPixels(px, 0, 64, 0, 0, 64, 48)
+            var clipped = 0
+            var dark = 0
+            for (p in px) {
+                val y = 0.2126f * ((p shr 16) and 255) + 0.7152f * ((p shr 8) and 255) + 0.0722f * (p and 255)
+                if (y >= 247f) clipped++ else if (y <= 35f) dark++
+            }
+            val backlit = clipped >= px.size * 0.03f && dark >= px.size * 0.2f
+            Log.i("TitanBacklight", "clipped=${clipped * 100 / px.size}% dark=${dark * 100 / px.size}% backlit=$backlit")
+            backlit
+        } catch (e: Exception) {
+            false
+        } finally {
+            sample.recycle()
+        }
+    }
+
     private fun captureStill() {
         val inf = info ?: return
         if (astroActive) {
             startAstroCapture()
             return
         }
-        if (prefs.hdr) {
+        val flashForced = inf.hasFlash && settings.flash == FlashMode.ON
+        // Backlight: a window or sky clipped in the preview while the room is dark cannot be fixed after a single
+        // JPEG, so such scenes are captured as an exposure bracket even when the HDR button is off.
+        val autoBacklight = !prefs.hdr && prefs.autoHdr && !flashForced && settings.mode == Mode.PHOTO &&
+            hdrSupported(inf) && !hdrRunning && sceneIsBacklit()
+        if (autoBacklight) toast("Backlight detected: using HDR")
+        if ((prefs.hdr || autoBacklight) && flashForced) {
+            toast("HDR is skipped while the flash is forced on.")
+            takePhoto()
+        } else if (prefs.hdr || autoBacklight) {
             if (!hdrSupported(inf)) {
                 toast("HDR unavailable: this camera does not expose a usable positive and negative exposure bracket. Taking a normal photo.")
                 takePhoto()
@@ -1885,10 +1932,18 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private fun toggleRatio() {
         if (recording || settings.mode == Mode.VIDEO) return
         val inf = info ?: return
-        ratio169 = !ratio169
+        val wantWide = !ratio169
+        val candidate = Selection.photoOptions(inf.photoSizes, wantWide, inf.sensorPixelArraySize)
+        if (candidate.none { Selection.isRatio(it, Selection.photoRatio(wantWide)) }) {
+            // Never flip the ratio flag when the camera cannot deliver that ratio at 12 MP or more.
+            val best = inf.photoSizes.filter { Selection.isRatio(it, Selection.photoRatio(wantWide)) }.maxByOrNull { it.area }
+            toast(if (best != null) "${if (wantWide) "16:9" else "4:3"} is only available up to ${"%.1f".format(Locale.US, best.area / 1e6)} MP on this camera"
+                  else "${if (wantWide) "16:9" else "4:3"} is not available on this camera")
+            return
+        }
+        ratio169 = wantWide
         prefs.ratio169 = ratio169
-        photoOptions = Selection.photoOptions(inf.photoSizes, ratio169, inf.sensorPixelArraySize)
-        if (photoOptions.isEmpty()) return
+        photoOptions = candidate
         photoIndex = 0
         settings = settings.copy(photo = photoOptions[0])
         applyPreviewLayout()
@@ -1916,153 +1971,123 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
      */
     private fun showVideoSelector() {
         if (settings.mode != Mode.VIDEO || recording) return
+        val inf = info ?: return
         val dialog = Dialog(this)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val panel = LinearLayout(this).apply {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(10), dp(16), dp(16))
+            setPadding(dp(18), dp(18), dp(18), dp(14))
             background = GradientDrawable().apply {
-                setColor(Color.rgb(28, 28, 30))
-                cornerRadii = floatArrayOf(dp(24).toFloat(), dp(24).toFloat(), dp(24).toFloat(), dp(24).toFloat(), 0f, 0f, 0f, 0f)
+                setColor(Color.argb(244, 46, 46, 48))
+                cornerRadius = dp(28).toFloat()
             }
         }
-        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val scroll = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            addView(listBox)
-        }
-        val maxListHeight = (resources.displayMetrics.heightPixels * 0.55f).toInt()
+        val inactive = Color.rgb(31, 31, 34)
+        val activeFill = Color.rgb(226, 230, 255)
+        val activeText = Color.rgb(24, 28, 52)
 
-        fun pill(label: String, selected: Boolean, minW: Int = 56, onClick: () -> Unit) = TextView(this).apply {
+        fun badge(label: String, selected: Boolean, wide: Boolean, onClick: () -> Unit) = TextView(this).apply {
             text = label
             gravity = Gravity.CENTER
-            textSize = 13f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(if (selected) Color.BLACK else Ui.WHITE)
-            minimumWidth = dp(minW)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            textSize = if (label.length > 3) 13f else 15f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(if (selected) activeText else Color.rgb(222, 222, 228))
             background = GradientDrawable().apply {
-                cornerRadius = dp(16).toFloat()
-                setColor(if (selected) Ui.YELLOW else Color.rgb(58, 58, 60))
+                if (wide) cornerRadius = dp(26).toFloat() else shape = GradientDrawable.OVAL
+                setColor(if (selected) activeFill else inactive)
             }
+            layoutParams = LinearLayout.LayoutParams(if (wide) dp(64) else dp(52), dp(52)).apply { marginEnd = dp(10) }
             setOnClickListener { onClick() }
         }
 
-        fun choose(size: Dim, fps: Int) {
+        fun row(buttons: List<View>, title: String, value: String) = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, dp(8))
+            addView(HorizontalScrollView(this@MainActivity).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; buttons.forEach { addView(it) } })
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.END
+                setPadding(dp(8), 0, 0, 0)
+                addView(TextView(this@MainActivity).apply { text = title; setTextColor(Color.rgb(205, 205, 210)); textSize = 13f; gravity = Gravity.END })
+                addView(TextView(this@MainActivity).apply {
+                    text = value; setTextColor(Color.rgb(160, 176, 255)); textSize = 17f
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL); gravity = Gravity.END
+                })
+                layoutParams = LinearLayout.LayoutParams(dp(150), ViewGroup.LayoutParams.WRAP_CONTENT)
+            })
+        }
+
+        fun chooseSize(size: Dim) {
             val index = videoOptions.indexOf(size)
             if (index < 0) return
             videoIndex = index
+            val fps = if (prefs.videoFpsAuto || !fpsOptionsFor(size).contains(settings.fps)) pickFps(size) else settings.fps
             settings = settings.copy(video = size, videoFallbacks = videoFallbacksFor(index), fps = fps)
             prefs.videoFps = settings.fps
-            applyPreviewLayout()
-            applySettings()
-            updateTopBar()
+            applyPreviewLayout(); applySettings(); updateTopBar()
         }
 
         lateinit var refresh: () -> Unit
         refresh = {
             panel.removeAllViews()
-            listBox.removeAllViews()
-            // Handle + title row
-            panel.addView(View(this).apply {
-                background = GradientDrawable().apply { cornerRadius = dp(3).toFloat(); setColor(Color.rgb(99, 99, 102)) }
-                layoutParams = LinearLayout.LayoutParams(dp(36), dp(5)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(10) }
-            })
-            val titleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-            titleRow.addView(TextView(this).apply {
-                text = "Video  ·  " + if (info?.isFront == true) "Front camera" else "Rear camera"
-                setTextColor(Ui.WHITE); textSize = 18f; typeface = Typeface.DEFAULT_BOLD
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            titleRow.addView(TextView(this).apply {
-                text = "Done"; setTextColor(Ui.YELLOW); textSize = 16f; typeface = Typeface.DEFAULT_BOLD
-                setPadding(dp(12), dp(8), 0, dp(8))
-                setOnClickListener { dialog.dismiss() }
-            })
-            panel.addView(titleRow)
 
-            // Codec: only offered when the device has an HEVC encoder; switching rebuilds the validated list.
-            if (hevcSupported()) {
-                val codecRow = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, dp(10), 0, dp(4))
-                }
-                codecRow.addView(pill("H.264", !settings.hevc, 72) { if (settings.hevc) { toggleHevc(); refresh() } })
-                codecRow.addView(View(this), LinearLayout.LayoutParams(dp(8), 1))
-                codecRow.addView(pill("H.265 · HEVC", settings.hevc, 110) { if (!settings.hevc) { toggleHevc(); refresh() } })
-                panel.addView(codecRow)
+            // Flash (torch for video): only when this camera has a flash unit.
+            if (inf.hasFlash) {
+                val torch = settings.flash == FlashMode.TORCH
+                panel.addView(row(listOf(
+                    badge("⚡", torch, false) { settings = settings.copy(flash = FlashMode.TORCH); applySettings(); updateTopBar(); refresh() },
+                    badge("OFF", !torch, false) { settings = settings.copy(flash = FlashMode.OFF); applySettings(); updateTopBar(); refresh() }
+                ), "Flash", if (torch) "Torch on" else "Off"))
             }
 
-            val options = videoOptions.filter { Selection.isAbove720p(it) }
-            if (options.isEmpty()) {
-                listBox.addView(TextView(this).apply {
+            // Video quality: one button per validated size above 720p, named FullHD / FullHD+ / 2K / 2K+ / QHD / 4K.
+            val sizes = videoOptions.filter { Selection.isAbove720p(it) }.sortedBy { it.area }
+            if (sizes.isEmpty()) {
+                panel.addView(TextView(this).apply {
                     text = "No recording mode above 720p passed validation for this camera and codec."
-                    setTextColor(Ui.GREY); textSize = 14f
-                    setPadding(dp(4), dp(16), dp(4), dp(16))
+                    setTextColor(Color.rgb(205, 205, 210)); textSize = 14f; setPadding(0, dp(10), 0, dp(10))
                 })
-            }
-            // Smallest first so the sheet reads like iOS: HD+ ... Full HD ... 4K.
-            val grouped = options.sortedBy { it.area }.groupBy { Selection.videoCategory(it) }
-            grouped.forEach { (category, sizes) ->
-                listBox.addView(TextView(this).apply {
-                    text = category.uppercase(Locale.US)
-                    setTextColor(Ui.GREY); textSize = 12f; typeface = Typeface.DEFAULT_BOLD
-                    letterSpacing = 0.08f
-                    setPadding(dp(6), dp(14), dp(6), dp(6))
-                })
-                val card = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    background = GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(Color.rgb(44, 44, 46)) }
+            } else {
+                val names = sizes.map { Selection.videoMarketingName(it) }
+                val buttons = sizes.mapIndexed { i, size ->
+                    // Two sizes with the same name (for example 16:9 and 4:3) are told apart by their aspect ratio.
+                    val duplicate = names.count { it == names[i] } > 1
+                    val label = Selection.videoShortLabel(size) + if (duplicate) " " + Selection.ratioLabel(size) else ""
+                    badge(label, size == settings.video, true) { chooseSize(size); refresh() }
                 }
-                sizes.forEach { size ->
-                    val active = size == settings.video
-                    val row = LinearLayout(this).apply {
-                        orientation = LinearLayout.VERTICAL
-                        setPadding(dp(14), dp(10), dp(14), dp(10))
-                        setOnClickListener {
-                            val keep = fpsOptionsFor(size).contains(settings.fps)
-                            choose(size, if (keep) settings.fps else pickFps(size))
-                            refresh()
-                        }
-                    }
-                    row.addView(TextView(this).apply {
-                        text = (if (active) "✓  " else "") + "${size.w}×${size.h}"
-                        setTextColor(if (active) Ui.YELLOW else Ui.WHITE)
-                        textSize = 16f; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    })
-                    val rates = fpsOptionsFor(size)
-                    val chips = LinearLayout(this).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        setPadding(0, dp(8), 0, 0)
-                    }
-                    rates.forEach { fps ->
-                        chips.addView(pill("$fps fps", active && settings.fps == fps) {
-                            choose(size, fps); refresh()
-                        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) })
-                    }
-                    row.addView(chips)
-                    card.addView(row)
-                    if (size != sizes.last()) card.addView(View(this).apply {
-                        setBackgroundColor(Color.rgb(58, 58, 60))
-                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply { marginStart = dp(14) }
-                    })
-                }
-                listBox.addView(card)
+                val current = settings.video
+                panel.addView(row(buttons, "Video quality",
+                    "${Selection.videoMarketingName(current)} · ${current.w}×${current.h}"))
             }
-            listBox.addView(TextView(this).apply {
-                text = "Only modes the camera, the encoder and the concurrent preview stream accept are listed. " +
-                    "If a mode fails while recording, the next lower validated mode is used."
-                setTextColor(Ui.GREY); textSize = 12f
-                setPadding(dp(6), dp(12), dp(6), 0)
-            })
-            panel.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            // Keep the sheet inside the screen: long lists scroll instead of growing past the display.
-            scroll.post {
-                val lp = scroll.layoutParams
-                val want = if (listBox.height > maxListHeight) maxListHeight else ViewGroup.LayoutParams.WRAP_CONTENT
-                if (lp.height != want) { lp.height = want; scroll.layoutParams = lp }
+
+            // Frames per second: the rates this size really supports, plus Auto (recommended rate).
+            val rates = fpsOptionsFor(settings.video).sortedDescending()
+            val fpsButtons = rates.map { fps ->
+                badge("$fps", !prefs.videoFpsAuto && settings.fps == fps, false) {
+                    prefs.videoFpsAuto = false
+                    settings = settings.copy(fps = fps); prefs.videoFps = fps
+                    applySettings(); updateTopBar(); refresh()
+                }
+            } + badge("A", prefs.videoFpsAuto, false) {
+                prefs.videoFpsAuto = true
+                val fps = pickFps(settings.video)
+                settings = settings.copy(fps = fps); prefs.videoFps = fps
+                applySettings(); updateTopBar(); refresh()
+            }
+            panel.addView(row(fpsButtons, "Frames per second", if (prefs.videoFpsAuto) "Auto · ${settings.fps}" else "${settings.fps}"))
+
+            // Codec (only if an HEVC encoder exists); switching rebuilds the validated size list.
+            if (hevcSupported()) {
+                panel.addView(row(listOf(
+                    badge("H.264", !settings.hevc, true) { if (settings.hevc) { toggleHevc(); refresh() } },
+                    badge("HEVC", settings.hevc, true) { if (!settings.hevc) { toggleHevc(); refresh() } }
+                ), "Codec", if (settings.hevc) "H.265 · HEVC" else "H.264"))
             }
         }
 
@@ -2070,10 +2095,19 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         dialog.setContentView(panel)
         dialog.window?.apply {
             setBackgroundDrawableResource(android.R.color.transparent)
-            setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
-            setGravity(Gravity.BOTTOM)
-            setWindowAnimations(android.R.style.Animation_InputMethod)
-            setDimAmount(0.5f)
+            // A dropdown directly under the toolbar chip, like the reference.
+            val loc = IntArray(2)
+            resBtn.getLocationOnScreen(loc)
+            val statusInset = window?.decorView?.rootWindowInsets?.getInsets(android.view.WindowInsets.Type.statusBars())?.top ?: 0
+            val lp = attributes
+            lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            lp.y = (loc[1] + resBtn.height - statusInset + dp(8)).coerceAtLeast(0)
+            lp.width = resources.displayMetrics.widthPixels - dp(24)
+            lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+            lp.dimAmount = 0.35f
+            attributes = lp
+            addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            setWindowAnimations(android.R.style.Animation_Dialog)
         }
         dialog.show()
     }
@@ -2122,6 +2156,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 false, !isVideo, "Aspect applies to photos", false) { toggleRatio() }
             list += Tool("HDR", if (prefs.hdr) "On" else "Off", 0, "HDR", prefs.hdr,
                 !isVideo && hdrSupported(inf), if (isVideo) "HDR is a photo feature" else "HDR is not supported by this camera's exposure range", false) { toggleHdr() }
+            list += Tool("Auto HDR", if (prefs.autoHdr) "On" else "Off", 0, "A", prefs.autoHdr,
+                !isVideo && hdrSupported(inf), "Auto HDR is a photo feature that needs an exposure bracket", false) { prefs.autoHdr = !prefs.autoHdr }
             list += Tool("Grid", if (prefs.grid) "On" else "Off", R.drawable.ic_grid, null, prefs.grid, true, "", false) { toggleGrid() }
             list += Tool("Smart Focus", if (prefs.smartFocus) "On" else "Off", 0, "ƒ", prefs.smartFocus,
                 settings.mode != Mode.PRO, "Exit Pro mode to use Smart Focus", false) { toggleSmartFocus() }

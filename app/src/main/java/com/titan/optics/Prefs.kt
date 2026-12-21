@@ -44,6 +44,11 @@ class Prefs(context: Context) {
         get() = sp.getInt("timer", 0).coerceIn(0, 2)
         set(value) { sp.edit().putInt("timer", value).apply() }
 
+    /** True while the frame rate follows the recommended rate of the selected resolution ("Auto"). */
+    var videoFpsAuto: Boolean
+        get() = sp.getBoolean("videoFpsAuto", true)
+        set(value) { sp.edit().putBoolean("videoFpsAuto", value).apply() }
+
     var videoFps: Int
         get() = sp.getInt("fps", 30)
         set(value) { sp.edit().putInt("fps", value).apply() }
@@ -88,6 +93,11 @@ class Prefs(context: Context) {
     var hdr: Boolean
         get() = sp.getBoolean("hdr", false)
         set(value) { sp.edit().putBoolean("hdr", value).apply() }
+
+    /** When HDR is off, a backlit scene (clipped window + deep shadows) still gets an HDR capture. */
+    var autoHdr: Boolean
+        get() = sp.getBoolean("autoHdr", true)
+        set(value) { sp.edit().putBoolean("autoHdr", value).apply() }
 
     /** Draw the live preview with OpenGL. Filters on saved stills use the offscreen photo renderer independently.
      * Video encoding uses the separate gpuVideo preference and may fall back to the direct camera encoder.

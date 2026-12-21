@@ -130,7 +130,9 @@ object GlPhotoProcessor {
             aiHints = TitanAiSceneAnalyzer.analyze(
                 context, small, orientation, faceAware = faceAware, segmentPerson = sceneSegmentation
             )
-            val tuning = sceneTuning(aiHints?.scene, stats)
+            val (hazeBlack, hazeContrast) = hazeParameters(stats)
+            val tuning = sceneTuning(aiHints?.scene, stats).copy(dehaze = hazeBlack, localContrast = hazeContrast)
+            Log.i(TAG, "dehaze blackPoint=$hazeBlack localContrast=$hazeContrast p05=${stats.p05} clipped=${stats.clipped} shadows=${stats.shadows}")
             if (aiHints != null) {
                 Log.i(TAG, "AI scene=${aiHints?.scene}, faces=${aiHints?.faceCount}, labels=${aiHints?.labels?.take(5)}")
             }
@@ -236,8 +238,28 @@ object GlPhotoProcessor {
         val denoise: Float,
         val detail: Float,
         val faceLift: Float,
-        val personLift: Float
+        val personLift: Float,
+        /** Black-point correction that removes a milky veil (0 = none). */
+        val dehaze: Float = 0f,
+        /** Strength of the low-frequency local contrast added around the tone-mapped local mean. */
+        val localContrast: Float = 0.2f
     )
+
+    /**
+     * Veil and contrast parameters from the luminance statistics. A raised 5th percentile means the shadows never
+     * reach black (glare or haze), so the black point is moved there, bounded. Backlit scenes (clipped window and
+     * a lot of shadow) get stronger local contrast; dark, noisy scenes get less so noise is not emphasised.
+     */
+    private fun hazeParameters(stats: SmartLightingAnalyzer.Stats): Pair<Float, Float> {
+        val blackPoint = ((stats.p05 / 255f - 0.035f) * 0.65f).coerceIn(0f, 0.12f)
+        val backlit = stats.clipped > 0.02f && stats.shadows > 0.18f
+        val localContrast = when {
+            backlit -> 0.34f
+            stats.p50 < 70 -> 0.14f
+            else -> 0.22f
+        }
+        return blackPoint to localContrast
+    }
 
     /** Conservative scene-aware settings: masks guide local treatment; no face identity or biometric storage. */
     private fun sceneTuning(scene: TitanAiSceneAnalyzer.Scene?, stats: SmartLightingAnalyzer.Stats): SceneTuning {
@@ -464,6 +486,7 @@ object GlPhotoProcessor {
             GLES20.glUniform2f(GLES20.glGetUniformLocation(program, "uTexel"), 1f / w, 1f / h)
             GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uDenoise"), tuning.denoise)
             GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uDetail"), tuning.detail)
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(program, "uDehaze"), tuning.dehaze, tuning.localContrast)
             GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uFaceLift"), tuning.faceLift)
             GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uPersonLift"), tuning.personLift)
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
@@ -588,6 +611,7 @@ object GlPhotoProcessor {
         uniform vec2 uTexel;
         uniform float uDenoise;
         uniform float uDetail;
+        uniform vec2 uDehaze;
         uniform float uFaceLift;
         uniform float uPersonLift;
         varying vec2 vTex;
@@ -659,6 +683,11 @@ object GlPhotoProcessor {
             float g = clamp(mapBase(b) / b, 0.55, 1.8);
             g = pow(g, uTone.w);
             c *= g;
+
+            // Veil removal, then local contrast around the tone-mapped local mean (luma only, so hue is kept).
+            c = max((c - vec3(uDehaze.x)) / max(1.0 - uDehaze.x, 0.6), vec3(0.0));
+            float localDelta = clamp(luma(c) - mapBase(b), -0.22, 0.22);
+            c += vec3(localDelta * uDehaze.y);
 
             // Small, scene-aware shadow lift on detected faces/people only. It is gated by darkness
             // and is not a beauty filter: skin texture and original colour remain the source.
