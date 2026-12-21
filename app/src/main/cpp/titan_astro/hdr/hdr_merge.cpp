@@ -16,6 +16,12 @@ double msSince(Clock::time_point t) { return std::chrono::duration<double, std::
 
 constexpr int kTile = 16;        // tile size in half-resolution (per colour plane) pixels = 32 sensor pixels
 constexpr float kSat = 0.97f;    // samples at/above this normalised level are treated as clipped
+// Near the clipping point a noisy sample is clipped on one side only, so averaging the survivors is biased low.
+// Fade the weight out well before the hard limit, based on the expected (not the measured) level.
+inline float satFade(float expected) {
+  const float t = (0.92f - expected) / (0.92f - 0.75f);
+  return t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
+}
 
 // Colour at each 2x2 raster position for every Camera2 CFA arrangement. 0=R 1=G 2=B.
 const int kCfaColor[4][4] = {{0, 1, 1, 2}, {1, 0, 2, 1}, {1, 2, 0, 1}, {2, 1, 1, 0}};
@@ -87,13 +93,13 @@ double sharpness(const Plane& s) {
 }
 
 float sad(const Plane& ref, const Plane& alt, int x0, int y0, int x1, int y1, int dx, int dy,
-          float cutoff = std::numeric_limits<float>::infinity()) {
+          float cutoff = std::numeric_limits<float>::infinity(), int sampleStep = 1) {
   float acc = 0;
-  for (int y = y0; y < y1; ++y) {
-    for (int x = x0; x < x1; ++x) {
+  sampleStep = std::max(1, sampleStep);
+  for (int y = y0; y < y1; y += sampleStep) {
+    for (int x = x0; x < x1; x += sampleStep) {
       acc += std::fabs(ref.at(x, y) - alt.at(x + dx, y + dy));
-      // Exact branch-and-bound: once a partial SAD is already above the best complete
-      // candidate, this displacement cannot win, so remaining pixels need not be read.
+      // Branch-and-bound: a partial SAD already above the best complete score cannot win.
       if (acc >= cutoff) return acc;
     }
   }
@@ -102,29 +108,67 @@ float sad(const Plane& ref, const Plane& alt, int x0, int y0, int x1, int y1, in
 
 struct Vec { int dx = 0, dy = 0; };
 
-// Coarse-to-fine block matching of every 16x16 (half-resolution) tile; vectors are in half-resolution pixels.
+// One global displacement at the coarsest proxy level prevents every local tile from repeating
+// a wide search. Normalised correlation is insensitive to small residual exposure differences.
+Vec globalShift(const Plane& ref, const Plane& alt) {
+  if (ref.w != alt.w || ref.h != alt.h || ref.w < 24 || ref.h < 24) return {};
+  const int search = std::min(12, std::max(1, std::min(ref.w, ref.h) / 4 - 2));
+  const int step = std::max(2, std::min(ref.w, ref.h) / 96);
+  double best = -2.0;
+  Vec bestVec{};
+  for (int dy = -search; dy <= search; ++dy) {
+    for (int dx = -search; dx <= search; ++dx) {
+      double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+      int count = 0;
+      for (int y = search + 2; y < ref.h - search - 2; y += step) {
+        const int ay = y + dy;
+        for (int x = search + 2; x < ref.w - search - 2; x += step) {
+          const double a = ref.d[(size_t)y * ref.w + x];
+          const double b = alt.d[(size_t)ay * alt.w + (x + dx)];
+          sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b; ++count;
+        }
+      }
+      if (count < 24) continue;
+      const double cov = sab - sa * sb / count;
+      const double va = saa - sa * sa / count;
+      const double vb = sbb - sb * sb / count;
+      const double den = std::sqrt(std::max(0.0, va * vb));
+      const double score = den > 1e-12 ? cov / den : -2.0;
+      if (score > best) { best = score; bestVec = {dx, dy}; }
+    }
+  }
+  // A flat or textureless scene has no reliable registration vector; do not invent one.
+  return best > 0.05 ? bestVec : Vec{};
+}
+
+// Coarse global + narrow local tile refinement. The previous implementation evaluated up to
+// 112 candidate SADs per tile, at every level, for every non-reference RAW frame. The new search
+// evaluates a single global proxy displacement, then 24/8/8 local candidates. The final full-size
+// merge and per-tile motion rejection are unchanged.
 std::vector<Vec> alignTiles(const Plane* const* pr, const Plane* const* pa, int tx, int ty, int threads) {
   std::vector<Vec> v((size_t)tx * ty);
-  const int radius[3] = {1, 2, 4};
+  const int localRadius[3] = {1, 1, 2};
   const int margin = 2;
+  const Vec global = globalShift(*pr[2], *pa[2]);
   parallelFor(ty, threads, [&](int j) {
     for (int i = 0; i < tx; ++i) {
-      Vec cur;
+      Vec cur = global;
       for (int lvl = 2; lvl >= 0; --lvl) {
         if (lvl < 2) { cur.dx *= 2; cur.dy *= 2; }
         const int s = kTile >> lvl;
         const int ox = (i * kTile) >> lvl, oy = (j * kTile) >> lvl;
         const int x0 = ox - margin, y0 = oy - margin, x1 = ox + s + margin, y1 = oy + s + margin;
-        float best = 1e30f; Vec bv = cur;
-        // Full hierarchical search retains the original registration accuracy. Candidate SADs
-        // use exact branch-and-bound: a candidate is abandoned only after its partial error has
-        // already exceeded the best complete score, reducing work without changing the winner.
-        best = sad(*pr[lvl], *pa[lvl], x0, y0, x1, y1, cur.dx, cur.dy);
-        for (int dy = -radius[lvl]; dy <= radius[lvl]; ++dy)
-          for (int dx = -radius[lvl]; dx <= radius[lvl]; ++dx) {
+        const int radius = localRadius[lvl];
+        const int sampleStep = (lvl == 0) ? 2 : 1;
+        float best = sad(*pr[lvl], *pa[lvl], x0, y0, x1, y1, cur.dx, cur.dy,
+                         std::numeric_limits<float>::infinity(), sampleStep);
+        Vec bv = cur;
+        for (int dy = -radius; dy <= radius; ++dy)
+          for (int dx = -radius; dx <= radius; ++dx) {
             if (!dx && !dy) continue;
-            const float c = sad(*pr[lvl], *pa[lvl], x0, y0, x1, y1, cur.dx + dx, cur.dy + dy, best * 0.98f);
-            if (c < best * 0.98f) { best = c; bv = {cur.dx + dx, cur.dy + dy}; }
+            const float c = sad(*pr[lvl], *pa[lvl], x0, y0, x1, y1,
+                                cur.dx + dx, cur.dy + dy, best * 0.995f, sampleStep);
+            if (c < best * 0.995f) { best = c; bv = {cur.dx + dx, cur.dy + dy}; }
           }
         cur = bv;
       }
@@ -158,6 +202,20 @@ Status mergeToMosaic(const std::vector<const uint16_t*>& frames, const Params& p
       pyr[0].push_back(std::move(pr0)); pyr[1].push_back(std::move(l1)); pyr[2].push_back(std::move(l2));
     }
   } catch (const std::bad_alloc&) { return Status::OutOfMemory; }
+  {
+    // In an exposure bracket the "sharpest" proxy is the darkest frame, because radiance normalisation
+    // multiplies its noise. Aligning to and weighting against that frame gave shadows worse than a single
+    // mid frame. Use the frame closest to the anchor exposure (scale 1) as the geometric reference instead.
+    bool uniform = true;
+    for (int i = 1; i < n; ++i) if (std::fabs(scaleAt(p, i) - scaleAt(p, 0)) > 1e-3f) uniform = false;
+    if (!uniform) {
+      double bestDist = 1e30;
+      for (int i = 0; i < n; ++i) {
+        const double dist = std::fabs(std::log((double)scaleAt(p, i)));
+        if (dist < bestDist) { bestDist = dist; ref = i; }
+      }
+    }
+  }
   const int tx = (hw + kTile - 1) / kTile, ty = (hh + kTile - 1) / kTile;
   std::vector<std::vector<Vec>> vec(n);
   const Plane* const pr[3] = {&pyr[0][ref], &pyr[1][ref], &pyr[2][ref]};
@@ -198,8 +256,13 @@ Status mergeToMosaic(const std::vector<const uint16_t*>& frames, const Params& p
             const bool usable = raw < kSat;
             const float r = raw * scaleAt(p, ref);
             const size_t k = (size_t)pos * kTile * kTile + y * kTile + x;
-            sumV[k] = usable ? r : 0.f;
-            sumW[k] = usable ? 1.f : 0.f;
+            // Inverse-variance weights (variance of the radiance-normalised sample) give the best linear
+            // unbiased estimate when frames have different exposures; equal exposures reduce to a plain mean.
+            const float refVar0 = (p.noiseS[pos] * std::max(raw, 0.f) + p.noiseO[pos]) *
+                                  scaleAt(p, ref) * scaleAt(p, ref) + 1e-8f;
+            const float refW = usable ? satFade(raw) / refVar0 : 0.f;
+            sumV[k] = r * refW;
+            sumW[k] = refW;
           }
       for (int f = 0; f < n; ++f) {
         if (f == ref) continue;
@@ -234,23 +297,27 @@ Status mergeToMosaic(const std::vector<const uint16_t*>& frames, const Params& p
               const float rRaw = normRaw(p, frames[ref], rx, ry, stride);
               if (!okA || aRaw >= kSat) { rejected[j] += 1; continue; }
               const float a = aRaw * scaleAt(p, f);
+              const float refScale = scaleAt(p, ref), altScale = scaleAt(p, f);
+              // Variance is evaluated at one common radiance estimate for all frames. Using each frame's own noisy
+              // value would give darker-than-true samples larger weights and bias the result downwards.
+              const float lHat = (rRaw < kSat) ? rRaw * refScale : a;
+              const float expectedAlt = std::min(1.f, std::max(lHat / altScale, 0.f));
+              const float altVar = (p.noiseS[pos] * expectedAlt + p.noiseO[pos]) * altScale * altScale;
               float confidence = 1.f;
               if (rRaw < kSat) {
                 float acc = 0;
                 for (int yy = 0; yy < 3; ++yy) for (int xx = 0; xx < 3; ++xx) acc += dd[(size_t)(y + yy) * B + (x + xx)];
                 const float meanD2 = acc / 9.f;
-                const float refScale = scaleAt(p, ref), altScale = scaleAt(p, f);
                 const float refVar = (p.noiseS[pos] * std::max(rRaw, 0.f) + p.noiseO[pos]) * refScale * refScale;
-                const float altVar = (p.noiseS[pos] * std::max(aRaw, 0.f) + p.noiseO[pos]) * altScale * altScale;
                 const float var = refVar + altVar + 1e-7f;
                 const float ratio = meanD2 / (2.f * var);
                 confidence = std::exp(-0.5f * ratio / (p.rejectK * p.rejectK));
-                // Bound SNR preference so a long-exposure frame helps shadows without dominating.
-                confidence *= std::clamp(std::sqrt(refVar / std::max(altVar, 1e-7f)), 0.5f, 2.f);
               }
               if (confidence < 0.1f) rejected[j] += 1;
-              sumV[k] += confidence * a;
-              sumW[k] += confidence;
+              const float fade = (rRaw < kSat) ? satFade(expectedAlt) : satFade(aRaw);
+              const float wv = confidence * fade / (altVar + 1e-8f);
+              sumV[k] += wv * a;
+              sumW[k] += wv;
             }
         }
         // Row 0 of dd is rebuilt per (frame,pos); nothing carries over.
@@ -373,7 +440,8 @@ Status renderMosaic(const Mosaic& m, const Params& p, uint8_t* rgba, Report* rep
     const int y0 = sIdx * strip, y1 = std::min(H, y0 + strip);
     const int r0 = std::max(0, y0 - 1), r1 = std::min(H, y1 + 1);
     const int rows = r1 - r0;
-    std::vector<float> buf((size_t)rows * W * 3);
+    static thread_local std::vector<float> buf;
+    buf.resize((size_t)rows * W * 3);
     for (int y = r0; y < r1; ++y)
       for (int x = 0; x < W; ++x) {
         float c[3]; demosaicPixel(s, x, y, c);

@@ -15,8 +15,8 @@ android {
         applicationId = "com.titan.optics"
         minSdk = 30
         targetSdk = 34
-        versionCode = 35
-        versionName = "26.3.6"
+        versionCode = 38
+        versionName = "26.3.9"
         externalNativeBuild {
             cmake {
                 cppFlags += "-std=c++17"

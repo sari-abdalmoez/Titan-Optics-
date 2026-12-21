@@ -129,7 +129,11 @@ class CamInfo(
     val rawSizes: List<Dim> = emptyList(),
     val rawSupported: Boolean = false,
     /** True only when CONTROL_AE_TARGET_FPS_RANGE is advertised as a Camera2 session parameter. */
-    val fpsRangeSessionParameterSupported: Boolean = false
+    val fpsRangeSessionParameterSupported: Boolean = false,
+    /** Physical sensor pixel-array dimensions; advertised JPEG sizes remain the only selectable outputs. */
+    val sensorPixelArraySize: Dim? = null,
+    /** Camera2 support for holding AWB constant through a still burst. */
+    val awbLockAvailable: Boolean = false
 ) {
     val isBack: Boolean get() = facing == CameraMetadata.LENS_FACING_BACK
     val isFront: Boolean get() = facing == CameraMetadata.LENS_FACING_FRONT

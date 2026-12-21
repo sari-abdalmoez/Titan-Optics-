@@ -228,15 +228,49 @@ class SelectionTest {
     }
 
     @Test
-    fun photoOptionsKeepDistinctMegapixelsUpToFour() {
-        val sizes = listOf(
-            Dim(4032, 3024), Dim(4000, 3000), Dim(3264, 2448),
-            Dim(2048, 1536), Dim(1600, 1200), Dim(1024, 768)
+    fun photoOptionsExposeOnlyAdvertisedBinnedAndFullModes() {
+        val sizes = listOf(Dim(4000, 3000), Dim(8000, 6000))
+        val options = Selection.photoOptions(sizes, ratio169 = false, sensorPixelArray = Dim(8000, 6000))
+        assertEquals(2, options.size)
+        assertEquals(Dim(4000, 3000), options[0]) // 12 MP, the advertised 4:1 binned stream
+        assertEquals(Dim(8000, 6000), options[1]) // 48 MP full stream, not an invented sensor size
+    }
+
+    @Test
+    fun photoOptionsAdaptBinnedOutputToFiftyAndSixtyFourMegapixelSensors() {
+        val fifty = Selection.photoOptions(
+            listOf(Dim(4080, 3060), Dim(8160, 6120)), false, Dim(8160, 6120)
         )
-        val options = Selection.photoOptions(sizes, ratio169 = false)
-        assertEquals(4, options.size)
-        assertEquals(options.map { it.megapixels }.distinct(), options.map { it.megapixels })
-        assertEquals(Dim(4032, 3024), options.first())
+        assertEquals(listOf(Dim(4080, 3060), Dim(8160, 6120)), fifty)
+
+        val sixtyFour = Selection.photoOptions(
+            listOf(Dim(4624, 3468), Dim(9248, 6936)), false, Dim(9248, 6936)
+        )
+        assertEquals(listOf(Dim(4624, 3468), Dim(9248, 6936)), sixtyFour)
+    }
+
+    @Test
+    fun photoOptionsUseNineToOneBinnedStreamOnOneHundredEightMegapixelSensor() {
+        val options = Selection.photoOptions(
+            listOf(Dim(4000, 3000), Dim(6000, 4500), Dim(12000, 9000)),
+            false,
+            Dim(12000, 9000)
+        )
+        assertEquals(listOf(Dim(4000, 3000), Dim(12000, 9000)), options)
+    }
+
+    @Test
+    fun photoOptionsNeverInventFullResolutionWhenHalExposesOnlyOneSize() {
+        val sizes = listOf(Dim(4032, 3024))
+        assertEquals(sizes, Selection.photoOptions(sizes, false, Dim(8000, 6000)))
+    }
+
+    @Test
+    fun rawHdrMustMatchSelectedPhotoModeAndMemoryCeiling() {
+        val raw = listOf(Dim(4000, 3000), Dim(8000, 6000))
+        assertEquals(Dim(4000, 3000), Selection.rawSizeForPhoto(raw, Dim(4080, 3060)))
+        assertEquals(null, Selection.rawSizeForPhoto(raw, Dim(8000, 6000))) // full mode exceeds safe RAW cap
+        assertEquals(null, Selection.rawSizeForPhoto(listOf(Dim(8000, 6000)), Dim(4000, 3000)))
     }
 
     @Test

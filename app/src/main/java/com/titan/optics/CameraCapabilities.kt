@@ -33,6 +33,7 @@ object CameraCapabilities {
             val facing = c.get(CameraCharacteristics.LENS_FACING) ?: return null
             val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
             val active = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return null
+            val pixelArray = c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
             val zoom = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
             val ev = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
             val step = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
@@ -98,7 +99,9 @@ object CameraCapabilities {
                 rawSupported = rawSizes.isNotEmpty(),
                 fpsRangeSessionParameterSupported = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     c.getAvailableSessionKeys()?.contains(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE) == true
-                } else false
+                } else false,
+                sensorPixelArraySize = pixelArray?.let { Dim(it.width, it.height) },
+                awbLockAvailable = c.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true
             )
         } catch (e: CameraAccessException) {
             null

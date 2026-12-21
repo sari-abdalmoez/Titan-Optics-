@@ -24,10 +24,56 @@ object Selection {
         return ((sensor + if (isFront) device else -device) % 360 + 360) % 360
     }
 
-    /** Up to four distinct megapixel options for the chosen aspect ratio, largest first. */
-    fun photoOptions(sizes: List<Dim>, ratio169: Boolean): List<Dim> {
-        val matching = sizes.filter { isRatio(it, photoRatio(ratio169)) }.ifEmpty { sizes }
-        return matching.sortedByDescending { it.area }.distinctBy { it.megapixels }.take(4)
+    /**
+     * Two truthful still-photo choices at most:
+     *  - the camera-advertised binned/standard stream nearest the sensor's common 4:1, 9:1 or 16:1
+     *    pixel-combination output (usually around 12.5 MP, but e.g. 16 MP on a 64 MP sensor),
+     *  - the largest camera-advertised JPEG stream (full-resolution mode).
+     *
+     * Camera2 does not expose a generic "pixel binning enabled" switch. Therefore this chooses only
+     * sizes the HAL advertises and never claims that the vendor physically bins the sensor unless its
+     * output size reflects such a mode. The full-resolution choice is omitted when no distinct stream
+     * exists; no synthetic sizes are ever created.
+     */
+    fun photoOptions(sizes: List<Dim>, ratio169: Boolean, sensorPixelArray: Dim? = null): List<Dim> {
+        val requestedRatio = photoRatio(ratio169)
+        val valid = sizes.filter { it.w > 0 && it.h > 0 }.distinct()
+        if (valid.isEmpty()) return emptyList()
+        val exactRatio = valid.filter { isRatio(it, requestedRatio) }
+        // Some HALs expose only one native aspect ratio. If there is no exact match, keep both
+        // choices in the closest available aspect family rather than mixing 4:3 and 16:9 sizes.
+        val bestRatioError = valid.minOf { abs(ln(it.ratio / requestedRatio)) }
+        val matching = exactRatio.ifEmpty {
+            valid.filter { abs(ln(it.ratio / requestedRatio)) <= bestRatioError + 0.015 }
+        }
+        val candidates = matching.sortedByDescending { it.area }
+        if (candidates.isEmpty()) return emptyList()
+        val full = candidates.first()
+        if (candidates.size == 1) return listOf(full)
+
+        val sensorArea = (sensorPixelArray?.area ?: full.area).coerceAtLeast(full.area)
+        val targets = listOf(4L, 9L, 16L)
+            .map { sensorArea.toDouble() / it }
+            .filter { it in 6_000_000.0..20_000_000.0 }
+            .ifEmpty { listOf(full.area.toDouble() / 4.0).filter { it >= 2_000_000.0 } }
+        val standardCandidates = candidates.filter { it.area < full.area * 0.82 }
+        if (standardCandidates.isEmpty()) return listOf(full)
+
+        val standard = standardCandidates.minByOrNull { size ->
+            val area = size.area.toDouble().coerceAtLeast(1.0)
+            val targetError = targets.minOfOrNull { target -> kotlin.math.abs(ln(area / target)) } ?: 10.0
+            // Prefer a real sensor-binned range (roughly 6-20 MP) over arbitrary tiny thumbnails.
+            val rangePenalty = when {
+                area in 6_000_000.0..20_000_000.0 -> 0.0
+                area < 2_000_000.0 -> 2.0
+                else -> 0.35
+            }
+            targetError + rangePenalty
+        } ?: return listOf(full)
+
+        if (full.area < standard.area * 1.25) return listOf(full)
+        // Standard/binned output first so mid-range and budget phones start with the efficient mode.
+        return listOf(standard, full)
     }
 
     /**
@@ -69,6 +115,25 @@ object Selection {
     fun needsRealTest(d: Dim): Boolean = minOf(d.w, d.h) >= 720
 
     fun megapixelText(d: Dim): String = String.format(java.util.Locale.US, "%.1f MP", d.area / 1e6)
+
+    /**
+     * RAW_SENSOR is commonly exposed only at the sensor's native readout, not at the binned JPEG size.
+     * Use RAW HDR only when the camera advertises a RAW size reasonably close to the selected photo mode
+     * and below the native merge's tested safety ceiling. Otherwise the caller must use the selected-size
+     * JPEG bracket; silently merging a low-resolution RAW and pretending it is full-resolution is forbidden.
+     */
+    fun rawSizeForPhoto(rawSizes: List<Dim>, photoSize: Dim, maxPixels: Long = 16_500_000L): Dim? {
+        if (photoSize.area <= 0L) return null
+        val matching = rawSizes.filter {
+            it.area in 1..maxPixels &&
+                (abs(it.ratio - photoSize.ratio) < 0.08 || abs(1.0 / it.ratio - photoSize.ratio) < 0.08)
+        }
+        val candidate = matching.minByOrNull { kotlin.math.abs(ln(it.area.toDouble() / photoSize.area.toDouble())) }
+            ?: return null
+        val scale = candidate.area.toDouble() / photoSize.area.toDouble()
+        // RAW may be slightly larger due to sensor margins, but reject a clearly different capture mode.
+        return candidate.takeIf { scale in 0.55..1.85 }
+    }
 
     /**
      * Start from a broadly sustainable Full-HD mode when available. Higher advertised modes remain

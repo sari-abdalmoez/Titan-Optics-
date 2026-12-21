@@ -34,10 +34,10 @@ import android.util.Range
 import android.view.Surface
 import java.io.File
 import com.titan.optics.hdr.HdrRawFrameWriter
+import com.titan.optics.hdr.RawHdrExposurePlanner
 import java.nio.ByteBuffer
 import com.titan.optics.astro.AstroRawFrameWriter
 import kotlin.math.abs
-import kotlin.math.pow
 import java.io.IOException
 import java.util.concurrent.Executors
 import java.util.concurrent.Executor
@@ -123,6 +123,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
      * "Camera session could not be configured".
      */
     private val closingDevices = HashSet<CameraDevice>()
+    /** Full device re-opens already tried for the current start(); reset on every successful session. */
+    private var configureReopenAttempts = 0
     /** Latest requested camera open that is waiting for a previous device to finish closing. */
     private var pendingOpenCameraId: String? = null
     private var pendingOpenCameraToken: Long = -1L
@@ -341,6 +343,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             sessionGeneration++
             sessionPhotoSize = null
             sessionPhotoFallbackAttempts = 0
+            configureReopenAttempts = 0
             focusAnalysisUnavailable = false
             this.surface = surface
             cfg = clamp(cam, settings)
@@ -480,6 +483,21 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             Log.w("TitanCameraLifecycle", "CameraDevice.close() threw; not waiting for onClosed", e)
             closingDevices -= camera
         }
+    }
+
+    private fun recoverFromConfigureFailure(inf: CamInfo): Boolean {
+        if (configureReopenAttempts >= MAX_CONFIGURE_REOPENS || surface == null ||
+            recording || astroCaptureActive || hdrActive) return false
+        configureReopenAttempts++
+        val delayMs = 300L * configureReopenAttempts * configureReopenAttempts
+        Log.w("TitanCameraLifecycle", "Session configuration failed on camera ${inf.id}; reopening the device " +
+            "(attempt $configureReopenAttempts/$MAX_CONFIGURE_REOPENS, waiting ${delayMs}ms)")
+        closeCamera()
+        val token = ++openToken
+        bg.postDelayed({
+            if (token == openToken && surface != null && device == null) openCamera(inf.id, 0, token)
+        }, delayMs)
+        return true
     }
 
     private fun isTransientDeviceError(error: Int): Boolean =
@@ -687,6 +705,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                         return
                     }
                     session = s
+                    configureReopenAttempts = 0
                     try {
                         s.setRepeatingRequest(
                             buildRequest(cam, inf, template, still = false).build(),
@@ -721,7 +740,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                         return
                     }
                     Log.e("TitanCameraSession", "Configure failed camera=${inf.id} mode=${cfg.mode} outputs=${outputs.size} " +
-                        "previewInput=${idleInputSize} photo=${sessionPhotoSize ?: cfg.photo} reader=${readerSize} " +
+                        "preview=${previewDim} photo=${sessionPhotoSize ?: cfg.photo} reader=${readerSize} " +
                         "raw=${astroRawSize} focusSize=${focusAnalysisSize} focus=${focusAnalysisReader != null} " +
                         "recording=$recording gpu=$gpuRecording astro=$astroCaptureActive generation=$generation")
                     if (focusAnalysisReader != null && allowFocusAnalysisFallback) {
@@ -747,6 +766,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                             return
                         }
                     }
+                    // A rejected configuration right after another camera app released the sensor is usually
+                    // transient. Re-opening only the session on the same (possibly half-torn-down) device keeps
+                    // failing, so close the device, wait for onClosed and open it again before giving up.
+                    if (onFailure == null && recoverFromConfigureFailure(inf)) return
                     if (onFailure == null) listener.onCameraError("Camera session could not be configured")
                     onFailure?.invoke()
                 }
@@ -1663,7 +1686,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                     } else if (inf.supportsAf) {
                         set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                     }
-                    if (astroCharacteristics?.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true) {
+                    if (astroCharacteristics?.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true &&
+                        inf.awbModes.contains(CameraMetadata.CONTROL_AWB_MODE_AUTO)) {
                         set(CaptureRequest.CONTROL_AWB_LOCK, true)
                     }
                 } else {
@@ -1686,8 +1710,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                             if (safeMode != null) set(CaptureRequest.CONTROL_AF_MODE, safeMode)
                         }
                     }
-                    if (astroCharacteristics?.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true) {
-                        // Freeze the initial preview white balance so the 15 RAW frames share one colour basis.
+                    if (astroCharacteristics?.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true &&
+                        inf.awbModes.contains(CameraMetadata.CONTROL_AWB_MODE_AUTO)) {
+                        // Freeze the initial preview white balance so the RAW frames share one colour basis.
                         set(CaptureRequest.CONTROL_AWB_LOCK, true)
                     }
                 }
@@ -1791,11 +1816,13 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     }
 
     private fun writeHdrRawFrame(image: Image, result: TotalCaptureResult, chars: CameraCharacteristics, directory: File, index: Int) {
-        val needMeta = hdrRawMeta == null
         try {
             astroIo.execute {
                 val file = HdrRawFrameWriter.write(image, directory, index)
-                val meta = if (file != null && needMeta) HdrRawFrameWriter.buildMeta(chars, result, image.width, image.height) else null
+                // Build calibration from every capture result, not only the first frame. With fixed
+                // ISO and locked AWB these values should remain stable; if the HAL changes them,
+                // reject this RAW set and use the safer JPEG bracket rather than creating a colour cast.
+                val frameMeta = if (file != null) HdrRawFrameWriter.buildMeta(chars, result, image.width, image.height) else null
                 val capturedExposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
                 val capturedIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
                 val frameScale = if (capturedExposure > 0L && capturedIso > 0)
@@ -1805,11 +1832,19 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 bg.post {
                     astroFrameWriting = false
                     if (!astroCaptureActive || !rawBurstHdr) return@post
-                    if (file == null || (needMeta && meta == null) || !frameScale.isFinite()) {
+                    if (file == null || frameMeta == null || !frameScale.isFinite()) {
+                        file?.delete()
                         abortAstroCapture("Could not save or calibrate RAW HDR frame $index")
                         return@post
                     }
-                    if (meta != null) hdrRawMeta = meta
+                    val referenceMeta = hdrRawMeta
+                    if (referenceMeta != null && !HdrRawFrameWriter.isBurstCalibrationCompatible(referenceMeta, frameMeta)) {
+                        Log.w("TitanHdrRaw", "calibration mismatch in RAW frame $index; rejecting burst")
+                        file.delete()
+                        abortAstroCapture("RAW colour calibration changed during the burst; retrying with JPEG HDR")
+                        return@post
+                    }
+                    if (referenceMeta == null) hdrRawMeta = frameMeta
                     hdrRawFrameScales += frameScale
                     hdrRawFiles += file
                     astroCaptureIndex++
@@ -1847,33 +1882,28 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             val aeT = lastExposureNs
             val aeIso = lastIso
             if (aeT == null || aeT <= 0L || aeIso == null || aeIso <= 0) return@post fail("No auto-exposure result yet")
-            val size = inf.rawSizes.filter { it.area <= com.titan.optics.hdr.HdrRawPipeline.MAX_RAW_PIXELS }.maxByOrNull { it.area }
-                ?: return@post fail("Smallest RAW size exceeds the burst merge limit")
+            val size = Selection.rawSizeForPhoto(
+                inf.rawSizes, cfg.photo, com.titan.optics.hdr.HdrRawPipeline.MAX_RAW_PIXELS
+            ) ?: return@post fail("No memory-safe RAW size matches the selected photo resolution")
             try {
                 astroCharacteristics = manager.getCameraCharacteristics(inf.id)
             } catch (e: Exception) {
                 return@post fail("Could not read RAW camera calibration")
             }
-            // Five genuine RAW exposure levels around the metered exposure. Prefer changing shutter
-            // first; only adjust ISO when the shutter hits a hardware-safe bound. This keeps each EV
-            // step meaningful and avoids the previous design where the longest frame never exceeded AE.
-            val requestedFrames = frameCount.coerceIn(3, 5)
-            val maxBracketExposure = maxOf(expRange.lower, minOf(expRange.upper, 500_000_000L))
-            val anchorExposure = aeT.coerceIn(expRange.lower, maxBracketExposure)
-            val anchorIso = (aeT.toDouble() * aeIso / anchorExposure.toDouble())
-                .toInt().coerceIn(isoRange.lower, isoRange.upper)
-            val referenceProduct = anchorExposure.toDouble() * anchorIso
-            val evSteps = (0 until requestedFrames).map { i -> -2.0 + 4.0 * i / (requestedFrames - 1).toDouble() }
-            val exposurePlan = evSteps.map { ev ->
-                val targetProduct = referenceProduct * 2.0.pow(ev)
-                val requestedExposure = (anchorExposure * 2.0.pow(ev)).toLong()
-                val exposure = requestedExposure.coerceIn(expRange.lower, maxBracketExposure)
-                val iso = (targetProduct / exposure.toDouble()).toInt().coerceIn(isoRange.lower, isoRange.upper)
-                RawExposure(exposure, iso)
-            }.distinctBy { it.exposureNs to it.iso }
-            if (exposurePlan.size < 3) return@post fail("This camera's exposure and ISO ranges are too narrow for a useful RAW HDR bracket")
+            // Keep ISO fixed across the Bayer bracket. A per-frame ISO change can alter dynamic
+            // black level and the sensor noise profile while the native merge uses one calibration.
+            val plan = HdrRawExposurePlanner.create(
+                meteredExposureNs = aeT,
+                meteredIso = aeIso,
+                exposureMinNs = expRange.lower,
+                exposureMaxNs = expRange.upper,
+                isoMin = isoRange.lower,
+                isoMax = isoRange.upper,
+                frameCount = frameCount
+            ) ?: return@post fail("This camera cannot provide a stable fixed-ISO RAW exposure bracket; using JPEG HDR")
+            val exposurePlan = plan.frames.map { RawExposure(it.exposureNs, it.iso) }
             hdrRawExposurePlan = exposurePlan
-            hdrRawReferenceProduct = referenceProduct
+            hdrRawReferenceProduct = plan.referenceProduct
             hdrRawFrameScales.clear()
             hdrRawLockedFocusDistance = lastLensFocusDistance
             hdrRawOrientation = mediaOrientation(inf)
@@ -2426,6 +2456,12 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                     val b = buildRequest(cam, inf, CameraDevice.TEMPLATE_STILL_CAPTURE, still = true)
                     b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                     b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, ev.coerceIn(inf.evMin, inf.evMax))
+                    // Keep the colour basis identical across all bracket frames. Without this lock,
+                    // the HAL may re-run AWB for each exposure and create magenta/blue colour seams.
+                    if (inf.awbLockAvailable && inf.awbModes.contains(CameraMetadata.CONTROL_AWB_MODE_AUTO)) {
+                        b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+                        b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                    }
                     b.set(CaptureRequest.JPEG_ORIENTATION, mediaOrientation(inf))
                     b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
                     b.setTag(HdrRequestTag(token, index))

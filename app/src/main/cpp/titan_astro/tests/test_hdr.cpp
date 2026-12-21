@@ -81,6 +81,37 @@ static Params baseParams() {
   p.threads = 4; return p;
 }
 
+// Physical exposure bracket (0.25x .. 4x, shot + read noise, hard clipping). The merge must use the middle
+// exposure as geometric reference and must beat the middle frame alone in the shadows without biasing highlights.
+static void testPhysicalBracket() {
+  const int BW = 640, BH = 480; const float S = 3e-3f, O = 2e-5f; const float ev[5] = {0.25f, 0.5f, 1.f, 2.f, 4.f};
+  std::mt19937 g(7); std::normal_distribution<float> n(0.f, 1.f);
+  std::vector<float> L((size_t)BW * BH);
+  for (int y = 0; y < BH; ++y) for (int x = 0; x < BW; ++x) {
+    float v = 0.02f + 1.6f * (x / (float)BW); if (y > BH * 0.6f && x < BW * 0.5f) v *= 0.08f;
+    L[(size_t)y * BW + x] = v * (1.f + 0.1f * std::sin(x * 0.3f) * std::sin(y * 0.3f)); }
+  std::vector<std::vector<uint16_t>> fr(5, std::vector<uint16_t>((size_t)BW * BH));
+  for (int f = 0; f < 5; ++f) for (int y = 0; y < BH; ++y) for (int x = 0; x < BW; ++x) {
+    float xr = std::min(1.f, L[(size_t)y * BW + x] * ev[f] * 0.5f); float v = xr + std::sqrt(S * xr + O) * n(g);
+    fr[f][(size_t)y * BW + x] = (uint16_t)std::fmin(1023.f, std::fmax(0.f, std::round(64.f + v * 959.f))); }
+  Params p; p.w = BW; p.h = BH; p.white = 1023; p.threads = 1;
+  for (int i = 0; i < 4; ++i) { p.black[i] = 64; p.noiseS[i] = S; p.noiseO[i] = O; }
+  p.frameScale.resize(5); for (int f = 0; f < 5; ++f) p.frameScale[f] = 1.f / ev[f];
+  std::vector<const uint16_t*> ptr; for (auto& f : fr) ptr.push_back(f.data());
+  Mosaic m; Report r; CHECK(mergeToMosaic(ptr, p, m, &r) == Status::Ok, "bracket merge failed");
+  double eShadow = 0, eHigh = 0, eCenter = 0; long cs = 0, ch = 0;
+  for (int y = 0; y < BH; ++y) for (int x = 0; x < BW; ++x) {
+    float t = L[(size_t)y * BW + x] * 0.5f; double e = (m.d[(size_t)y * BW + x] - t) / std::max(t, 1e-3f);
+    if (t < 0.04f) { eShadow += e * e; float c = (fr[2][(size_t)y * BW + x] - 64.f) / 959.f; double ce = (c - t) / std::max(t, 1e-3f); eCenter += ce * ce; ++cs; }
+    else if (t >= 0.4f) { eHigh += e * e; ++ch; } }
+  eShadow /= cs; eCenter /= cs; eHigh /= ch;
+  std::printf("physical bracket: ref=%d shadow err2=%.3f (middle frame alone %.3f) highlight err2=%.4f\n", r.referenceIndex, eShadow, eCenter, eHigh);
+  CHECK(r.referenceIndex == 2, "bracket reference must be the middle exposure, got %d", r.referenceIndex);
+  CHECK(eShadow < eCenter * 0.5, "shadows not better than the middle frame: %.3f vs %.3f", eShadow, eCenter);
+  CHECK(eHigh < 0.01, "highlights biased or noisy: %.4f", eHigh);
+}
+
+
 int main() {
   Params p = baseParams();
   // 1) Alignment recovers known even shifts and the merge lowers noise versus the reference frame.
@@ -160,6 +191,7 @@ int main() {
   // 7) Invalid input is rejected.
   std::vector<const uint16_t*> one{ptr[0]}; Mosaic bad;
   CHECK(mergeToMosaic(one, p, bad, nullptr) == Status::InvalidArgument, "single frame must be rejected");
+  testPhysicalBracket();
   std::printf(failures ? "HDR TESTS FAILED (%d)\n" : "HDR TESTS PASSED\n", failures);
   return failures ? 1 : 0;
 }

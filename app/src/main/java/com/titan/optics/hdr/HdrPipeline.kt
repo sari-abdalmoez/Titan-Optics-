@@ -26,8 +26,9 @@ class HdrException(message: String) : Exception(message)
  */
 object HdrPipeline {
 
-    /** Baseline working size; high-memory devices may use 1600px after a runtime budget check. */
+    /** Working raster affects alignment/fusion only; the preferred JPEG output remains full resolution. */
     const val WORK_LONG_EDGE = 1280
+    private const val LOW_MEMORY_WORK_LONG_EDGE = 1024
     private const val HIGH_WORK_LONG_EDGE = 1600
     private const val STRIP_ROWS = 32
     private const val OUTPUT_QUALITY = 95
@@ -65,14 +66,30 @@ object HdrPipeline {
             stage(name)
         }
 
+        val totalStartNs = System.nanoTime()
         reportStage("Decoding")
         val workEdge = adaptiveWorkingEdge()
+        Log.i("TitanHdrPerf", "profile=jpeg frames=${jpegs.size} workEdge=$workEdge " +
+            "heapMax=${Runtime.getRuntime().maxMemory() / (1024 * 1024)}MiB")
         val frames = try {
-            jpegs.map { check(); decodeWorking(it, workEdge) }
+            jpegs.mapIndexed { index, bytes ->
+                check()
+                val start = System.nanoTime()
+                val frame = decodeWorking(bytes, workEdge)
+                Log.i("TitanHdrPerf", "decodeFrame=$index elapsedMs=${(System.nanoTime() - start) / 1_000_000L}")
+                frame
+            }
         } catch (oom: OutOfMemoryError) {
-            if (workEdge <= WORK_LONG_EDGE) throw oom
+            val retryEdge = maxOf(768, minOf(LOW_MEMORY_WORK_LONG_EDGE, workEdge - 256))
+            if (retryEdge >= workEdge) throw oom
             reportStage("Retrying at safe HDR resolution")
-            jpegs.map { check(); decodeWorking(it, WORK_LONG_EDGE) }
+            jpegs.mapIndexed { index, bytes ->
+                check()
+                val start = System.nanoTime()
+                val frame = decodeWorking(bytes, retryEdge)
+                Log.i("TitanHdrPerf", "retryDecodeFrame=$index elapsedMs=${(System.nanoTime() - start) / 1_000_000L}")
+                frame
+            }
         }
         val w = frames[0].w
         val h = frames[0].h
@@ -84,9 +101,12 @@ object HdrPipeline {
             if (i == referenceIndex) continue
             check()
             val movPlane = Plane(w, h, linearLuma(frames[i].rgb, w, h))
+            val alignStart = System.nanoTime()
             val transform = Align.findSimilarity(refPlane, movPlane)
             // Replacing the frame drops the unaligned raster immediately; avoid holding both five-frame sets.
             frames[i].rgb = Align.warpRgb(frames[i].rgb, w, h, transform)
+            Log.i("TitanHdrPerf", "alignFrame=$i elapsedMs=${(System.nanoTime() - alignStart) / 1_000_000L} " +
+                "shift=${transform.dx},${transform.dy} scale=${transform.scale} rot=${transform.rotationRadians}")
         }
         val rgbs = frames.map { it.rgb }
 
@@ -103,6 +123,7 @@ object HdrPipeline {
         reportStage("Saving full resolution")
         val orientation = ExifInterface(ByteArrayInputStream(jpegs[referenceIndex]))
             .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        val renderStart = System.nanoTime()
         val jpeg = try {
             renderFullResolution(jpegs[referenceIndex], anchored, w, h, ::check)
         } catch (e: OutOfMemoryError) {
@@ -110,7 +131,10 @@ object HdrPipeline {
             reportStage("Saving (reduced size)")
             renderWorkingSize(rgbs[referenceIndex], anchored, w, h)
         }
-        return withOrientation(jpeg, orientation, cacheDir)
+        Log.i("TitanHdrPerf", "renderAndEncodeMs=${(System.nanoTime() - renderStart) / 1_000_000L}")
+        val oriented = withOrientation(jpeg, orientation, cacheDir)
+        Log.i("TitanHdrPerf", "totalMs=${(System.nanoTime() - totalStartNs) / 1_000_000L} outputKB=${oriented.size / 1024}")
+        return oriented
     }
 
     /**
@@ -120,9 +144,11 @@ object HdrPipeline {
     private fun adaptiveWorkingEdge(): Int {
         val runtime = Runtime.getRuntime()
         val available = runtime.maxMemory() - runtime.totalMemory() + runtime.freeMemory()
-        return if (runtime.maxMemory() >= 512L * 1024L * 1024L && available >= 320L * 1024L * 1024L) {
-            HIGH_WORK_LONG_EDGE
-        } else WORK_LONG_EDGE
+        return when {
+            runtime.maxMemory() <= 256L * 1024L * 1024L || available < 144L * 1024L * 1024L -> LOW_MEMORY_WORK_LONG_EDGE
+            runtime.maxMemory() >= 512L * 1024L * 1024L && available >= 320L * 1024L * 1024L -> HIGH_WORK_LONG_EDGE
+            else -> WORK_LONG_EDGE
+        }
     }
 
     /** Decodes a frame without applying EXIF rotation, scaled so its long edge is at most [edge]. */

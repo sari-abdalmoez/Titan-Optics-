@@ -208,8 +208,11 @@ internal object Align {
         val initial = SimilarityTransform(dy.toFloat() / factor, dx.toFloat() / factor, 0f, 1f)
         var best = initial
         var bestScore = similarityScore(refSmall, movSmall, initial)
-        val angleSteps = (-4..4).map { it * (0.5f * Math.PI.toFloat() / 180f) }
-        val scaleSteps = listOf(0.985f, 0.990f, 0.995f, 1f, 1.005f, 1.010f, 1.015f)
+        // Search a compact coarse grid first. The old 9-angle x 7-scale grid followed by an
+        // 9x9 refinement evaluated 144 full-image correlation candidates per frame. On budget
+        // CPUs this dominated JPEG HDR even though the transform range is intentionally tiny.
+        val angleSteps = (-2..2).map { it * (0.5f * Math.PI.toFloat() / 180f) }
+        val scaleSteps = listOf(0.99f, 1f, 1.01f)
         for (angle in angleSteps) for (scale in scaleSteps) {
             val candidate = initial.copy(rotationRadians = angle, scale = scale)
             val score = similarityScore(refSmall, movSmall, candidate)
@@ -219,13 +222,13 @@ internal object Align {
             }
         }
 
-        // Refine around the best coarse solution with small increments.
+        // A narrow local refinement preserves small handheld roll/scale correction at 5x fewer trials.
         val base = best
-        for (ai in -4..4) for (si in -4..4) {
+        for (ai in -2..2) for (si in -1..1) {
             val candidate = base.copy(
                 rotationRadians = (base.rotationRadians + ai * (0.125f * Math.PI.toFloat() / 180f))
                     .coerceIn(-2.5f * Math.PI.toFloat() / 180f, 2.5f * Math.PI.toFloat() / 180f),
-                scale = (base.scale + si * 0.00125f).coerceIn(0.98f, 1.02f)
+                scale = (base.scale + si * 0.0025f).coerceIn(0.98f, 1.02f)
             )
             val score = similarityScore(refSmall, movSmall, candidate)
             if (score > bestScore) {

@@ -23,23 +23,37 @@ object HdrRawPipeline {
         val h = meta.height and 1.inv()
         if (w.toLong() * h > MAX_RAW_PIXELS) return Result(null, "RAW frame too large for the burst merge")
         var bitmap: Bitmap? = null
+        val totalStart = System.nanoTime()
         try {
-            val t0 = System.nanoTime()
+            val allocationStart = System.nanoTime()
             bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            val allocationMs = (System.nanoTime() - allocationStart) / 1_000_000
+            // Two workers on <=4 logical cores avoid starving camera/UI; three on larger CPUs
+            // give a modest throughput gain without creating a wide pool on little cores.
+            val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+            val threads = if (cores <= 4) minOf(2, cores) else 3
+            Log.i(TAG, "start frames=${files.size} size=${w}x$h threads=$threads " +
+                "rawBytes=${files.sumOf { it.length() }} allocationMs=$allocationMs")
+            val nativeStart = System.nanoTime()
             val r = HdrRawNative.nativeMerge(
                 files.map { it.absolutePath }.toTypedArray(), meta.width, meta.height, meta.cfa,
                 meta.black, meta.white, meta.wb, meta.ccm, meta.noiseS, meta.noiseO,
                 exposureScales, 0.45f, 0.16f, threads, bitmap
             ) ?: return Result(null, "native merge returned no result")
             if (r[0] != 0) return Result(null, "native merge failed (status ${r[0]})")
-            val mergedMs = (System.nanoTime() - t0) / 1_000_000
-            val out = ByteArrayOutputStream(w * h / 3)
+            val nativeWallMs = (System.nanoTime() - nativeStart) / 1_000_000
+            val encodeStart = System.nanoTime()
+            val out = ByteArrayOutputStream((w.toLong() * h / 8L).coerceIn(1L shl 20, 24L shl 20).toInt())
             if (!bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)) return Result(null, "JPEG encoding failed")
-            val bytes = withOrientation(out.toByteArray(), orientationDegrees, cacheDir)
+            val encoded = out.toByteArray()
+            val encodeMs = (System.nanoTime() - encodeStart) / 1_000_000
+            val orientationStart = System.nanoTime()
+            val bytes = withOrientation(encoded, orientationDegrees, cacheDir)
+            val orientationMs = (System.nanoTime() - orientationStart) / 1_000_000
             val stats = "frames=${files.size} ref=${r[1]} align=${r[2]}ms merge=${r[3]}ms render=${r[4]}ms " +
-                "rejected=${r[5] / 10.0}% total(merge+render)=${mergedMs}ms jpeg=${bytes.size / 1024}KB ${w}x$h " +
-                "fallbackColor=${meta.usedFallbackColor}"
+                "nativeWall=${nativeWallMs}ms bitmap=${allocationMs}ms jpegEncode=${encodeMs}ms exif=${orientationMs}ms " +
+                "rejected=${r[5] / 10.0}% total=${(System.nanoTime() - totalStart) / 1_000_000}ms " +
+                "jpeg=${bytes.size / 1024}KB ${w}x$h fallbackColor=${meta.usedFallbackColor}"
             Log.i(TAG, stats)
             return Result(bytes, null, stats)
         } catch (e: OutOfMemoryError) {

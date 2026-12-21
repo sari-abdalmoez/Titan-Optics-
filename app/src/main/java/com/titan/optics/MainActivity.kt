@@ -580,7 +580,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             showStatus("No camera found on this device")
             return
         }
-        val photoList = Selection.photoOptions(cam.photoSizes, ratio169)
+        val photoList = Selection.photoOptions(cam.photoSizes, ratio169, cam.sensorPixelArraySize)
         if (photoList.isEmpty()) {
             showStatus("This camera has no photo output size")
             return
@@ -872,7 +872,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         if (astroActive) {
             astroActive = false
             astroBanner.visibility = View.GONE
-            modeMore.text = "MORE"
+            modeMore.text = "PORTRAIT"
         }
         val inf = info ?: return
         if (m == Mode.PRO && prefs.smartFocus) {
@@ -973,21 +973,25 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private fun updateModeUi() {
         val isPhoto = settings.mode != Mode.VIDEO
-        modePhoto.setTextColor(if (isPhoto && !astroActive) Ui.YELLOW else Ui.WHITE_SOFT)
-        modePhoto.setTypeface(null, if (isPhoto && !astroActive) Typeface.BOLD else Typeface.NORMAL)
-        modePhoto.background = modeSelectionBackground(isPhoto && !astroActive)
+        val plainPhotoSelected = isPhoto && !astroActive && !prefs.portraitMode
+        modePhoto.setTextColor(if (plainPhotoSelected) Ui.YELLOW else Ui.WHITE_SOFT)
+        modePhoto.setTypeface(null, if (plainPhotoSelected) Typeface.BOLD else Typeface.NORMAL)
+        modePhoto.background = modeSelectionBackground(plainPhotoSelected)
         modeVideo.setTextColor(if (!isPhoto) Ui.YELLOW else Ui.WHITE_SOFT)
         modeVideo.setTypeface(null, if (!isPhoto) Typeface.BOLD else Typeface.NORMAL)
         modeVideo.background = modeSelectionBackground(!isPhoto)
-        modeMore.setTextColor(if (astroActive) Ui.YELLOW else Ui.WHITE_SOFT)
-        modeMore.setTypeface(null, if (astroActive) Typeface.BOLD else Typeface.NORMAL)
-        modeMore.background = modeSelectionBackground(astroActive)
+        modeMore.text = if (astroActive) "ASTRO" else "PORTRAIT"
+        val portraitSelected = prefs.portraitMode && !astroActive
+        modeMore.setTextColor(if (astroActive || portraitSelected) Ui.YELLOW else Ui.WHITE_SOFT)
+        modeMore.setTypeface(null, if (astroActive || portraitSelected) Typeface.BOLD else Typeface.NORMAL)
+        modeMore.background = modeSelectionBackground(astroActive || portraitSelected)
         modeVideo.visibility = if (videoAvailable()) View.VISIBLE else View.GONE
         timerBtn.visibility = if (isPhoto) View.VISIBLE else View.GONE
         zoomPill.visibility = if (settings.mode == Mode.PRO) View.GONE else View.VISIBLE
         proChip.visibility = if (settings.mode == Mode.PHOTO && info?.let { proAvailable(it) } == true) View.VISIBLE else View.GONE
         ratioBtn.visibility = if (isPhoto) View.VISIBLE else View.GONE
         shutter.state = when {
+            astroActive -> ShutterView.State.ASTRO
             isPhoto -> ShutterView.State.PHOTO
             recording -> ShutterView.State.RECORDING
             else -> ShutterView.State.VIDEO_IDLE
@@ -997,10 +1001,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private fun updateTopBar() {
         val videoMode = settings.mode == Mode.VIDEO
         flashBtn.visibility = if (videoMode || info?.hasFlash == true) View.VISIBLE else View.GONE
-        flashBtn.text = if (videoMode) {
-            if (settings.eis && info?.eisAvailable == true) "ON" else "OFF"
-        } else {
-            settings.flash.label
+        flashBtn.text = if (videoMode) "ϟ" else when (settings.flash) {
+            FlashMode.OFF -> "ϟ̸"
+            FlashMode.AUTO -> "ϟA"
+            FlashMode.ON -> "ϟ"
+            FlashMode.TORCH -> "ϟ●"
         }
         flashBtn.setTextColor(
             if (videoMode) {
@@ -1008,9 +1013,9 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             } else if (settings.flash == FlashMode.OFF) Ui.GREY else Ui.YELLOW
         )
         timerBtn.text = when (timerIndex) {
-            1 -> "3s"
-            2 -> "10s"
-            else -> "OFF"
+            1 -> "◷ 3s"
+            2 -> "◷ 10s"
+            else -> "◷"
         }
         ratioBtn.text = if (ratio169) "16:9" else "4:3"
         resBtn.text = if (settings.mode != Mode.VIDEO) {
@@ -1021,7 +1026,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         settingsBtn.alpha = if (settings.proIso != null) 1f else 0.85f
         focusModeBtn.visibility = if (settings.mode == Mode.PRO) View.GONE else View.VISIBLE
         val fOn = prefs.smartFocus
-        focusModeBtn.text = if (fOn) "F✓" else "F"
+        focusModeBtn.text = if (fOn) "ƒ•" else "ƒ"
         focusModeBtn.setTextColor(if (fOn) Color.BLACK else Ui.WHITE)
         focusModeBtn.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
@@ -1054,15 +1059,17 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             val level = tv.tag as? Float ?: continue
             val selected = abs(level - settings.zoom) < 0.05f
             tv.text = Selection.zoomLabel(level, selected)
-            tv.setTextColor(if (selected) Ui.YELLOW else Ui.WHITE_SOFT)
+            tv.setTextColor(if (selected) Ui.YELLOW else Color.WHITE)
             tv.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+            // No container behind the zoom row (iOS style): a soft shadow keeps the numbers readable on any scene.
+            tv.setShadowLayer(dp(3).toFloat(), 0f, 0f, Color.argb(200, 0, 0, 0))
             tv.background = if (selected) selectedCircle() else null
         }
     }
 
     private fun selectedCircle(): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
-        setColor(Color.argb(60, 255, 255, 255))
+        setColor(Color.argb(150, 24, 24, 26))
     }
 
     private fun updateFlipVisibility() {
@@ -1098,7 +1105,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         filterBtn.setOnClickListener { showFilterDialog() }
         modePhoto.setOnClickListener { setMode(Mode.PHOTO) }
         modeVideo.setOnClickListener { setMode(Mode.VIDEO) }
-        modeMore.setOnClickListener { showModeSheet() }
+        modeMore.setOnClickListener {
+            if (astroActive) exitAstroMode() else togglePortraitMode()
+            updateModeUi()
+        }
         proManual.setOnClickListener { toggleProAuto() }
         proIso.setOnClickListener { selectProParam(ProParam.ISO) }
         proSpeed.setOnClickListener { selectProParam(ProParam.SPEED) }
@@ -1267,11 +1277,13 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 return
             }
             hdrRunning = true
-            if (rawHdrCapable(inf)) {
-                // Preferred path: RAW burst merged at full RAW resolution. Any failure falls back to the JPEG bracket.
-                showHdrProgress(0, RAW_HDR_FRAMES)
+            val rawFrames = rawHdrFrameCount(inf)
+            if (rawFrames != null) {
+                // Use RAW only when its advertised readout matches the selected photo size and the
+                // measured memory budget supports the whole burst. Budget devices use a 3-frame merge.
+                showHdrProgress(0, rawFrames)
                 val dir = File(cacheDir, "hdr_raw").apply { deleteRecursively(); mkdirs() }
-                engine.captureHdrRaw(RAW_HDR_FRAMES, dir)
+                engine.captureHdrRaw(rawFrames, dir)
                 return
             }
             startJpegHdr(inf)
@@ -1281,21 +1293,45 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     private fun startJpegHdr(inf: CamInfo) {
-        val bracket = hdrEvSteps(inf)
+        val availableBracket = hdrEvSteps(inf)
+        val activityManager = getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager
+        // Three well-spaced exposures keep the fallback usable on small heaps; five are retained
+        // on devices with a larger app memory class. The zero-EV reference is always included.
+        val bracket = if (activityManager.memoryClass < 384 && availableBracket.size >= 5) {
+            intArrayOf(availableBracket.first(), availableBracket[availableBracket.size / 2], availableBracket.last())
+        } else availableBracket
         showHdrProgress(0, bracket.size)
+        Log.i("TitanHdrPerf", "jpegBracketFrames=${bracket.size} memoryClass=${activityManager.memoryClass}MB " +
+            "ev=${bracket.joinToString()}")
         engine.captureHdr(bracket, referenceIndex = bracket.indexOf(0).coerceAtLeast(0))
     }
 
-    /** RAW burst HDR needs RAW, manual exposure, a RAW size the native merge can hold, and spare memory. */
-    private fun rawHdrCapable(inf: CamInfo): Boolean {
-        if (!HdrRawNative.available || !inf.rawSupported || !inf.manualSensor) return false
-        if (inf.isoRange == null || inf.exposureRangeNs == null) return false
-        if (inf.rawSizes.none { it.area <= HdrRawPipeline.MAX_RAW_PIXELS }) return false
+    /**
+     * Return a safe RAW frame count, or null to use the selected-size JPEG bracket.
+     * The native RAW pipeline memory-maps source files and keeps proxy pyramids, a float mosaic and an
+     * output bitmap. A 3-frame burst is the economy profile; 5 frames are reserved for devices with
+     * materially higher memory headroom. The estimate is deliberately conservative, but no longer
+     * rejects a 12 MP RAW burst using the old 30-bytes-per-pixel plus a fixed 200 MB gate.
+     */
+    private fun rawHdrFrameCount(inf: CamInfo): Int? {
+        if (!HdrRawNative.available || !inf.rawSupported || !inf.manualSensor) return null
+        if (inf.isoRange == null || inf.exposureRangeNs == null) return null
+        val rawSize = Selection.rawSizeForPhoto(inf.rawSizes, settings.photo, HdrRawPipeline.MAX_RAW_PIXELS)
+            ?: return null
+        val manager = getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager
         val mem = android.app.ActivityManager.MemoryInfo()
-        (getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager).getMemoryInfo(mem)
-        // Frames (2 B/px each), the merged mosaic, pyramids and the output bitmap need roughly 30 B/px.
-        val needed = inf.rawSizes.filter { it.area <= HdrRawPipeline.MAX_RAW_PIXELS }.maxOf { it.area } * 30L
-        return !mem.lowMemory && mem.availMem > needed + 200L * 1024L * 1024L
+        manager.getMemoryInfo(mem)
+        if (mem.lowMemory) return null
+        val area = rawSize.area
+        val mib = 1024L * 1024L
+        val fiveFrameNeed = area * 23L + 224L * mib
+        val threeFrameNeed = area * 18L + 144L * mib
+        val memoryClass = manager.memoryClass
+        return when {
+            memoryClass >= 384 && mem.availMem >= fiveFrameNeed -> 5
+            memoryClass >= 192 && mem.availMem >= threeFrameNeed -> 3
+            else -> null
+        }
     }
 
     /**
@@ -1328,6 +1364,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         astroBanner.text = "✦ ASTRO MODE · tap shutter to capture RAW frames"
         astroBanner.visibility = View.VISIBLE
         modeMore.text = "ASTRO"
+        updateModeUi()
         toast("Astro mode ready · up to 15 RAW frames will stack automatically")
     }
 
@@ -1338,7 +1375,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
         astroActive = false
         astroBanner.visibility = View.GONE
-        modeMore.text = "MORE"
+        modeMore.text = "PORTRAIT"
+        updateModeUi()
         toast("Astro mode closed")
     }
 
@@ -1761,6 +1799,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         if (recording) return
         val inf = info ?: return
         val panel = LinearLayout(this).apply {
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(18), dp(18), dp(18))
             background = GradientDrawable().apply {
@@ -1848,7 +1887,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val inf = info ?: return
         ratio169 = !ratio169
         prefs.ratio169 = ratio169
-        photoOptions = Selection.photoOptions(inf.photoSizes, ratio169)
+        photoOptions = Selection.photoOptions(inf.photoSizes, ratio169, inf.sensorPixelArraySize)
         if (photoOptions.isEmpty()) return
         photoIndex = 0
         settings = settings.copy(photo = photoOptions[0])
@@ -1880,6 +1919,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val dialog = Dialog(this)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val panel = LinearLayout(this).apply {
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(10), dp(16), dp(16))
             background = GradientDrawable().apply {
@@ -2049,10 +2089,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val dialog = Dialog(this)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val panel = LinearLayout(this).apply {
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(10), dp(16), dp(20))
             background = GradientDrawable().apply {
-                setColor(Color.argb(238, 28, 28, 30))
+                setColor(Color.argb(210, 28, 28, 30))
                 cornerRadii = floatArrayOf(dp(28).toFloat(), dp(28).toFloat(), dp(28).toFloat(), dp(28).toFloat(), 0f, 0f, 0f, 0f)
             }
         }
@@ -2081,8 +2122,6 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 false, !isVideo, "Aspect applies to photos", false) { toggleRatio() }
             list += Tool("HDR", if (prefs.hdr) "On" else "Off", 0, "HDR", prefs.hdr,
                 !isVideo && hdrSupported(inf), if (isVideo) "HDR is a photo feature" else "HDR is not supported by this camera's exposure range", false) { toggleHdr() }
-            list += Tool("Filters", settings.filter.label, R.drawable.ic_filter, null,
-                settings.filter != CinematicFilter.ORIGINAL, true, "", true) { showFilterDialog() }
             list += Tool("Grid", if (prefs.grid) "On" else "Off", R.drawable.ic_grid, null, prefs.grid, true, "", false) { toggleGrid() }
             list += Tool("Smart Focus", if (prefs.smartFocus) "On" else "Off", 0, "ƒ", prefs.smartFocus,
                 settings.mode != Mode.PRO, "Exit Pro mode to use Smart Focus", false) { toggleSmartFocus() }
@@ -2090,6 +2129,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             if (inf.eisAvailable) list += Tool("EIS", if (settings.eis) "On" else "Off", 0, "EIS", settings.eis, true, "", false) { toggleEis() }
             list += Tool("Pro", if (settings.mode == Mode.PRO) "On" else "", R.drawable.ic_pro, null, settings.mode == Mode.PRO,
                 proAvailable(inf), "Pro mode is not available on this camera", true) { enterPro() }
+            list += Tool(if (astroActive) "Exit Astro" else "Astro", "", R.drawable.ic_astro,
+                null, astroActive, true, "", true) { if (astroActive) exitAstroMode() else enterAstroMode() }
+            list += Tool("Settings", "", R.drawable.ic_settings, null, false, true, "", true) {
+                startActivity(Intent(this, SettingsActivity::class.java))
+            }
             return list
         }
 
@@ -2202,6 +2246,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val inf = info ?: return
         val dialog = AlertDialog.Builder(this).create()
         val panel = LinearLayout(this).apply {
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(12), dp(18), dp(16))
             background = GradientDrawable().apply {
@@ -2331,7 +2376,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         if (astroActive) {
             astroActive = false
             astroBanner.visibility = View.GONE
-            modeMore.text = "MORE"
+            modeMore.text = "PORTRAIT"
         }
         val other = if (preferBack) CameraCapabilities.pickFront(cameras) else CameraCapabilities.pickBack(cameras)
         if (other == null) return
@@ -2656,9 +2701,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     /** Still-photo portrait separation uses the person/hair matte; it does not modify video or camera AF. */
     private fun togglePortraitMode() {
+        if (settings.mode == Mode.VIDEO || recording || astroActive) return
         prefs.portraitMode = !prefs.portraitMode
         engine.photoPortrait = prefs.portraitMode
         toast(if (prefs.portraitMode) "Portrait separation enabled for photos" else "Portrait separation disabled")
+        updateModeUi()
     }
 
     private fun toggleGrid() {
@@ -2842,6 +2889,5 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 }
 
 private const val PREVIEW_TAG = "TitanPreview"
-private const val RAW_HDR_FRAMES = 5
 private const val ASTRO_FRAME_COUNT = 15
 private const val PREVIEW_FRAME_TIMEOUT_MS = 4_500L

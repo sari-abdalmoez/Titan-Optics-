@@ -8,12 +8,52 @@
 #include <new>
 #include <string>
 #include <vector>
+#include <utility>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include "hdr_merge.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "TitanHdrNative", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "TitanHdrNative", __VA_ARGS__)
 
 namespace {
+struct ReadOnlyMap {
+  int fd = -1;
+  void* address = MAP_FAILED;
+  size_t bytes = 0;
+  ReadOnlyMap() = default;
+  ReadOnlyMap(const ReadOnlyMap&) = delete;
+  ReadOnlyMap& operator=(const ReadOnlyMap&) = delete;
+  ReadOnlyMap(ReadOnlyMap&& other) noexcept : fd(other.fd), address(other.address), bytes(other.bytes) {
+    other.fd = -1; other.address = MAP_FAILED; other.bytes = 0;
+  }
+  ReadOnlyMap& operator=(ReadOnlyMap&& other) noexcept {
+    if (this != &other) {
+      release(); fd = other.fd; address = other.address; bytes = other.bytes;
+      other.fd = -1; other.address = MAP_FAILED; other.bytes = 0;
+    }
+    return *this;
+  }
+  ~ReadOnlyMap() { release(); }
+  void release() {
+    if (address != MAP_FAILED && address != nullptr) munmap(address, bytes);
+    if (fd >= 0) close(fd);
+    fd = -1; address = MAP_FAILED; bytes = 0;
+  }
+  bool openExact(const char* path, size_t expectedBytes) {
+    fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 0 || (size_t)st.st_size != expectedBytes) return false;
+    bytes = expectedBytes;
+    address = mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    return address != MAP_FAILED && address != nullptr;
+  }
+  const uint16_t* samples() const { return static_cast<const uint16_t*>(address); }
+};
+
 bool readFloats(JNIEnv* env, jfloatArray a, float* dst, int n) {
   if (!a || env->GetArrayLength(a) < n) return false;
   env->GetFloatArrayRegion(a, 0, n, dst);
@@ -45,22 +85,29 @@ Java_com_titan_optics_hdr_HdrRawNative_nativeMerge(JNIEnv* env, jclass, jobjectA
       LOGE("bitmap mismatch: %ux%u stride=%u format=%d expected %dx%d", info.width, info.height, info.stride, info.format, w & ~1, h & ~1);
       return result();
     }
-    std::vector<std::vector<uint16_t>> data;
-    data.reserve(n);
+    // RAW frames are stored as tightly packed uint16 files. Memory-map them read-only instead of
+    // copying every full frame into a second native vector. This materially lowers peak RAM for
+    // multi-frame 12 MP bursts on mid-range phones and lets the OS reclaim cold pages.
+    const size_t expectedBytes = (size_t)w * (size_t)h * sizeof(uint16_t);
+    std::vector<ReadOnlyMap> maps;
+    maps.reserve((size_t)n);
+    std::vector<const uint16_t*> ptrs;
+    ptrs.reserve((size_t)n);
     for (jsize i = 0; i < n; ++i) {
       jstring js = (jstring)env->GetObjectArrayElement(paths, i);
+      if (!js) { out[0] = 3; return result(); }
       const char* path = env->GetStringUTFChars(js, nullptr);
-      FILE* f = path ? std::fopen(path, "rb") : nullptr;
+      ReadOnlyMap map;
+      const bool opened = path && map.openExact(path, expectedBytes);
       if (path) env->ReleaseStringUTFChars(js, path);
       env->DeleteLocalRef(js);
-      if (!f) { LOGE("cannot open frame %d", (int)i); out[0] = 3; return result(); }
-      data.emplace_back((size_t)w * h);
-      const size_t got = std::fread(data.back().data(), sizeof(uint16_t), (size_t)w * h, f);
-      std::fclose(f);
-      if (got != (size_t)w * h) { LOGE("frame %d truncated (%zu of %d samples)", (int)i, got, w * h); out[0] = 4; return result(); }
+      if (!opened) {
+        LOGE("cannot map RAW frame %d or file size does not match expected %zu bytes", (int)i, expectedBytes);
+        out[0] = 4; return result();
+      }
+      ptrs.push_back(map.samples());
+      maps.emplace_back(std::move(map));
     }
-    std::vector<const uint16_t*> ptrs;
-    for (auto& d : data) ptrs.push_back(d.data());
     void* pixels = nullptr;
     if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || !pixels) return result();
     titanhdr::Report rep;

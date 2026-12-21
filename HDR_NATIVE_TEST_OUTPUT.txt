@@ -1,0 +1,11 @@
+frame 0 expected (-8,-6) estimated (8,6)
+frame 1 expected (-4,-8) estimated (4,8)
+frame 2 expected (-14,-2) estimated (14,2)
+frame 3 expected (0,0) estimated (0,0)
+frame 4 expected (-10,-14) estimated (10,14)
+frame 5 expected (-6,-4) estimated (6,4)
+noise MSE ref=1.026e-03 merged=1.759e-04 improvement=7.66 dB align=2ms merge=9ms
+moving box region MSE merged=8.197e-05 reference=2.206e-04 rejected=1.7%
+render 5ms dark-region mean=66.8 bright-region mean=199.6
+multi-exposure RAW bracket MSE=4.558e-04 rejected=22.4%
+HDR TESTS PASSED

@@ -101,7 +101,7 @@ class ShutterView @JvmOverloads constructor(
     attrs: AttributeSet? = null
 ) : View(context, attrs) {
 
-    enum class State { PHOTO, VIDEO_IDLE, RECORDING }
+    enum class State { PHOTO, VIDEO_IDLE, RECORDING, ASTRO }
 
     var state: State = State.PHOTO
         set(value) {
@@ -137,6 +137,16 @@ class ShutterView @JvmOverloads constructor(
                 fill.color = Ui.RED
                 val s = outer * 0.46f
                 canvas.drawRoundRect(cx - s, cy - s, cx + s, cy + s, s * 0.22f, s * 0.22f, fill)
+            }
+            State.ASTRO -> {
+                fill.color = Color.WHITE
+                canvas.drawCircle(cx, cy, outer * 0.84f, fill)
+                val star = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(30, 30, 34); strokeWidth = 3f * density; strokeCap = Paint.Cap.ROUND }
+                val r = outer * 0.36f
+                canvas.drawLine(cx, cy-r, cx, cy+r, star)
+                canvas.drawLine(cx-r, cy, cx+r, cy, star)
+                canvas.drawLine(cx-r*0.7f, cy-r*0.7f, cx+r*0.7f, cy+r*0.7f, star)
+                canvas.drawLine(cx+r*0.7f, cy-r*0.7f, cx-r*0.7f, cy+r*0.7f, star)
             }
         }
     }
