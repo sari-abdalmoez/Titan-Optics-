@@ -96,6 +96,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private lateinit var resBtn: TextView
     private lateinit var focusModeBtn: TextView
     private lateinit var settingsBtn: ImageButton
+    private lateinit var hdrBtn: TextView
     private lateinit var filterBtn: ImageButton
     private lateinit var zoomPill: LinearLayout
     private lateinit var thumb: ImageView
@@ -256,6 +257,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         resBtn = findViewById(R.id.res_btn)
         focusModeBtn = findViewById(R.id.focus_mode_btn)
         settingsBtn = findViewById(R.id.settings_btn)
+        hdrBtn = findViewById(R.id.hdr_btn)
+        hdrBtn.setOnClickListener { toggleHdr() }
         filterBtn = findViewById(R.id.filter_btn)
         // Creative filters are removed from the camera UI; keep the native ISP colour pipeline.
         filterBtn.visibility = View.GONE
@@ -581,8 +584,14 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             showStatus("No camera found on this device")
             return
         }
-        var photoList = Selection.photoOptions(cam.photoSizes, ratio169, cam.sensorPixelArraySize)
-        if (ratio169 && photoList.none { Selection.isRatio(it, Selection.photoRatio(true)) }) {
+        // The saved aspect-ratio choice belongs to the rear camera; the front camera follows its largest output.
+        ratio169 = prefs.ratio169
+        var photoList = if (cam.isFront) Selection.frontPhotoOptions(cam.photoSizes)
+            else Selection.photoOptions(cam.photoSizes, ratio169, cam.sensorPixelArraySize)
+        if (cam.isFront) {
+            ratio169 = photoList.firstOrNull()?.let { Selection.isRatio(it, Selection.photoRatio(true)) } == true
+        }
+        if (!cam.isFront && ratio169 && photoList.none { Selection.isRatio(it, Selection.photoRatio(true)) }) {
             // This camera has no 16:9 output in the 12-50 MP range; start in 4:3 instead of mixing ratios.
             ratio169 = false
             prefs.ratio169 = false
@@ -993,10 +1002,15 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         modeMore.setTypeface(null, if (astroActive || portraitSelected) Typeface.BOLD else Typeface.NORMAL)
         modeMore.background = modeSelectionBackground(astroActive || portraitSelected)
         modeVideo.visibility = if (videoAvailable()) View.VISIBLE else View.GONE
-        timerBtn.visibility = if (isPhoto) View.VISIBLE else View.GONE
+        // Timer and aspect live in the tools sheet; they only show in the bar while they are not at their default.
+        timerBtn.visibility = if (isPhoto && timerIndex != 0) View.VISIBLE else View.GONE
         zoomPill.visibility = if (settings.mode == Mode.PRO) View.GONE else View.VISIBLE
         proChip.visibility = if (settings.mode == Mode.PHOTO && info?.let { proAvailable(it) } == true) View.VISIBLE else View.GONE
-        ratioBtn.visibility = if (isPhoto) View.VISIBLE else View.GONE
+        ratioBtn.visibility = if (isPhoto && ratio169 && info?.isFront != true) View.VISIBLE else View.GONE
+        val hdrUsable = isPhoto && info?.let { hdrSupported(it) } == true
+        hdrBtn.visibility = if (hdrUsable) View.VISIBLE else View.INVISIBLE
+        hdrBtn.setTextColor(if (prefs.hdr) Ui.YELLOW else Color.WHITE)
+        hdrBtn.text = if (prefs.hdr) "HDR+" else "HDR"
         shutter.state = when {
             astroActive -> ShutterView.State.ASTRO
             isPhoto -> ShutterView.State.PHOTO
@@ -1032,6 +1046,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         timerBtn.setTextColor(timerColor)
         timerBtn.compoundDrawableTintList = android.content.res.ColorStateList.valueOf(timerColor)
         ratioBtn.text = if (ratio169) "16:9" else "4:3"
+        // The front camera always shoots at its maximum size, so no resolution control is shown for photos.
+        resBtn.visibility = if (settings.mode != Mode.VIDEO && info?.isFront == true) View.INVISIBLE else View.VISIBLE
         resBtn.text = if (settings.mode != Mode.VIDEO) {
             Selection.megapixelText(settings.photo).replace(" ", "")
         } else {
@@ -1042,9 +1058,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val fOn = prefs.smartFocus
         focusModeBtn.text = if (fOn) "ƒ•" else "ƒ"
         focusModeBtn.setTextColor(if (fOn) Color.BLACK else Ui.WHITE)
-        focusModeBtn.background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(if (fOn) Ui.YELLOW else Color.argb(179, 28, 28, 30))
+        if (fOn) {
+            focusModeBtn.background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Ui.YELLOW) }
+        } else {
+            focusModeBtn.setBackgroundResource(R.drawable.bg_round_btn)
         }
         focusModeBtn.alpha = if (recording) 0.45f else 1f
         focusModeBtn.isEnabled = !recording
@@ -1930,6 +1947,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     private fun toggleRatio() {
+        if (info?.isFront == true) { toast("The front camera always shoots at its maximum resolution"); return }
         if (recording || settings.mode == Mode.VIDEO) return
         val inf = info ?: return
         val wantWide = !ratio169
@@ -1952,6 +1970,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     }
 
     private fun cycleResolution() {
+        if (info?.isFront == true && settings.mode != Mode.VIDEO) return
         if (recording) return
         if (settings.mode == Mode.VIDEO) {
             showVideoSelector()
@@ -2153,7 +2172,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 evBox.visibility = if (evBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
             }
             list += Tool("Aspect", if (ratio169) "16:9" else "4:3", R.drawable.ic_aspect, null,
-                false, !isVideo, "Aspect applies to photos", false) { toggleRatio() }
+                false, !isVideo && !inf.isFront, if (inf.isFront) "The front camera always shoots at its maximum resolution" else "Aspect applies to photos", false) { toggleRatio() }
             list += Tool("HDR", if (prefs.hdr) "On" else "Off", 0, "HDR", prefs.hdr,
                 !isVideo && hdrSupported(inf), if (isVideo) "HDR is a photo feature" else "HDR is not supported by this camera's exposure range", false) { toggleHdr() }
             list += Tool("Auto HDR", if (prefs.autoHdr) "On" else "Off", 0, "A", prefs.autoHdr,

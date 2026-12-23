@@ -78,6 +78,77 @@ object HdrRawFrameWriter {
         }
     }
 
+    private class ColorSolution(val wb: FloatArray, val ccm: FloatArray, val source: String)
+
+    /** ColorSpaceTransform.getElement takes (column, row); this returns the matrix row-major. */
+    private fun readMatrix(t: android.hardware.camera2.params.ColorSpaceTransform): FloatArray {
+        val m = FloatArray(9)
+        for (row in 0 until 3) for (col in 0 until 3) m[row * 3 + col] = t.getElement(col, row).toFloat()
+        return m
+    }
+
+    /**
+     * A usable camera-to-sRGB matrix keeps white white: each row sums to about 1 and the diagonal is positive.
+     * (A transposed matrix fails this check, which is how the purple cast was recognisable in the data.)
+     */
+    private fun isWhitePreserving(m: FloatArray): Boolean {
+        if (m.any { !it.isFinite() }) return false
+        for (r in 0 until 3) {
+            val sum = m[r * 3] + m[r * 3 + 1] + m[r * 3 + 2]
+            if (sum !in 0.8f..1.2f || m[r * 3 + r] <= 0f) return false
+        }
+        val det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6])
+        return det.isFinite() && det > 1e-3f
+    }
+
+    /**
+     * Colour calibration, in order of preference:
+     *  A) DNG model: gains = 1/AsShotNeutral (green = 1), matrix = XYZ(D50)->sRGB * ForwardMatrix.
+     *  B) The HAL's own pair for this capture: COLOR_CORRECTION_GAINS with COLOR_CORRECTION_TRANSFORM. The two are
+     *     only valid together (the transform is defined for gain-corrected values), so they are never mixed with A.
+     * A candidate is accepted only if its matrix preserves white; otherwise the caller falls back to JPEG HDR
+     * instead of producing a coloured image.
+     */
+    private fun resolveColor(chars: CameraCharacteristics, result: TotalCaptureResult): ColorSolution? {
+        val neutral = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
+        val fm1 = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)
+        val fm2 = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2)
+        if (neutral != null && neutral.size >= 3 && (fm1 != null || fm2 != null)) {
+            val r = neutral[0].toFloat(); val g = neutral[1].toFloat(); val b = neutral[2].toFloat()
+            if (r.isFinite() && g.isFinite() && b.isFinite() && r > 0f && g > 0f && b > 0f) {
+                val wb = floatArrayOf(g / r, 1f, g / b)
+                val daylight = setOf(1, 20, 21, 22, 23)  // DAYLIGHT, D55, D65, D75, D50
+                val ill1 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1)?.toInt()
+                val fm = if (fm2 != null && ill1 != null && ill1 !in daylight) fm2 else (fm1 ?: fm2)!!
+                val f = readMatrix(fm)
+                val ccm = FloatArray(9)
+                for (row in 0 until 3) for (col in 0 until 3) {
+                    var acc = 0f
+                    for (k in 0 until 3) acc += XYZ_D50_TO_SRGB[row * 3 + k] * f[k * 3 + col]
+                    ccm[row * 3 + col] = acc
+                }
+                if (wb.all { it.isFinite() && it in 0.1f..10f } && isWhitePreserving(ccm)) {
+                    return ColorSolution(wb, ccm, "DNG neutral+ForwardMatrix")
+                }
+                android.util.Log.w("TitanHdrRaw", "DNG colour candidate rejected wb=${wb.toList()} ccm=${ccm.toList()}")
+            }
+        }
+        val gains = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
+        val transform = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+        if (gains != null && transform != null) {
+            val green = (gains.greenEven + gains.greenOdd) * 0.5f
+            if (green.isFinite() && green > 0f) {
+                val wb = floatArrayOf(gains.red / green, 1f, gains.blue / green)
+                val ccm = readMatrix(transform)
+                if (wb.all { it.isFinite() && it in 0.1f..10f } && isWhitePreserving(ccm)) {
+                    return ColorSolution(wb, ccm, "HAL gains+transform")
+                }
+                android.util.Log.w("TitanHdrRaw", "HAL colour candidate rejected wb=${wb.toList()} ccm=${ccm.toList()}")
+            }
+        }
+        return null
+    }
+
     fun buildMeta(chars: CameraCharacteristics, result: TotalCaptureResult, width: Int, height: Int): Meta? {
         val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: return null
         if (cfa !in 0..3) return null
@@ -99,52 +170,9 @@ object HdrRawFrameWriter {
             if (!black[i].isFinite() || black[i] < 0f || black[i] >= white) return null
         }
 
-        // AsShotNeutral is the sensor RGB of a neutral target. Its reciprocal, normalised to green,
-        // gives the channel gains applied before the colour transform.
-        val wb = floatArrayOf(1f, 1f, 1f)
-        val neutral = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
-        if (neutral != null && neutral.size >= 3) {
-            val r = neutral[0].toFloat(); val g = neutral[1].toFloat(); val b = neutral[2].toFloat()
-            if (!r.isFinite() || !g.isFinite() || !b.isFinite() || r <= 0f || g <= 0f || b <= 0f) return null
-            wb[0] = g / r
-            wb[2] = g / b
-        } else {
-            val gains = result.get(CaptureResult.COLOR_CORRECTION_GAINS) ?: return null
-            val green = (gains.greenEven + gains.greenOdd) * 0.5f
-            if (!green.isFinite() || green <= 0f) return null
-            wb[0] = gains.red / green
-            wb[2] = gains.blue / green
-        }
-        if (wb.any { !it.isFinite() || it !in 0.1f..10f }) return null
-
-        val ccm = FloatArray(9)
-        // Prefer the capture-result transform: unlike a fixed DNG ForwardMatrix1 it is the matrix
-        // the HAL selected for this capture/illuminant. Camera2 defines it as the transform applied
-        // after COLOR_CORRECTION_GAINS, so keeping both is intentional and not double-WB.
-        val captureTransform = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
-        if (captureTransform != null) {
-            for (row in 0 until 3) for (col in 0 until 3) {
-                ccm[row * 3 + col] = captureTransform.getElement(row, col).toFloat()
-            }
-        } else {
-            // DNG ForwardMatrix maps white-balanced camera RGB to XYZ D50. Convert XYZ D50 to sRGB.
-            // The fixed fallback is only used when the HAL did not return a capture transform.
-            val fm = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)
-                ?: chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2)
-                ?: return null
-            val f = FloatArray(9)
-            for (row in 0 until 3) for (col in 0 until 3) f[row * 3 + col] = fm.getElement(row, col).toFloat()
-            for (r in 0 until 3) for (c in 0 until 3) {
-                var acc = 0f
-                for (k in 0 until 3) acc += XYZ_D50_TO_SRGB[r * 3 + k] * f[k * 3 + c]
-                ccm[r * 3 + c] = acc
-            }
-        }
-        if (ccm.any { !it.isFinite() }) return null
-        val det = ccm[0] * (ccm[4] * ccm[8] - ccm[5] * ccm[7]) -
-            ccm[1] * (ccm[3] * ccm[8] - ccm[5] * ccm[6]) +
-            ccm[2] * (ccm[3] * ccm[7] - ccm[4] * ccm[6])
-        if (!det.isFinite() || kotlin.math.abs(det) < 1e-7f) return null
+        val color = resolveColor(chars, result) ?: return null
+        val wb = color.wb
+        val ccm = color.ccm
 
         // Camera2 SENSOR_NOISE_PROFILE is variance = S*x + O in normalised sensor units.
         // Keep a conservative fallback only for noise estimation; colour calibration never falls back
@@ -162,6 +190,8 @@ object HdrRawFrameWriter {
                 }
             }
         }
+        android.util.Log.i("TitanHdrRaw", "colour=${color.source} cfa=$cfa white=$white black=${black.toList()} " +
+            "wb=${wb.toList()} ccm=${ccm.toList()}")
         return Meta(width, height, cfa, black, white, wb, ccm, noiseS, noiseO, false)
     }
 }

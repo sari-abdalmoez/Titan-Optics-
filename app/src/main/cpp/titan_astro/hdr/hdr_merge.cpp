@@ -434,37 +434,98 @@ Status renderMosaic(const Mosaic& m, const Params& p, uint8_t* rgba, Report* rep
     return (1 - ay) * ((1 - ax) * g(i0, j0) + ax * g(i0 + 1, j0)) + ay * ((1 - ax) * g(i0, j0 + 1) + ax * g(i0 + 1, j0 + 1));
   };
 
+  // Black point from the darkest 0.5% of the smoothed cell luminance: lifts a haze or residual pedestal so shadows
+  // reach black, but never more than 1% linear (about 11% encoded) so real shadow detail is kept.
+  float blackLin = 0.f;
+  {
+    std::vector<float> sorted(base);
+    std::sort(sorted.begin(), sorted.end());
+    const float p05 = sorted[std::min(sorted.size() - 1, sorted.size() / 200)] * expo;
+    blackLin = std::min(0.010f, std::max(0.f, p05 * 0.6f));
+  }
+  constexpr int kMargin = 3;  // rows needed by the 5x5 chroma filter and the 3x3 sharpen
   const int strip = 64, nstrips = (H + strip - 1) / strip;
   const float sh = std::min(std::max(p.sharpen, 0.f), 1.f) * 0.8f;
   parallelFor(nstrips, std::max(1, p.threads), [&](int sIdx) {
     const int y0 = sIdx * strip, y1 = std::min(H, y0 + strip);
-    const int r0 = std::max(0, y0 - 1), r1 = std::min(H, y1 + 1);
+    const int r0 = std::max(0, y0 - kMargin), r1 = std::min(H, y1 + kMargin);
     const int rows = r1 - r0;
     static thread_local std::vector<float> buf;
+    static thread_local std::vector<float> dn;
     buf.resize((size_t)rows * W * 3);
+    dn.resize((size_t)rows * W * 3);
     for (int y = r0; y < r1; ++y)
       for (int x = 0; x < W; ++x) {
         float c[3]; demosaicPixel(s, x, y, c);
-        float cam[3] = {std::max(c[0], 0.f) * p.wb[0], std::max(c[1], 0.f) * p.wb[1], std::max(c[2], 0.f) * p.wb[2]};
+        // Signed arithmetic until after the colour matrix: clamping negative noise before white balance turns the
+        // zero-mean noise of the amplified red and blue channels into a positive bias, i.e. a purple cast in shadows.
+        const float cam[3] = {c[0] * p.wb[0], c[1] * p.wb[1], c[2] * p.wb[2]};
         float lin[3];
-        for (int k = 0; k < 3; ++k) lin[k] = std::max(0.f, p.ccm[k * 3] * cam[0] + p.ccm[k * 3 + 1] * cam[1] + p.ccm[k * 3 + 2] * cam[2]);
+        for (int k = 0; k < 3; ++k) lin[k] = p.ccm[k * 3] * cam[0] + p.ccm[k * 3 + 1] * cam[1] + p.ccm[k * 3 + 2] * cam[2];
+        // Highlights: a clipped green channel makes bright areas magenta. Where any raw channel is near full scale,
+        // blend towards the brightest channel (a neutral highlight) instead of trusting the colour.
+        const float rawMax = std::max(c[0], std::max(c[1], c[2]));
+        if (rawMax > 0.90f) {
+          const float t = std::min(1.f, (rawMax - 0.90f) / 0.08f);
+          const float top = std::max(lin[0], std::max(lin[1], lin[2]));
+          for (int k = 0; k < 3; ++k) lin[k] += t * (top - lin[k]);
+        }
         const float g = expo * gainAt(x, y);
         float* o = &buf[((size_t)(y - r0) * W + x) * 3];
         for (int k = 0; k < 3; ++k) {
-          float v = oetf(lin[k] * g);
-          // Gentle S-curve in the display domain: more mid contrast, black and white untouched.
+          const float adj = std::max(0.f, (lin[k] - blackLin) / (1.f - blackLin));
+          const float v = oetf(adj * g);
+          // S-curve in the display domain: more mid contrast, black and white untouched.
           const float sm = v * v * (3.f - 2.f * v);
-          o[k] = v + 0.25f * (sm - v);
+          o[k] = v + 0.32f * (sm - v);
         }
+      }
+    // Edge-aware chroma denoise (5x5, weights from luma difference): removes coloured speckle without smearing
+    // colour across edges. Stronger in shadows where chroma noise is worst. Luma and chroma planes are computed
+    // once per strip so the 25-tap loop only reads arrays.
+    static thread_local std::vector<float> lumaP, cbP, crP;
+    lumaP.resize((size_t)rows * W); cbP.resize((size_t)rows * W); crP.resize((size_t)rows * W);
+    for (int y = r0; y < r1; ++y)
+      for (int x = 0; x < W; ++x) {
+        const float* q = &buf[((size_t)(y - r0) * W + x) * 3];
+        const size_t i = (size_t)(y - r0) * W + x;
+        lumaP[i] = 0.2126f * q[0] + 0.7152f * q[1] + 0.0722f * q[2];
+        cbP[i] = q[2] - lumaP[i];
+        crP[i] = q[0] - lumaP[i];
       }
     for (int y = y0; y < y1; ++y)
       for (int x = 0; x < W; ++x) {
-        const float* c = &buf[((size_t)(y - r0) * W + x) * 3];
+        const size_t ic = (size_t)(y - r0) * W + x;
+        const float y0l = lumaP[ic];
+        float sumCb = 0.f, sumCr = 0.f, sumW = 0.f;
+        for (int dy = -2; dy <= 2; ++dy) {
+          const int yy = std::min(std::max(y + dy, r0), r1 - 1);
+          const float* ly = &lumaP[(size_t)(yy - r0) * W];
+          const float* cby = &cbP[(size_t)(yy - r0) * W];
+          const float* cry = &crP[(size_t)(yy - r0) * W];
+          for (int dx = -2; dx <= 2; ++dx) {
+            const int xx = std::min(std::max(x + dx, 0), W - 1);
+            const float dY = ly[xx] - y0l;
+            const float w = 1.f / (1.f + dY * dY * 140.f);  // Cauchy weight, about 0.06 luma tolerance
+            sumCb += w * cby[xx]; sumCr += w * cry[xx]; sumW += w;
+          }
+        }
+        const float strength = std::min(1.f, std::max(0.35f, 1.15f - 1.2f * y0l));
+        const float cb = cbP[ic] + strength * (sumCb / sumW - cbP[ic]);
+        const float cr = crP[ic] + strength * (sumCr / sumW - crP[ic]);
+        float* o = &dn[ic * 3];
+        o[0] = y0l + cr;
+        o[2] = y0l + cb;
+        o[1] = (y0l - 0.2126f * o[0] - 0.0722f * o[2]) / 0.7152f;
+      }
+    for (int y = y0; y < y1; ++y)
+      for (int x = 0; x < W; ++x) {
+        const float* c = &dn[((size_t)(y - r0) * W + x) * 3];
         float out[3] = {c[0], c[1], c[2]};
         if (sh > 0.f) {
           auto lumaAt = [&](int xx, int yy) {
-            xx = std::min(std::max(xx, 0), W - 1); yy = std::min(std::max(yy, r0), r1 - 1);
-            const float* q = &buf[((size_t)(yy - r0) * W + xx) * 3];
+            xx = std::min(std::max(xx, 0), W - 1); yy = std::min(std::max(yy, y0), y1 - 1);
+            const float* q = &dn[((size_t)(yy - r0) * W + xx) * 3];
             return 0.2126f * q[0] + 0.7152f * q[1] + 0.0722f * q[2];
           };
           const float centre = lumaAt(x, y);

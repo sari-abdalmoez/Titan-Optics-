@@ -112,6 +112,58 @@ static void testPhysicalBracket() {
 }
 
 
+// Colour regression tests for the render stage (RGGB mosaic, realistic white balance and colour matrix).
+static void testColourRender() {
+  const int CW = 256, CH = 192;
+  Params p; p.w = CW; p.h = CH; p.white = 1023; p.threads = 1; p.sharpen = 0.f; p.shadowLift = 0.f;
+  // Sensor sees neutral grey as (R,G,B) = (0.45, 1.0, 0.62) of green; WB gains are the reciprocal.
+  p.wb[0] = 1.f / 0.45f; p.wb[1] = 1.f; p.wb[2] = 1.f / 0.62f;
+  const float T[9] = {1.85f, -0.60f, -0.25f, -0.35f, 1.70f, -0.35f, 0.05f, -0.85f, 1.80f};  // rows sum to 1
+  for (int i = 0; i < 9; ++i) p.ccm[i] = T[i];
+  auto grey = [&](float level, float noiseStd, unsigned seed) {
+    Mosaic m; m.w = CW; m.h = CH; m.d.resize((size_t)CW * CH);
+    std::mt19937 g(seed); std::normal_distribution<float> n(0.f, 1.f);
+    for (int y = 0; y < CH; ++y) for (int x = 0; x < CW; ++x) {
+      int pos = ((y & 1) << 1) | (x & 1); float k = pos == 0 ? 0.45f : (pos == 3 ? 0.62f : 1.f);
+      m.d[(size_t)y * CW + x] = level * k + noiseStd * n(g); }
+    return m; };
+  std::vector<uint8_t> out((size_t)CW * CH * 4);
+  // 1) neutral stays neutral at several exposure levels, including a dark one with noise.
+  for (float level : {0.05f, 0.2f, 0.5f}) {
+    Mosaic m = grey(level, level < 0.1f ? 0.004f : 0.0f, 3);
+    CHECK(renderMosaic(m, p, out.data(), nullptr) == Status::Ok, "grey render failed");
+    double r = 0, g2 = 0, b = 0; long c = 0;
+    for (int y = 20; y < CH - 20; ++y) for (int x = 20; x < CW - 20; ++x) { const uint8_t* q = &out[((size_t)y * CW + x) * 4]; r += q[0]; g2 += q[1]; b += q[2]; ++c; }
+    r /= c; g2 /= c; b /= c;
+    std::printf("neutral level=%.2f -> mean RGB %.1f %.1f %.1f\n", level, r, g2, b);
+    CHECK(std::fabs(r - g2) < 4.0 && std::fabs(b - g2) < 4.0, "neutral grey is tinted at level %.2f: %.1f %.1f %.1f", level, r, g2, b);
+  }
+  // 2) the transposed matrix (the old bug) really does produce a strong magenta cast on the same data.
+  { Params q = p; for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) q.ccm[r * 3 + c] = T[c * 3 + r];
+    Mosaic m = grey(0.3f, 0.f, 4); renderMosaic(m, q, out.data(), nullptr);
+    const uint8_t* mid = &out[((size_t)(CH / 2) * CW + CW / 2) * 4];
+    std::printf("transposed matrix -> %d %d %d\n", mid[0], mid[1], mid[2]);
+    CHECK(mid[0] > mid[1] + 40 && mid[2] > mid[1] + 25, "expected the transposed matrix to look magenta"); }
+  // 3) chroma noise is reduced without touching a luminance edge.
+  { Mosaic m = grey(0.12f, 0.01f, 5);
+    for (int y = 0; y < CH; ++y) for (int x = CW / 2; x < CW; ++x) { int pos = ((y & 1) << 1) | (x & 1); float k = pos == 0 ? 0.45f : (pos == 3 ? 0.62f : 1.f); m.d[(size_t)y * CW + x] = 0.55f * k + 0.01f * ((x * 7 + y * 13) % 5 - 2) * 0.1f; }
+    Params q = p; q.shadowLift = 0.f; renderMosaic(m, q, out.data(), nullptr);
+    double s2 = 0; long c = 0; for (int y = 30; y < CH - 30; ++y) for (int x = 30; x < CW / 2 - 30; ++x) { const uint8_t* qq = &out[((size_t)y * CW + x) * 4]; double d = qq[0] - qq[1]; s2 += d * d; ++c; }
+    double chromaStd = std::sqrt(s2 / c);
+    const uint8_t* left = &out[((size_t)(CH / 2) * CW + CW / 2 - 6) * 4]; const uint8_t* right = &out[((size_t)(CH / 2) * CW + CW / 2 + 6) * 4];
+    std::printf("chroma residual std in noisy dark area = %.2f, edge %d -> %d\n", chromaStd, left[1], right[1]);
+    CHECK(chromaStd < 12.0, "chroma noise still high: %.2f", chromaStd);
+    CHECK(right[1] > left[1] + 60, "luminance edge was smeared: %d -> %d", left[1], right[1]); }
+  // 4) a bright patch whose green clipped must not turn magenta.
+  { Mosaic m = grey(0.4f, 0.f, 6);
+    for (int y = 60; y < 120; ++y) for (int x = 60; x < 120; ++x) { int pos = ((y & 1) << 1) | (x & 1); m.d[(size_t)y * CW + x] = pos == 0 ? 0.80f : (pos == 3 ? 0.97f : 1.0f); }
+    renderMosaic(m, p, out.data(), nullptr);
+    const uint8_t* q = &out[((size_t)90 * CW + 90) * 4];
+    std::printf("clipped-green highlight -> %d %d %d\n", q[0], q[1], q[2]);
+    CHECK(std::abs((int)q[0] - (int)q[1]) < 30 && std::abs((int)q[2] - (int)q[1]) < 30, "clipped highlight is tinted: %d %d %d", q[0], q[1], q[2]); }
+}
+
+
 int main() {
   Params p = baseParams();
   // 1) Alignment recovers known even shifts and the merge lowers noise versus the reference frame.
@@ -192,6 +244,7 @@ int main() {
   std::vector<const uint16_t*> one{ptr[0]}; Mosaic bad;
   CHECK(mergeToMosaic(one, p, bad, nullptr) == Status::InvalidArgument, "single frame must be rejected");
   testPhysicalBracket();
+  testColourRender();
   std::printf(failures ? "HDR TESTS FAILED (%d)\n" : "HDR TESTS PASSED\n", failures);
   return failures ? 1 : 0;
 }

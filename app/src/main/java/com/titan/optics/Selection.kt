@@ -35,6 +35,16 @@ object Selection {
      * output size reflects such a mode. The full-resolution choice is omitted when no distinct stream
      * exists; no synthetic sizes are ever created.
      */
+    /**
+     * Front camera: always the single largest output the camera advertises. There is no size menu for it, and no
+     * 12-50 MP window: the user asked for the highest resolution the phone can deliver. Sizes are never invented.
+     */
+    fun frontPhotoOptions(sizes: List<Dim>): List<Dim> {
+        val valid = sizes.filter { it.w > 0 && it.h > 0 }
+        val best = valid.maxByOrNull { it.area } ?: return emptyList()
+        return listOf(best)
+    }
+
     /** Photo modes below this are dropped when the camera offers anything larger (12 MP class, with a little slack). */
     const val MIN_PHOTO_PIXELS = 11_500_000L
     /** Largest photo mode offered; bigger sensor-native streams (e.g. 108 MP) are not listed. */

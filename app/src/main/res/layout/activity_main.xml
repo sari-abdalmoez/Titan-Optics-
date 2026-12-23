@@ -157,6 +157,11 @@
             android:textSize="15sp"
             android:textStyle="bold" />
 
+        <View
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
         <TextView
             android:id="@+id/timer_btn"
             android:layout_width="wrap_content"
@@ -188,6 +193,19 @@
             android:textSize="13sp"
             android:textStyle="bold" />
 
+        <TextView
+            android:id="@+id/hdr_btn"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:layout_marginEnd="8dp"
+            android:background="@drawable/bg_glass_circle"
+            android:contentDescription="HDR"
+            android:gravity="center"
+            android:text="HDR"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
         <ImageButton
             android:id="@+id/filter_btn"
             android:layout_width="40dp"
@@ -200,10 +218,10 @@
 
         <ImageButton
             android:id="@+id/settings_btn"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
-            android:layout_marginStart="6dp"
-            android:background="@drawable/bg_round_btn"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:layout_marginStart="0dp"
+            android:background="@drawable/bg_glass_circle"
             android:contentDescription="Camera settings"
             android:padding="9dp"
             android:scaleType="fitCenter"
@@ -239,6 +257,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="44dp"
                 android:layout_centerHorizontal="true"
+                android:background="@drawable/bg_chip"
                 android:gravity="center"
                 android:orientation="horizontal"
                 android:paddingStart="6dp"
@@ -395,7 +414,7 @@
                 android:contentDescription="Camera tools"
                 android:padding="14dp"
                 android:scaleType="fitCenter"
-                android:src="@drawable/ic_tools_six" />
+                android:src="@drawable/ic_tools" />
 
             <ImageButton
                 android:id="@+id/pause_btn"

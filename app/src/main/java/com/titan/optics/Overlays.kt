@@ -23,8 +23,8 @@ class GridOverlayView @JvmOverloads constructor(
 ) : View(context, attrs) {
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(102, 255, 255, 255)
-        strokeWidth = resources.displayMetrics.density
+        color = Color.argb(170, 245, 190, 40)
+        strokeWidth = resources.displayMetrics.density * 0.8f
     }
 
     override fun onDraw(canvas: Canvas) {
