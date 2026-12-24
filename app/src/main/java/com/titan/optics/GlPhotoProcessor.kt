@@ -38,20 +38,25 @@ import com.titan.optics.ai.NafNetGpuDenoiser
  */
 object GlPhotoProcessor {
     private const val TAG = "TitanGlPhoto"
-    private const val MAX_CPU_WORKERS = 4
-    // Reserve at least one logical CPU for camera, UI and OS work whenever the device has >1 core.
-    private val CPU_WORKERS = minOf(
-        MAX_CPU_WORKERS,
-        (Runtime.getRuntime().availableProcessors() - 1).coerceAtLeast(1)
-    )
-    private val CPU_POOL = Executors.newFixedThreadPool(CPU_WORKERS) { runnable ->
-        Thread(runnable, "titan-photo-cpu").apply { isDaemon = true }
+    @Volatile private var cpuPool: java.util.concurrent.ExecutorService? = null
+    @Volatile private var cpuPoolWorkers: Int = 0
+
+    /** The pool is created once from the cached device profile, never from a raw core-count guess. */
+    @Synchronized private fun cpuPool(workers: Int): java.util.concurrent.ExecutorService {
+        val safeWorkers = workers.coerceIn(1, 3)
+        if (cpuPool == null || cpuPoolWorkers != safeWorkers) {
+            cpuPool?.shutdown()
+            cpuPoolWorkers = safeWorkers
+            cpuPool = Executors.newFixedThreadPool(safeWorkers) { runnable ->
+                Thread(runnable, "titan-photo-cpu").apply { isDaemon = true; priority = Thread.NORM_PRIORITY - 1 }
+            }
+        }
+        return cpuPool!!
     }
     private const val ANALYSIS_EDGE = 1024
     private const val BASE_W = 64
     private const val BASE_H = 48
     private const val STRIP_ROWS = 128
-    private const val CORE_TILE = 768
     private const val TILE_OVERLAP = 24
     private const val MAX_PIXELS = 48_000_000L
 
@@ -74,6 +79,10 @@ object GlPhotoProcessor {
     private fun processOrThrow(context: Context, jpeg: ByteArray, level: Int, grade: GradeParams, cacheDir: File, faceAware: Boolean, sceneSegmentation: Boolean, nafNetEnabled: Boolean, portraitEnabled: Boolean): ByteArray? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
+        val profile = TitanDeviceProfile.get(context)
+        val activeWorkers = TitanDeviceProfile.activePhotoWorkers(context)
+        val allowHeavyAiNow = TitanDeviceProfile.allowHeavyAiNow(context)
+        var coreTile = profile.tileEdge
         val w = bounds.outWidth
         val h = bounds.outHeight
         if (w <= 0 || h <= 0 || w > 32768 || h > 32768) return null
@@ -89,8 +98,12 @@ object GlPhotoProcessor {
         val runtime = Runtime.getRuntime()
         val usedHeap = runtime.totalMemory() - runtime.freeMemory()
         val availableHeap = (runtime.maxMemory() - usedHeap).coerceAtLeast(0L)
+        // Runtime pressure can lower the cached profile's tile size for this capture without
+        // repeating hardware detection or changing the persisted device classification.
+        if (availableHeap < 180L * 1024L * 1024L) coreTile = minOf(coreTile, 384)
+        else if (availableHeap < 260L * 1024L * 1024L) coreTile = minOf(coreTile, 512)
         val outputBytes = pixels * 4L
-        val tileWorkingSet = (CORE_TILE + TILE_OVERLAP * 2L) * (CORE_TILE + TILE_OVERLAP * 2L) * 4L * 7L
+        val tileWorkingSet = (coreTile + TILE_OVERLAP * 2L) * (coreTile + TILE_OVERLAP * 2L) * 4L * 7L
         val estimatedPeak = outputBytes + tileWorkingSet + jpeg.size.toLong() * 2L + 24L * 1024L * 1024L
         if (estimatedPeak > (availableHeap * 0.72f).toLong()) {
             Log.i(TAG, "tiled photo enhancement skipped by heap budget: estimated=$estimatedPeak available=$availableHeap")
@@ -115,20 +128,26 @@ object GlPhotoProcessor {
             val analysisH = small.height
             val px = IntArray(analysisW * analysisH)
             small.getPixels(px, 0, analysisW, 0, 0, analysisW, analysisH)
-            val hist = parallelHistogram(px)
+            val hist = parallelHistogram(px, activeWorkers)
             val stats = SmartLightingAnalyzer.stats(hist)
             // Smart Lighting is forced OFF in Prefs, which left the whole photo pass without any tonal change
             // (only a mild denoise/detail). When enhancement is running, use a gentle statistics-driven tone
             // target; bright, well-exposed scenes get almost none because the target adapts to the histogram.
-            val effectiveLevel = if (level == SmartLighting.OFF) SmartLighting.MEDIUM else level
-            val tone = SmartLightingAnalyzer.target(stats, effectiveLevel)
-            Log.i(TAG, "tone level=$effectiveLevel p50=${stats.p50} target=$tone")
+            // Preserve the user's Smart Lighting OFF setting for ordinary scenes. A separate,
+            // restrained backlight recovery remains active only when the histogram proves a
+            // bright-window / deep-shadow distribution.
+            val selectedTone = SmartLightingAnalyzer.target(stats, level)
+            val backlightTone = SmartLightingAnalyzer.backlightTarget(stats)
+            val tone = SmartLightingAnalyzer.mergeBacklight(selectedTone, backlightTone)
+            Log.i(TAG, "profile=${profile.tier} workers=$activeWorkers toneLevel=$level " +
+                "p05=${stats.p05} p50=${stats.p50} p95=${stats.p95} clipped=${stats.clipped} " +
+                "shadows=${stats.shadows} backlight=${stats.backlit} target=$tone")
             base = Bitmap.createScaledBitmap(small, BASE_W, BASE_H, true)
 
             val orientation = ExifInterface(ByteArrayInputStream(jpeg))
                 .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
             aiHints = TitanAiSceneAnalyzer.analyze(
-                context, small, orientation, faceAware = faceAware, segmentPerson = sceneSegmentation
+                context, small, orientation, faceAware = faceAware, segmentPerson = sceneSegmentation && profile.tier != TitanDeviceProfile.Tier.LOW, enableHairModel = profile.tier != TitanDeviceProfile.Tier.LOW
             )
             val (hazeBlack, hazeContrast) = hazeParameters(stats)
             val tuning = sceneTuning(aiHints?.scene, stats).copy(dehaze = hazeBlack, localContrast = hazeContrast)
@@ -153,10 +172,10 @@ object GlPhotoProcessor {
             GlOffscreen().use { gl ->
                 var y = 0
                 while (y < h) {
-                    val coreH = minOf(CORE_TILE, h - y)
+                    val coreH = minOf(coreTile, h - y)
                     var x = 0
                     while (x < w) {
-                        val coreW = minOf(CORE_TILE, w - x)
+                        val coreW = minOf(coreTile, w - x)
                         val region = Rect(
                             maxOf(0, x - TILE_OVERLAP),
                             maxOf(0, y - TILE_OVERLAP),
@@ -168,7 +187,6 @@ object GlPhotoProcessor {
                         var tileFace: Bitmap? = null
                         var tileHair: Bitmap? = null
                         var tilePerson: Bitmap? = null
-                        var tileScene: Bitmap? = null
                         var restored: Bitmap? = null
                         try {
                             sourceTile = regionDecoder.decodeRegion(region, options) ?: error("JPEG tile decode failed at $x,$y")
@@ -176,15 +194,14 @@ object GlPhotoProcessor {
                             tileFace = cropProxy(aiHints?.faceMask, region, w, h)
                             tileHair = cropProxy(aiHints?.hairMask, region, w, h)
                             tilePerson = cropProxy(aiHints?.personMask, region, w, h)
-                            tileScene = cropProxy(aiHints?.sceneMask, region, w, h)
 
-                            val useNaf = nafNetEnabled && stats.p50 < 105
+                            val useNaf = nafNetEnabled && allowHeavyAiNow && stats.p50 < 105 && availableHeap > 160L * 1024L * 1024L
                             restored = if (useNaf) NafNetGpuDenoiser.restore(
                                 context, sourceTile, tileFace, tileHair
                             ) else null
                             val renderSource = restored ?: sourceTile
                             val baseTile = tileBase ?: error("Base proxy tile decode failed")
-                            val draw = gl.draw(renderSource, baseTile, tileFace, tileHair, tilePerson, tileScene, tone, grade, tuning, portraitEnabled)
+                            val draw = gl.draw(renderSource, baseTile, tileFace, tileHair, tilePerson, tone, grade, tuning, portraitEnabled)
 
                             // Only the core is copied. The 24px context border lets the spatial filter
                             // see real neighboring pixels and prevents seams between independently processed tiles.
@@ -199,12 +216,11 @@ object GlPhotoProcessor {
                             tileFace?.takeIf { !it.isRecycled }?.recycle()
                             tileHair?.takeIf { !it.isRecycled }?.recycle()
                             tilePerson?.takeIf { !it.isRecycled }?.recycle()
-                            tileScene?.takeIf { !it.isRecycled }?.recycle()
                             restored?.takeIf { !it.isRecycled }?.recycle()
                         }
-                        x += CORE_TILE
+                        x += coreTile
                     }
-                    y += CORE_TILE
+                    y += coreTile
                 }
             }
             Log.i(TAG, "tiled photo processing completed: ${w}x${h}, tiles=$tileCount")
@@ -219,7 +235,6 @@ object GlPhotoProcessor {
             aiHints?.faceMask?.takeIf { !it.isRecycled }?.recycle()
             aiHints?.hairMask?.takeIf { !it.isRecycled }?.recycle()
             aiHints?.personMask?.takeIf { !it.isRecycled }?.recycle()
-            aiHints?.sceneMask?.takeIf { !it.isRecycled }?.recycle()
             base?.takeIf { !it.isRecycled }?.recycle()
             output?.takeIf { !it.isRecycled }?.recycle()
             small.takeIf { !it.isRecycled }?.recycle()
@@ -305,15 +320,16 @@ object GlPhotoProcessor {
      * Parallel luminance histogram. Work is split into a small, bounded number of CPU tasks;
      * the full-resolution filtering itself runs in the GPU fragment pipeline.
      */
-    private fun parallelHistogram(pixels: IntArray): IntArray {
-        val workers = CPU_WORKERS
+    private fun parallelHistogram(pixels: IntArray, requestedWorkers: Int): IntArray {
+        val workers = requestedWorkers.coerceIn(1, 3)
         if (workers == 1 || pixels.size < 16_384) {
             return histogramRange(pixels, 0, pixels.size)
         }
+        val pool = cpuPool(workers)
         val futures = (0 until workers).map { worker ->
             val start = pixels.size * worker / workers
             val end = pixels.size * (worker + 1) / workers
-            CPU_POOL.submit(Callable { histogramRange(pixels, start, end) })
+            pool.submit(Callable { histogramRange(pixels, start, end) })
         }
         val total = IntArray(256)
         try {
@@ -365,7 +381,7 @@ object GlPhotoProcessor {
         private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
         private var context: EGLContext = EGL14.EGL_NO_CONTEXT
         private var surface: EGLSurface = EGL14.EGL_NO_SURFACE
-        private val ids = IntArray(7)
+        private val ids = IntArray(6)
         private var program = 0
         private var outTex = 0
         private var fbo = 0
@@ -408,7 +424,6 @@ object GlPhotoProcessor {
             faceMask: Bitmap?,
             hairMask: Bitmap?,
             personMask: Bitmap?,
-            sceneMask: Bitmap?,
             tone: ToneParams,
             grade: GradeParams,
             tuning: SceneTuning,
@@ -422,7 +437,7 @@ object GlPhotoProcessor {
             if (program == 0) program = program(VERTEX, FRAGMENT)
             // Allocate GL object names once; texImage2D below replaces storage for each differently sized tile.
             if (ids[0] == 0) {
-                GLES20.glGenTextures(7, ids, 0)
+                GLES20.glGenTextures(6, ids, 0)
                 srcTex = ids[0]; baseTex = ids[1]; outTex = ids[2]
                 faceMaskTex = ids[3]; personMaskTex = ids[4]
                 val framebufferIds = IntArray(1)
@@ -430,7 +445,6 @@ object GlPhotoProcessor {
                 fbo = framebufferIds[0]
             }
             val hairMaskTex = ids[5]
-            val sceneMaskTex = ids[6]
             check(fbo != 0 && ids.all { it != 0 }) { "could not allocate photo GL resources" }
 
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
@@ -445,24 +459,22 @@ object GlPhotoProcessor {
             filters()
             GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
 
-            val blankMask = if (faceMask == null || hairMask == null || personMask == null || sceneMask == null) {
+            val blankMask = if (faceMask == null || hairMask == null || personMask == null) {
                 Bitmap.createBitmap(TitanAiSceneAnalyzer.MASK_W, TitanAiSceneAnalyzer.MASK_H, Bitmap.Config.ARGB_8888).apply {
                     eraseColor(Color.BLACK)
                 }
             } else null
-            val empty = blankMask
+            val fallbackMask = blankMask ?: faceMask ?: hairMask ?: personMask
+                ?: throw IllegalStateException("No mask texture fallback")
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, faceMaskTex)
             filters()
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, faceMask ?: empty!!, 0)
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, faceMask ?: fallbackMask, 0)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, personMaskTex)
             filters()
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, personMask ?: empty!!, 0)
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, personMask ?: fallbackMask, 0)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, hairMaskTex)
             filters()
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, hairMask ?: empty!!, 0)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sceneMaskTex)
-            filters()
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, sceneMask ?: empty!!, 0)
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, hairMask ?: fallbackMask, 0)
             blankMask?.recycle()
 
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
@@ -485,7 +497,6 @@ object GlPhotoProcessor {
             bindUnit(2, faceMaskTex, "uFaceMask")
             bindUnit(3, personMaskTex, "uPersonMask")
             bindUnit(4, hairMaskTex, "uHairMask")
-            bindUnit(5, sceneMaskTex, "uSceneMask")
             GLES20.glUniform4f(GLES20.glGetUniformLocation(program, "uTone"), tone.lift, tone.highlight, tone.knee, tone.strength)
             GLES20.glUniform2f(GLES20.glGetUniformLocation(program, "uContrastLift"), grade.contrast, grade.lift)
             GLES20.glUniform3f(GLES20.glGetUniformLocation(program, "uLook"), grade.look[0], grade.look[1], grade.look[2])
@@ -573,7 +584,7 @@ object GlPhotoProcessor {
                     context != EGL14.EGL_NO_CONTEXT && EGL14.eglGetCurrentContext() == context
                 if (contextCurrent) {
                     if (fbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
-                    if (ids.any { it != 0 }) GLES20.glDeleteTextures(7, ids, 0)
+                    if (ids.any { it != 0 }) GLES20.glDeleteTextures(6, ids, 0)
                     if (program != 0) GLES20.glDeleteProgram(program)
                 }
                 if (display != EGL14.EGL_NO_DISPLAY) {
@@ -612,7 +623,6 @@ object GlPhotoProcessor {
         uniform sampler2D uFaceMask;
         uniform sampler2D uPersonMask;
         uniform sampler2D uHairMask;
-        uniform sampler2D uSceneMask;
         uniform vec4 uTone;
         uniform vec2 uContrastLift;
         uniform vec3 uLook;
@@ -693,17 +703,6 @@ object GlPhotoProcessor {
             float g = clamp(mapBase(b) / b, 0.55, 1.8);
             g = pow(g, uTone.w);
             c *= g;
-
-            // Packed scene probabilities: R=sky, G=vegetation, B=architecture. Apply a shared
-            // luminance gain only; never tint RGB channels independently (prevents purple/green casts).
-            vec3 regions = texture2D(uSceneMask, vTex).rgb;
-            float currentY = luma(c);
-            float shadowRegion = 1.0 - smoothstep(0.20, 0.58, currentY);
-            float architectureLift = regions.b * shadowRegion * 0.15;
-            float vegetationLift = regions.g * shadowRegion * 0.065;
-            float skyRollOff = regions.r * smoothstep(0.62, 0.94, currentY) * 0.075;
-            float regionGain = clamp(1.0 + architectureLift + vegetationLift - skyRollOff, 0.94, 1.16);
-            c *= regionGain;
 
             // Veil removal, then local contrast around the tone-mapped local mean (luma only, so hue is kept).
             c = max((c - vec3(uDehaze.x)) / max(1.0 - uDehaze.x, 0.6), vec3(0.0));

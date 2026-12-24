@@ -17,18 +17,6 @@ object Selection {
 
     fun photoRatio(ratio169: Boolean): Double = if (ratio169) RATIO_16_9 else RATIO_4_3
 
-    /**
-     * MediaRecorder orientation from OrientationEventListener's physical angle.
-     * Camera2 documents that OrientationEventListener reports clockwise device orientation;
-     * rear sensors add it to SENSOR_ORIENTATION, while front sensors subtract it. This is
-     * intentionally separate from [mediaOrientation], whose caller supplies display rotation.
-     */
-    fun videoOrientationFromEvent(sensorOrientation: Int, isFront: Boolean, eventDegrees: Int): Int {
-        val sensor = ((sensorOrientation % 360) + 360) % 360
-        val device = if (eventDegrees in 0..359) (((eventDegrees + 45) / 90) * 90) % 360 else 0
-        return ((sensor + if (isFront) -device else device) % 360 + 360) % 360
-    }
-
     /** Android JPEG/MediaRecorder orientation hint: back = sensor - device, front = sensor + device. */
     fun mediaOrientation(sensorOrientation: Int, isFront: Boolean, deviceRotation: Int): Int {
         val sensor = ((sensorOrientation % 360) + 360) % 360

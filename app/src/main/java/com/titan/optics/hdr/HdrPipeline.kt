@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
+import com.titan.optics.SmartLightingAnalyzer
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -50,7 +51,8 @@ object HdrPipeline {
         referenceIndex: Int,
         cacheDir: File,
         stage: (String) -> Unit,
-        cancelled: () -> Boolean
+        cancelled: () -> Boolean,
+        preferredWorkingEdge: Int = WORK_LONG_EDGE
     ): ByteArray {
         if (jpegs.size < 2 || jpegs.size != exposures.size) throw HdrException("Not enough frames for HDR")
         if (referenceIndex !in jpegs.indices) throw HdrException("Invalid reference frame")
@@ -68,7 +70,7 @@ object HdrPipeline {
 
         val totalStartNs = System.nanoTime()
         reportStage("Decoding")
-        val workEdge = adaptiveWorkingEdge()
+        val workEdge = adaptiveWorkingEdge(preferredWorkingEdge)
         Log.i("TitanHdrPerf", "profile=jpeg frames=${jpegs.size} workEdge=$workEdge " +
             "heapMax=${Runtime.getRuntime().maxMemory() / (1024 * 1024)}MiB")
         val frames = try {
@@ -114,11 +116,24 @@ object HdrPipeline {
         check()
         val refExposure = exposures[referenceIndex]
         val rel = FloatArray(exposures.size) { exposures[it] / refExposure }
-        val fused = HdrFusion.fuse(rgbs, rel, w, h, ghost = true, referenceIndex = referenceIndex)
+        val fused = HdrFusion.fuse(rgbs, rel, w, h, ghost = true)
 
         reportStage("Tone mapping")
         check()
-        val anchored = HdrFusion.anchored(fused.radiance, rgbs[referenceIndex], w, h)
+        val reference = rgbs[referenceIndex]
+        val histogram = IntArray(256)
+        var pixel = 0
+        while (pixel < w * h) {
+            val i = pixel * 3
+            val luma = ColorMath.lumaEncoded(reference[i], reference[i + 1], reference[i + 2])
+            histogram[(luma * 255f).toInt().coerceIn(0, 255)]++
+            pixel++
+        }
+        val exposureStats = SmartLightingAnalyzer.stats(histogram)
+        val backlightTone = SmartLightingAnalyzer.backlightTarget(exposureStats)
+        Log.i("TitanHdrPerf", "backlight=${exposureStats.backlit} clipped=${exposureStats.clipped} " +
+            "shadows=${exposureStats.shadows} tone=$backlightTone")
+        val anchored = HdrFusion.anchored(fused.radiance, reference, w, h, backlightTone)
 
         reportStage("Saving full resolution")
         val orientation = ExifInterface(ByteArrayInputStream(jpegs[referenceIndex]))
@@ -141,14 +156,15 @@ object HdrPipeline {
      * Increase the fusion raster only when the app heap has clear headroom. Five RGB float frames
      * are retained for the merge, so this is intentionally conservative on midrange phones.
      */
-    private fun adaptiveWorkingEdge(): Int {
+    private fun adaptiveWorkingEdge(preferred: Int): Int {
         val runtime = Runtime.getRuntime()
         val available = runtime.maxMemory() - runtime.totalMemory() + runtime.freeMemory()
-        return when {
+        val pressureCap = when {
             runtime.maxMemory() <= 256L * 1024L * 1024L || available < 144L * 1024L * 1024L -> LOW_MEMORY_WORK_LONG_EDGE
             runtime.maxMemory() >= 512L * 1024L * 1024L && available >= 320L * 1024L * 1024L -> HIGH_WORK_LONG_EDGE
             else -> WORK_LONG_EDGE
         }
+        return minOf(preferred.coerceIn(768, HIGH_WORK_LONG_EDGE), pressureCap)
     }
 
     /** Decodes a frame without applying EXIF rotation, scaled so its long edge is at most [edge]. */

@@ -472,13 +472,4 @@ class SelectionTest {
         assertEquals("16:9", Selection.ratioLabel(Dim(1920, 1080)))
         assertEquals("4:3", Selection.ratioLabel(Dim(1440, 1080)))
     }
-    @Test fun videoOrientationUsesCamera2OrientationEventConvention() {
-        // Camera2: rear = sensor + physical event angle; front = sensor - event angle.
-        assertEquals(0, Selection.videoOrientationFromEvent(90, false, 270))
-        assertEquals(180, Selection.videoOrientationFromEvent(90, false, 90))
-        assertEquals(0, Selection.videoOrientationFromEvent(90, true, 90))
-        assertEquals(180, Selection.videoOrientationFromEvent(90, true, 270))
-        assertEquals(90, Selection.videoOrientationFromEvent(90, false, -1))
-    }
-
 }

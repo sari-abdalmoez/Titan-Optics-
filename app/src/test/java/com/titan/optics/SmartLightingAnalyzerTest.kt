@@ -85,6 +85,44 @@ class SmartLightingAnalyzerTest {
     }
 
     @Test
+    fun detectsWindowLikeBacklightWhenHighlightsAndShadowsCoexist() {
+        val h = IntArray(256)
+        h[12] = 250
+        h[70] = 250
+        h[130] = 250
+        h[225] = 150
+        h[255] = 100
+        val stats = SmartLightingAnalyzer.stats(h)
+        assertTrue(stats.backlit)
+        val correction = SmartLightingAnalyzer.backlightTarget(stats)
+        assertTrue(correction.strength > 0f)
+        assertTrue(correction.lift > 0f)
+        assertTrue(correction.knee < 0.70f)
+    }
+
+    @Test
+    fun ordinaryBrightSceneDoesNotTriggerBacklightCorrection() {
+        val stats = SmartLightingAnalyzer.stats(histOf(210, 1000))
+        assertTrue(!stats.backlit)
+        assertEquals(0f, SmartLightingAnalyzer.backlightTarget(stats).strength, 0f)
+    }
+
+    @Test
+    fun backlightCorrectionStillWorksWhenUserSmartLightingIsOff() {
+        val h = IntArray(256)
+        h[10] = 300
+        h[130] = 500
+        h[255] = 200
+        val stats = SmartLightingAnalyzer.stats(h)
+        val merged = SmartLightingAnalyzer.mergeBacklight(
+            SmartLightingAnalyzer.target(stats, SmartLighting.OFF),
+            SmartLightingAnalyzer.backlightTarget(stats)
+        )
+        assertTrue(merged.strength > 0f)
+        assertTrue(merged.lift > 0f)
+    }
+
+    @Test
     fun smootherConvergesWithoutOvershoot() {
         val sm = ToneSmoother()
         sm.step(ToneParams(0f, 1f, 0.7f, 1f))

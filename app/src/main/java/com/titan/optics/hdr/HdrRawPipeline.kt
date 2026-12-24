@@ -1,8 +1,10 @@
 package com.titan.optics.hdr
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
+import com.titan.optics.TitanDeviceProfile
 import java.io.ByteArrayOutputStream
 import java.io.File
 
@@ -14,7 +16,7 @@ object HdrRawPipeline {
 
     class Result(val jpeg: ByteArray?, val error: String?, val stats: String = "")
 
-    fun process(files: List<File>, meta: HdrRawFrameWriter.Meta, exposureScales: FloatArray, orientationDegrees: Int, cacheDir: File): Result {
+    fun process(context: Context, files: List<File>, meta: HdrRawFrameWriter.Meta, exposureScales: FloatArray, orientationDegrees: Int, cacheDir: File): Result {
         if (!HdrRawNative.available) return Result(null, "native HDR library unavailable")
         if (files.size < 3) return Result(null, "only ${files.size} RAW frames captured")
         if (exposureScales.size != files.size || exposureScales.any { !it.isFinite() || it <= 0f })
@@ -28,11 +30,9 @@ object HdrRawPipeline {
             val allocationStart = System.nanoTime()
             bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val allocationMs = (System.nanoTime() - allocationStart) / 1_000_000
-            // Two workers on <=4 logical cores avoid starving camera/UI; three on larger CPUs
-            // give a modest throughput gain without creating a wide pool on little cores.
-            val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
-            val threads = if (cores <= 4) minOf(2, cores) else if (cores >= 8) 4 else 3
-            Log.i(TAG, "start frames=${files.size} size=${w}x$h threads=$threads " +
+            val profile = TitanDeviceProfile.get(context)
+            val threads = TitanDeviceProfile.activeRawWorkers(context).coerceIn(1, 3)
+            Log.i(TAG, "start tier=${profile.tier} frames=${files.size} size=${w}x$h threads=$threads " +
                 "rawBytes=${files.sumOf { it.length() }} allocationMs=$allocationMs orientation=$orientationDegrees")
             val nativeStart = System.nanoTime()
             val r = HdrRawNative.nativeMerge(

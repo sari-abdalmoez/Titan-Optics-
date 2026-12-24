@@ -335,8 +335,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
     /** Device rotation in degrees (0, 90, 180, 270), supplied by the UI's orientation sensor. */
     @Volatile private var deviceRotation = 0
-    // Raw OrientationEventListener angle retained separately for MediaRecorder metadata.
-    @Volatile private var videoOrientationEvent = 0
 
     /** Opens [cam] on [surface] with the given settings. */
     fun start(cam: CamInfo, surface: Surface, settings: CaptureSettings) {
@@ -400,9 +398,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     }
 
     fun setDeviceRotation(degrees: Int) {
-        // Preserve the existing still-photo path; video uses the Camera2 event-angle convention.
         deviceRotation = (((degrees + 45) / 90) * 90) % 360
-        videoOrientationEvent = degrees
     }
 
     /**
@@ -412,10 +408,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
      */
     private fun mediaOrientation(inf: CamInfo): Int =
         Selection.mediaOrientation(inf.sensorOrientation, inf.isFront, deviceRotation)
-
-    /** Orientation hint for MediaRecorder/encoder only; does not affect still-photo EXIF or preview. */
-    private fun videoMediaOrientation(inf: CamInfo): Int =
-        Selection.videoOrientationFromEvent(inf.sensorOrientation, inf.isFront, videoOrientationEvent)
 
     /** Coalesces rapid UI changes to one camera request per display frame. */
     fun update(next: CaptureSettings) {
@@ -756,7 +748,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                         return
                     }
                     Log.e("TitanCameraSession", "Configure failed camera=${inf.id} mode=${cfg.mode} outputs=${outputs.size} " +
-                        "preview=${idleInputSize ?: cfg.photo} photo=${sessionPhotoSize ?: cfg.photo} reader=${readerSize} " +
+                        "preview=${previewDim} photo=${sessionPhotoSize ?: cfg.photo} reader=${readerSize} " +
                         "raw=${astroRawSize} focusSize=${focusAnalysisSize} focus=${focusAnalysisReader != null} " +
                         "recording=$recording gpu=$gpuRecording astro=$astroCaptureActive generation=$generation")
                     if (focusAnalysisReader != null && allowFocusAnalysisFallback) {
@@ -1928,7 +1920,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             }
             // Keep ISO fixed across the Bayer bracket. A per-frame ISO change can alter dynamic
             // black level and the sensor noise profile while the native merge uses one calibration.
-            val plan = RawHdrExposurePlanner.create(
+            val plan = HdrRawExposurePlanner.create(
                 meteredExposureNs = aeT,
                 meteredIso = aeIso,
                 exposureMinNs = expRange.lower,
@@ -2324,7 +2316,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             gpuFailureReason = null
             val inputReady = sink.setInputSize(gpuInput.w, gpuInput.h)
             gpuRecording = inputReady && sink.attachEncoder(
-                rec.surface, size.w, size.h, attempt.fps, videoMediaOrientation(inf), inf.isFront
+                rec.surface, size.w, size.h, attempt.fps, mediaOrientation(inf), inf.isFront
             ) { reason -> onGpuEncoderFailure(reason) }
             if (!gpuRecording) {
                 idleInputSize?.let { sink.setInputSize(it.w, it.h) }
@@ -2400,7 +2392,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             rec.setVideoSize(size.w, size.h)
             rec.setVideoFrameRate(fps)
             rec.setVideoEncodingBitRate(videoProfile.bitrate(Selection.bitrate(size, fps)))
-            rec.setOrientationHint(videoMediaOrientation(inf))
+            rec.setOrientationHint(mediaOrientation(inf))
             rec.setOutputFile(pfd.fileDescriptor)
             rec.setOnErrorListener { _, _, _ -> bg.post { finishRecording(restart = true) } }
             rec.prepare()
@@ -2920,7 +2912,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                     referenceIndex = ref,
                     cacheDir = app.cacheDir,
                     stage = { listener.onHdrStage(it) },
-                    cancelled = { hdrCancel }
+                    cancelled = { hdrCancel },
+                    preferredWorkingEdge = TitanDeviceProfile.get(app).workingEdge
                 )
                 // HDR already performs exposure fusion and its own colour/tone rendering. A second
                 // generic AI photo pass here can take tens of seconds and smooth or flatten the HDR
