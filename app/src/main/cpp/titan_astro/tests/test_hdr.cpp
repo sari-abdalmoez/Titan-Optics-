@@ -164,6 +164,37 @@ static void testColourRender() {
 }
 
 
+// Neutral-grey scene with a very bright window (clipped in every frame) and thin dark bars, 5-frame bracket with
+// small camera shifts. Any colour in the result is a false-colour fringe.
+static void testHighlightEdgeFringes() {
+  const int FW = 512, FH = 384; const float S = 3e-3f, O = 2e-5f; const float ev[5] = {0.25f, 0.5f, 1.f, 2.f, 4.f};
+  const float kR = 0.45f, kB = 0.62f;
+  std::mt19937 g(11); std::normal_distribution<float> n(0.f, 1.f);
+  std::vector<std::vector<uint16_t>> fr(5, std::vector<uint16_t>((size_t)FW * FH));
+  auto radiance = [&](float x, float y) { float v = 0.15f + 0.4f * (x / FW);
+    if (x > 200 && x < 420 && y > 60 && y < 320) { v = 14.f; if (((int)(x / 28)) % 3 == 0 || ((int)(y / 36)) % 4 == 0) v = 0.12f; } return v; };
+  for (int f = 0; f < 5; ++f) { float sx = (f == 2 ? 0.f : (f * 0.9f - 1.8f) * 2.f), sy = (f == 2 ? 0.f : (2 - f) * 1.3f);
+    for (int y = 0; y < FH; ++y) for (int x = 0; x < FW; ++x) {
+      float L = radiance(x + std::round(sx), y + std::round(sy)); int pos = ((y & 1) << 1) | (x & 1);
+      float k = pos == 0 ? kR : (pos == 3 ? kB : 1.f); float xr = std::min(1.f, L * ev[f] * 0.5f * k);
+      float v = xr + std::sqrt(S * xr + O) * n(g);
+      fr[f][(size_t)y * FW + x] = (uint16_t)std::fmin(1023.f, std::fmax(0.f, std::round(64.f + v * 959.f))); } }
+  Params p; p.w = FW; p.h = FH; p.white = 1023; p.threads = 1;
+  for (int i = 0; i < 4; ++i) { p.black[i] = 64; p.noiseS[i] = S; p.noiseO[i] = O; }
+  p.wb[0] = 1.f / kR; p.wb[1] = 1.f; p.wb[2] = 1.f / kB;
+  const float T[9] = {1.85f, -0.60f, -0.25f, -0.35f, 1.70f, -0.35f, 0.05f, -0.85f, 1.80f}; for (int i = 0; i < 9; ++i) p.ccm[i] = T[i];
+  p.frameScale.resize(5); for (int f = 0; f < 5; ++f) p.frameScale[f] = 1.f / ev[f];
+  std::vector<const uint16_t*> ptr; for (auto& f : fr) ptr.push_back(f.data());
+  std::vector<uint8_t> out((size_t)FW * FH * 4); Report r; CHECK(mergeBurst(ptr, p, out.data(), &r) == Status::Ok, "fringe merge failed");
+  double chroma = 0; long c = 0, big = 0;
+  for (int y = 40; y < FH - 40; ++y) for (int x = 180; x < 440; ++x) { const uint8_t* q = &out[((size_t)y * FW + x) * 4];
+    int ch = std::max(std::abs(q[0] - q[1]), std::abs(q[2] - q[1])); chroma += ch; ++c; if (ch > 40) ++big; }
+  std::printf("highlight edges: mean chroma %.2f, %.2f%% of pixels above 40\n", chroma / c, 100.0 * big / c);
+  CHECK(chroma / c < 9.0, "false colour at bright edges too strong: %.2f", chroma / c);
+  CHECK(100.0 * big / c < 3.0, "too many strongly coloured edge pixels: %.2f%%", 100.0 * big / c);
+}
+
+
 int main() {
   Params p = baseParams();
   // 1) Alignment recovers known even shifts and the merge lowers noise versus the reference frame.
@@ -245,6 +276,7 @@ int main() {
   CHECK(mergeToMosaic(one, p, bad, nullptr) == Status::InvalidArgument, "single frame must be rejected");
   testPhysicalBracket();
   testColourRender();
+  testHighlightEdgeFringes();
   std::printf(failures ? "HDR TESTS FAILED (%d)\n" : "HDR TESTS PASSED\n", failures);
   return failures ? 1 : 0;
 }

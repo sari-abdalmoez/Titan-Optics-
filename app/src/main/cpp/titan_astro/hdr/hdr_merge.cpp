@@ -145,6 +145,26 @@ Vec globalShift(const Plane& ref, const Plane& alt) {
 // 112 candidate SADs per tile, at every level, for every non-reference RAW frame. The new search
 // evaluates a single global proxy displacement, then 24/8/8 local candidates. The final full-size
 // merge and per-tile motion rejection are unchanged.
+// 3x3 component-wise median of the tile motion field. In clipped or flat areas block matching is ambiguous and
+// neighbouring tiles pick different vectors; the resulting patchwork shows up as blocks and colour fringes.
+void smoothVectors(std::vector<Vec>& v, int tx, int ty) {
+  if (tx < 3 || ty < 3) return;
+  std::vector<Vec> out(v);
+  for (int j = 0; j < ty; ++j)
+    for (int i = 0; i < tx; ++i) {
+      int xs[9], ys[9], n = 0;
+      for (int dj = -1; dj <= 1; ++dj)
+        for (int di = -1; di <= 1; ++di) {
+          const int jj = std::min(std::max(j + dj, 0), ty - 1), ii = std::min(std::max(i + di, 0), tx - 1);
+          xs[n] = v[(size_t)jj * tx + ii].dx; ys[n] = v[(size_t)jj * tx + ii].dy; ++n;
+        }
+      std::nth_element(xs, xs + 4, xs + 9);
+      std::nth_element(ys, ys + 4, ys + 9);
+      out[(size_t)j * tx + i] = {xs[4], ys[4]};
+    }
+  v.swap(out);
+}
+
 std::vector<Vec> alignTiles(const Plane* const* pr, const Plane* const* pa, int tx, int ty, int threads) {
   std::vector<Vec> v((size_t)tx * ty);
   const int localRadius[3] = {1, 1, 2};
@@ -223,6 +243,7 @@ Status mergeToMosaic(const std::vector<const uint16_t*>& frames, const Params& p
     if (i == ref) { vec[i].assign((size_t)tx * ty, Vec()); continue; }
     const Plane* const pa[3] = {&pyr[0][i], &pyr[1][i], &pyr[2][i]};
     vec[i] = alignTiles(pr, pa, tx, ty, threads);
+    smoothVectors(vec[i], tx, ty);
   }
   if (rep) {
     rep->referenceIndex = ref;
@@ -245,90 +266,120 @@ Status mergeToMosaic(const std::vector<const uint16_t*>& frames, const Params& p
     constexpr int B = kTile + 2;  // tile plus a one-pixel border for the 3x3 disagreement average
     std::vector<float> dd((size_t)B * B);
     std::vector<float> sumV((size_t)4 * kTile * kTile), sumW((size_t)4 * kTile * kTile);
+    std::vector<float> fbV((size_t)4 * kTile * kTile), fbS((size_t)4 * kTile * kTile);
     for (int i = 0; i < tx; ++i) {
       const int px0 = i * kTile, py0 = j * kTile;
       const int tw = std::min(kTile, hw - px0), th = std::min(kTile, hh - py0);
-      for (int pos = 0; pos < 4; ++pos)
-        for (int y = 0; y < th; ++y)
-          for (int x = 0; x < tw; ++x) {
-            const int sx = 2 * (px0 + x) + (pos & 1), sy = 2 * (py0 + y) + (pos >> 1);
-            const float raw = normRaw(p, frames[ref], sx, sy, stride);
-            const bool usable = raw < kSat;
-            const float r = raw * scaleAt(p, ref);
+      const float refScale = scaleAt(p, ref);
+      // fbV/fbS: the sample from the darkest (largest scale) frame, used where every frame clips.
+      for (int y = 0; y < th; ++y)
+        for (int x = 0; x < tw; ++x) {
+          // The four samples of a Bayer cell share one clipping decision: if any colour clips, the cell is
+          // excluded from this frame for all colours. Mixed R/G/B inclusion is what produced coloured edges.
+          float cellFade = 1.f; bool clipped = false;
+          float raws[4];
+          for (int pos = 0; pos < 4; ++pos) {
+            raws[pos] = normRaw(p, frames[ref], 2 * (px0 + x) + (pos & 1), 2 * (py0 + y) + (pos >> 1), stride);
+            if (raws[pos] >= kSat) clipped = true;
+            cellFade = std::min(cellFade, satFade(raws[pos]));
+          }
+          const float cellW = clipped ? 0.f : cellFade;
+          for (int pos = 0; pos < 4; ++pos) {
             const size_t k = (size_t)pos * kTile * kTile + y * kTile + x;
+            const float raw = raws[pos];
+            const float r = raw * refScale;
             // Inverse-variance weights (variance of the radiance-normalised sample) give the best linear
             // unbiased estimate when frames have different exposures; equal exposures reduce to a plain mean.
-            const float refVar0 = (p.noiseS[pos] * std::max(raw, 0.f) + p.noiseO[pos]) *
-                                  scaleAt(p, ref) * scaleAt(p, ref) + 1e-8f;
-            const float refW = usable ? satFade(raw) / refVar0 : 0.f;
+            const float refVar0 = (p.noiseS[pos] * std::max(raw, 0.f) + p.noiseO[pos]) * refScale * refScale + 1e-8f;
+            const float refW = cellW / refVar0;
             sumV[k] = r * refW;
             sumW[k] = refW;
+            fbV[k] = r;
+            fbS[k] = refScale;
           }
+        }
       for (int f = 0; f < n; ++f) {
         if (f == ref) continue;
         const Vec v = vec[f][(size_t)j * tx + i];
-        for (int pos = 0; pos < 4; ++pos) {
-          const int cx = pos & 1, cy = pos >> 1;
-          auto sampleRaw = [&](const uint16_t* fr, int qx, int qy, bool& ok) {
-            if (qx < 0 || qy < 0 || qx >= hw || qy >= hh) { ok = false; return 0.f; }
-            return normRaw(p, fr, 2 * qx + cx, 2 * qy + cy, stride);
-          };
-          for (int y = -1; y <= th; ++y)
-            for (int x = -1; x <= tw; ++x) {
-              bool okR = true, okA = true;
-              const int rx = std::min(std::max(px0 + x, 0), hw - 1);
-              const int ry = std::min(std::max(py0 + y, 0), hh - 1);
-              const float rRaw = sampleRaw(frames[ref], rx, ry, okR);
-              const float aRaw = sampleRaw(frames[f], px0 + x + v.dx, py0 + y + v.dy, okA);
-              // Saturated reference pixels cannot provide a useful motion residual; let darker
-              // bracket frames fill them instead of rejecting every alternate exposure.
-              const float d = (okA && okR && rRaw < kSat && aRaw < kSat)
-                  ? (aRaw * scaleAt(p, f) - rRaw * scaleAt(p, ref)) : 0.f;
-              dd[(size_t)(y + 1) * B + (x + 1)] = d * d;
+        const float altScale = scaleAt(p, f);
+        // Motion confidence is decided once per 2x2 Bayer cell from all four colour samples together and then
+        // applied to R, G1, G2 and B alike. Deciding it per channel let one channel keep an alternate frame that
+        // another channel rejected at a high-contrast edge, which is exactly what colour fringes are.
+        for (int y = -1; y <= th; ++y)
+          for (int x = -1; x <= tw; ++x) {
+            const int rx = std::min(std::max(px0 + x, 0), hw - 1), ry = std::min(std::max(py0 + y, 0), hh - 1);
+            const int qx = px0 + x + v.dx, qy = py0 + y + v.dy;
+            float acc = 0.f; int cnt = 0;
+            if (qx >= 0 && qy >= 0 && qx < hw && qy < hh) {
+              for (int pos = 0; pos < 4; ++pos) {
+                const int cx = pos & 1, cy = pos >> 1;
+                const float rRaw = normRaw(p, frames[ref], 2 * rx + cx, 2 * ry + cy, stride);
+                const float aRaw = normRaw(p, frames[f], 2 * qx + cx, 2 * qy + cy, stride);
+                if (rRaw >= kSat || aRaw >= kSat) continue;  // clipped samples carry no motion information
+                const float d = aRaw * altScale - rRaw * refScale;
+                const float refVar = (p.noiseS[pos] * std::max(rRaw, 0.f) + p.noiseO[pos]) * refScale * refScale;
+                const float altVar = (p.noiseS[pos] * std::max(aRaw, 0.f) + p.noiseO[pos]) * altScale * altScale;
+                acc += d * d / (2.f * (refVar + altVar) + 1e-7f);
+                ++cnt;
+              }
             }
-          for (int y = 0; y < th; ++y)
-            for (int x = 0; x < tw; ++x) {
-              bool okA = true;
-              const int ax = px0 + x + v.dx, ay = py0 + y + v.dy;
-              const float aRaw = sampleRaw(frames[f], ax, ay, okA);
+            dd[(size_t)(y + 1) * B + (x + 1)] = cnt ? acc / cnt : -1.f;  // mean chi-square per sample, -1 = no data
+          }
+        for (int y = 0; y < th; ++y)
+          for (int x = 0; x < tw; ++x) {
+            float acc = 0.f; int cnt = 0;
+            for (int yy = 0; yy < 3; ++yy) for (int xx = 0; xx < 3; ++xx) {
+              const float r = dd[(size_t)(y + yy) * B + (x + xx)];
+              if (r >= 0.f) { acc += r; ++cnt; }
+            }
+            // No usable data at all (clipped everywhere): nothing contradicts the alternate frame.
+            const float ratio = cnt ? acc / cnt : 0.f;
+            const float confidence = std::exp(-0.5f * ratio / (p.rejectK * p.rejectK));
+            const int qx = px0 + x + v.dx, qy = py0 + y + v.dy;
+            const bool inside = qx >= 0 && qy >= 0 && qx < hw && qy < hh;
+            if (!inside) { total[j] += 4; rejected[j] += 4; continue; }
+            float aRaws[4], rRaws[4];
+            bool anyClipped = false, refClipped = false;
+            for (int pos = 0; pos < 4; ++pos) {
+              aRaws[pos] = normRaw(p, frames[f], 2 * qx + (pos & 1), 2 * qy + (pos >> 1), stride);
+              rRaws[pos] = normRaw(p, frames[ref], 2 * (px0 + x) + (pos & 1), 2 * (py0 + y) + (pos >> 1), stride);
+              if (aRaws[pos] >= kSat) anyClipped = true;
+              if (rRaws[pos] >= kSat) refClipped = true;
+            }
+            float cellFade = 1.f;
+            for (int pos = 0; pos < 4; ++pos) {
+              const float a = aRaws[pos] * altScale;
+              const float lHat = refClipped ? a : rRaws[pos] * refScale;
+              const float expectedAlt = std::min(1.f, std::max(lHat / altScale, 0.f));
+              cellFade = std::min(cellFade, satFade(refClipped ? aRaws[pos] : expectedAlt));
+            }
+            for (int pos = 0; pos < 4; ++pos) {
               const size_t k = (size_t)pos * kTile * kTile + y * kTile + x;
               total[j] += 1;
-              const int rx = 2 * (px0 + x) + cx, ry = 2 * (py0 + y) + cy;
-              const float rRaw = normRaw(p, frames[ref], rx, ry, stride);
-              if (!okA || aRaw >= kSat) { rejected[j] += 1; continue; }
-              const float a = aRaw * scaleAt(p, f);
-              const float refScale = scaleAt(p, ref), altScale = scaleAt(p, f);
-              // Variance is evaluated at one common radiance estimate for all frames. Using each frame's own noisy
-              // value would give darker-than-true samples larger weights and bias the result downwards.
-              const float lHat = (rRaw < kSat) ? rRaw * refScale : a;
+              // The darkest frame is the last resort where every frame clips; remember its sample.
+              if (altScale > fbS[k]) { fbV[k] = aRaws[pos] * altScale; fbS[k] = altScale; }
+              if (anyClipped) { rejected[j] += 1; continue; }
+              const float a = aRaws[pos] * altScale;
+              const float lHat = refClipped ? a : rRaws[pos] * refScale;
               const float expectedAlt = std::min(1.f, std::max(lHat / altScale, 0.f));
               const float altVar = (p.noiseS[pos] * expectedAlt + p.noiseO[pos]) * altScale * altScale;
-              float confidence = 1.f;
-              if (rRaw < kSat) {
-                float acc = 0;
-                for (int yy = 0; yy < 3; ++yy) for (int xx = 0; xx < 3; ++xx) acc += dd[(size_t)(y + yy) * B + (x + xx)];
-                const float meanD2 = acc / 9.f;
-                const float refVar = (p.noiseS[pos] * std::max(rRaw, 0.f) + p.noiseO[pos]) * refScale * refScale;
-                const float var = refVar + altVar + 1e-7f;
-                const float ratio = meanD2 / (2.f * var);
-                confidence = std::exp(-0.5f * ratio / (p.rejectK * p.rejectK));
-              }
               if (confidence < 0.1f) rejected[j] += 1;
-              const float fade = (rRaw < kSat) ? satFade(expectedAlt) : satFade(aRaw);
-              const float wv = confidence * fade / (altVar + 1e-8f);
+              const float wv = confidence * cellFade / (altVar + 1e-8f);
               sumV[k] += wv * a;
               sumW[k] += wv;
             }
-        }
-        // Row 0 of dd is rebuilt per (frame,pos); nothing carries over.
+          }
       }
       for (int pos = 0; pos < 4; ++pos)
         for (int y = 0; y < th; ++y)
           for (int x = 0; x < tw; ++x) {
             const size_t k = (size_t)pos * kTile * kTile + y * kTile + x;
             const int sx = 2 * (px0 + x) + (pos & 1), sy = 2 * (py0 + y) + (pos >> 1);
+            // Clipped in every frame: use the darkest frame's sample (valid colours stay valid, clipped ones sit at
+            // that frame's clip level). The renderer then clips all channels together, so such areas turn white
+            // instead of purple.
             if (sumW[k] > 1e-8f) out.d[(size_t)sy * W + sx] = sumV[k] / sumW[k];
-            else out.d[(size_t)sy * W + sx] = norm(p, frames[ref], sx, sy, stride, scaleAt(p, ref));
+            else out.d[(size_t)sy * W + sx] = fbV[k];
           }
     }
   });
@@ -345,13 +396,19 @@ namespace {
 // Malvar-He-Cutler demosaic of one pixel. Reads reflect at the borders with parity preserved.
 struct Mos {
   const float* d; int w, h, cfa;
+  float wb0, wb1, wb2, clipWb;
   float m(int x, int y) const {
     if (x < 0) x = -x;
     if (x >= w) x = 2 * (w - 1) - x;
     if (y < 0) y = -y;
     if (y >= h) y = 2 * (h - 1) - y;
     x = std::min(std::max(x, 0), w - 1); y = std::min(std::max(y, 0), h - 1);
-    return d[(size_t)y * w + x];
+    // White balance BEFORE demosaicing and clip all channels at the same level: a neutral edge then has equal
+    // R, G and B on both sides, so interpolating across it cannot create colour. (Interpolating raw, unbalanced
+    // channels turned a neutral window frame against clipped sky into purple and orange fringes.)
+    const int col = colorAt(cfa, x, y);
+    const float g = col == 0 ? wb0 : (col == 1 ? wb1 : wb2);
+    return std::min(d[(size_t)y * w + x] * g, clipWb);
   }
 };
 
@@ -371,12 +428,28 @@ void demosaicPixel(const Mos& s, int x, int y, float rgb[3]) {
   auto vertAtG = [&]() {   // colour that sits above/below this green
     return (0.5f * M(-2, 0) - M(-1, -1) - M(-1, 1) - M(0, -2) + 4 * M(0, -1) + 5 * c0 + 4 * M(0, 1) - M(0, 2) - M(1, -1) - M(1, 1) + 0.5f * M(2, 0)) / 8.f;
   };
-  if (c == 0) { rgb[0] = c0; rgb[1] = gAtRB(); rgb[2] = otherAtRB(); }
-  else if (c == 2) { rgb[2] = c0; rgb[1] = gAtRB(); rgb[0] = otherAtRB(); }
-  else {
+  // The gradient correction of Malvar-He-Cutler overshoots on steps of 30x or more (a window frame against clipped
+  // sky) and the overshoot is different in each channel, i.e. a coloured fringe. Every interpolated value is
+  // therefore bounded by the nearest samples of its own colour (the bilinear neighbourhood).
+  auto bound = [](float v, float a, float b2, float c2, float d) {
+    const float lo = std::min(std::min(a, b2), std::min(c2, d)), hi = std::max(std::max(a, b2), std::max(c2, d));
+    return std::min(std::max(v, lo), hi);
+  };
+  auto bound2 = [](float v, float a, float b2) { return std::min(std::max(v, std::min(a, b2)), std::max(a, b2)); };
+  if (c == 0 || c == 2) {
+    const int other = c == 0 ? 2 : 0;
+    rgb[c] = c0;
+    rgb[1] = bound(gAtRB(), M(-1, 0), M(1, 0), M(0, -1), M(0, 1));
+    rgb[other] = bound(otherAtRB(), M(-1, -1), M(1, -1), M(-1, 1), M(1, 1));
+  } else {
     rgb[1] = c0;
-    if (colorAt(s.cfa, x + 1, y) == 0) { rgb[0] = horizAtG(); rgb[2] = vertAtG(); }
-    else { rgb[2] = horizAtG(); rgb[0] = vertAtG(); }
+    if (colorAt(s.cfa, x + 1, y) == 0) {  // red left/right, blue above/below
+      rgb[0] = bound2(horizAtG(), M(-1, 0), M(1, 0));
+      rgb[2] = bound2(vertAtG(), M(0, -1), M(0, 1));
+    } else {                               // blue left/right, red above/below
+      rgb[2] = bound2(horizAtG(), M(-1, 0), M(1, 0));
+      rgb[0] = bound2(vertAtG(), M(0, -1), M(0, 1));
+    }
   }
 }
 
@@ -391,7 +464,12 @@ Status renderMosaic(const Mosaic& m, const Params& p, uint8_t* rgba, Report* rep
   if (!rgba || m.w < 64 || m.h < 64 || m.d.size() != (size_t)m.w * m.h) return Status::InvalidArgument;
   auto t0 = Clock::now();
   const int W = m.w, H = m.h;
-  const Mos s{m.d.data(), W, H, p.cfa};
+  // Radiance above which the merge can no longer tell colours apart: the darkest bracket frame clips there.
+  float maxScaleR = 1.f;
+  for (size_t i = 0; i < p.frameScale.size(); ++i) maxScaleR = std::max(maxScaleR, std::clamp(p.frameScale[i], 0.015625f, 64.f));
+  const float clipLevel = kSat * maxScaleR;
+  const float clipWb = clipLevel * std::min(p.wb[0], std::min(p.wb[1], p.wb[2]));
+  const Mos s{m.d.data(), W, H, p.cfa, p.wb[0], p.wb[1], p.wb[2], clipWb};
   // Low-resolution luminance of the merged mosaic drives a smooth shadow-lift gain map (cells of 16x16 sensor pixels).
   const int cell = 16, gx = (W + cell - 1) / cell, gy = (H + cell - 1) / cell;
   std::vector<float> base((size_t)gx * gy, 0.f), tmp((size_t)gx * gy, 0.f);
@@ -459,14 +537,16 @@ Status renderMosaic(const Mosaic& m, const Params& p, uint8_t* rgba, Report* rep
         float c[3]; demosaicPixel(s, x, y, c);
         // Signed arithmetic until after the colour matrix: clamping negative noise before white balance turns the
         // zero-mean noise of the amplified red and blue channels into a positive bias, i.e. a purple cast in shadows.
-        const float cam[3] = {c[0] * p.wb[0], c[1] * p.wb[1], c[2] * p.wb[2]};
+        // c is already white balanced and clipped at one common level (see Mos::m), so pixels above the clip
+        // level are neutral, never purple.
+        const float cam[3] = {c[0], c[1], c[2]};
         float lin[3];
         for (int k = 0; k < 3; ++k) lin[k] = p.ccm[k * 3] * cam[0] + p.ccm[k * 3 + 1] * cam[1] + p.ccm[k * 3 + 2] * cam[2];
         // Highlights: a clipped green channel makes bright areas magenta. Where any raw channel is near full scale,
         // blend towards the brightest channel (a neutral highlight) instead of trusting the colour.
         const float rawMax = std::max(c[0], std::max(c[1], c[2]));
-        if (rawMax > 0.90f) {
-          const float t = std::min(1.f, (rawMax - 0.90f) / 0.08f);
+        if (rawMax > 0.85f * clipWb) {
+          const float t = std::min(1.f, (rawMax - 0.85f * clipWb) / (0.12f * clipWb));
           const float top = std::max(lin[0], std::max(lin[1], lin[2]));
           for (int k = 0; k < 3; ++k) lin[k] += t * (top - lin[k]);
         }
@@ -498,6 +578,7 @@ Status renderMosaic(const Mosaic& m, const Params& p, uint8_t* rgba, Report* rep
         const size_t ic = (size_t)(y - r0) * W + x;
         const float y0l = lumaP[ic];
         float sumCb = 0.f, sumCr = 0.f, sumW = 0.f;
+        float lo = y0l, hi = y0l;
         for (int dy = -2; dy <= 2; ++dy) {
           const int yy = std::min(std::max(y + dy, r0), r1 - 1);
           const float* ly = &lumaP[(size_t)(yy - r0) * W];
@@ -506,13 +587,20 @@ Status renderMosaic(const Mosaic& m, const Params& p, uint8_t* rgba, Report* rep
           for (int dx = -2; dx <= 2; ++dx) {
             const int xx = std::min(std::max(x + dx, 0), W - 1);
             const float dY = ly[xx] - y0l;
+            lo = std::min(lo, ly[xx]); hi = std::max(hi, ly[xx]);
             const float w = 1.f / (1.f + dY * dY * 140.f);  // Cauchy weight, about 0.06 luma tolerance
             sumCb += w * cby[xx]; sumCr += w * cry[xx]; sumW += w;
           }
         }
-        const float strength = std::min(1.f, std::max(0.35f, 1.15f - 1.2f * y0l));
-        const float cb = cbP[ic] + strength * (sumCb / sumW - cbP[ic]);
-        const float cr = crP[ic] + strength * (sumCr / sumW - crP[ic]);
+        // Strong luminance edges (a window frame against the sky) are where Bayer sampling leaves false colour,
+        // so chroma there is smoothed fully, in addition to the darkness-driven strength used for shadow noise.
+        const float edgeStrength = std::min(1.f, (hi - lo) * 3.f);
+        const float strength = std::max(edgeStrength, std::min(1.f, std::max(0.35f, 1.15f - 1.2f * y0l)));
+        // False-colour suppression: a luminance step of more than ~30% inside the 5x5 window cannot be resolved
+        // into colour by a Bayer sensor, so chroma fades out there (to 15%) instead of showing purple/orange rims.
+        const float keep = std::min(1.f, std::max(0.15f, 1.65f - 2.1f * (hi - lo)));
+        const float cb = (cbP[ic] + strength * (sumCb / sumW - cbP[ic])) * keep;
+        const float cr = (crP[ic] + strength * (sumCr / sumW - crP[ic])) * keep;
         float* o = &dn[ic * 3];
         o[0] = y0l + cr;
         o[2] = y0l + cb;

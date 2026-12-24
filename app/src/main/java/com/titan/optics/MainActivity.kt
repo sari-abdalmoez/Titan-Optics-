@@ -1005,9 +1005,10 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         // Timer and aspect live in the tools sheet; they only show in the bar while they are not at their default.
         timerBtn.visibility = if (isPhoto && timerIndex != 0) View.VISIBLE else View.GONE
         zoomPill.visibility = if (settings.mode == Mode.PRO) View.GONE else View.VISIBLE
-        proChip.visibility = if (settings.mode == Mode.PHOTO && info?.let { proAvailable(it) } == true) View.VISIBLE else View.GONE
+        // Pro mode is opened from the camera-tools sheet; there is no PRO chip in the zoom row any more.
+        proChip.visibility = View.GONE
         ratioBtn.visibility = if (isPhoto && ratio169 && info?.isFront != true) View.VISIBLE else View.GONE
-        val hdrUsable = isPhoto && info?.let { hdrSupported(it) } == true
+        val hdrUsable = isPhoto && info?.let { hdrSupported(it) && (!it.isFront || rawHdrCapable(it)) } == true
         hdrBtn.visibility = if (hdrUsable) View.VISIBLE else View.INVISIBLE
         hdrBtn.setTextColor(if (prefs.hdr) Ui.YELLOW else Color.WHITE)
         hdrBtn.text = if (prefs.hdr) "HDR+" else "HDR"
@@ -1049,14 +1050,14 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         // The front camera always shoots at its maximum size, so no resolution control is shown for photos.
         resBtn.visibility = if (settings.mode != Mode.VIDEO && info?.isFront == true) View.INVISIBLE else View.VISIBLE
         resBtn.text = if (settings.mode != Mode.VIDEO) {
-            Selection.megapixelText(settings.photo).replace(" ", "")
+            Selection.megapixelText(settings.photo)
         } else {
             "${Selection.videoShortLabel(settings.video)} · ${settings.fps} ▾"
         }
         settingsBtn.alpha = if (settings.proIso != null) 1f else 0.85f
         focusModeBtn.visibility = if (settings.mode == Mode.PRO) View.GONE else View.VISIBLE
         val fOn = prefs.smartFocus
-        focusModeBtn.text = if (fOn) "ƒ•" else "ƒ"
+        focusModeBtn.text = "ƒ"
         focusModeBtn.setTextColor(if (fOn) Color.BLACK else Ui.WHITE)
         if (fOn) {
             focusModeBtn.background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Ui.YELLOW) }
@@ -1070,7 +1071,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private fun buildZoomPill() {
         zoomPill.removeAllViews()
         val inf = info ?: return
-        for (level in Selection.zoomLevels(inf.zoomMin, inf.zoomMax)) {
+        // The capsule offers 1x and 2x only (like the reference); finer zoom stays on pinch and the ruler.
+        for (level in Selection.zoomLevels(inf.zoomMin, inf.zoomMax).filter { it in 0.95f..2.05f }.take(2)) {
             val tv = TextView(this)
             tv.tag = level
             tv.gravity = Gravity.CENTER
@@ -1328,10 +1330,16 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         val flashForced = inf.hasFlash && settings.flash == FlashMode.ON
         // Backlight: a window or sky clipped in the preview while the room is dark cannot be fixed after a single
         // JPEG, so such scenes are captured as an exposure bracket even when the HDR button is off.
-        val autoBacklight = !prefs.hdr && prefs.autoHdr && !flashForced && settings.mode == Mode.PHOTO &&
+        // The front camera has no RAW burst; its JPEG-bracket HDR is slower and softer than a single full-resolution
+        // frame, so HDR (manual or automatic) is only used there when RAW HDR is possible.
+        val frontWithoutRaw = inf.isFront && !rawHdrCapable(inf)
+        val autoBacklight = !prefs.hdr && prefs.autoHdr && !flashForced && settings.mode == Mode.PHOTO && !frontWithoutRaw &&
             hdrSupported(inf) && !hdrRunning && sceneIsBacklit()
         if (autoBacklight) toast("Backlight detected: using HDR")
-        if ((prefs.hdr || autoBacklight) && flashForced) {
+        if (prefs.hdr && frontWithoutRaw) {
+            toast("HDR is not used on the front camera: a single full-resolution photo is sharper.")
+            takePhoto()
+        } else if ((prefs.hdr || autoBacklight) && flashForced) {
             toast("HDR is skipped while the flash is forced on.")
             takePhoto()
         } else if (prefs.hdr || autoBacklight) {
@@ -2182,6 +2190,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 settings.mode != Mode.PRO, "Exit Pro mode to use Smart Focus", false) { toggleSmartFocus() }
             if (inf.oisAvailable) list += Tool("OIS", if (settings.ois) "On" else "Off", 0, "OIS", settings.ois, true, "", false) { toggleOis() }
             if (inf.eisAvailable) list += Tool("EIS", if (settings.eis) "On" else "Off", 0, "EIS", settings.eis, true, "", false) { toggleEis() }
+            list += Tool("Settings", "", R.drawable.ic_settings, null, false, true, "", true) { settingsBtn.performClick() }
             list += Tool("Pro", if (settings.mode == Mode.PRO) "On" else "", R.drawable.ic_pro, null, settings.mode == Mode.PRO,
                 proAvailable(inf), "Pro mode is not available on this camera", true) { enterPro() }
             list += Tool(if (astroActive) "Exit Astro" else "Astro", "", R.drawable.ic_astro,

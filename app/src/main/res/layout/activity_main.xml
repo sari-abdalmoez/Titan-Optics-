@@ -121,7 +121,7 @@
         <TextView
             android:id="@+id/res_btn"
             android:layout_width="wrap_content"
-            android:layout_height="36dp"
+            android:layout_height="40dp"
             android:layout_marginStart="4dp"
             android:background="@drawable/bg_chip"
             android:gravity="center"
@@ -131,7 +131,7 @@
             android:singleLine="true"
             android:text="12M"
             android:textColor="#FFFFFF"
-            android:textSize="13sp"
+            android:textSize="15sp"
             android:textStyle="bold"
             android:contentDescription="Resolution" />
 
@@ -195,15 +195,18 @@
 
         <TextView
             android:id="@+id/hdr_btn"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
-            android:layout_marginEnd="8dp"
+            android:layout_width="54dp"
+            android:layout_height="54dp"
             android:background="@drawable/bg_glass_circle"
             android:contentDescription="HDR"
+            android:drawablePadding="1dp"
+            android:drawableTop="@drawable/ic_hdr_gauge"
             android:gravity="center"
-            android:text="HDR"
+            android:paddingBottom="6dp"
+            android:paddingTop="8dp"
+            android:text="HDR+"
             android:textColor="#FFFFFF"
-            android:textSize="11sp"
+            android:textSize="10sp"
             android:textStyle="bold" />
 
         <ImageButton
@@ -218,6 +221,7 @@
 
         <ImageButton
             android:id="@+id/settings_btn"
+            android:visibility="gone"
             android:layout_width="44dp"
             android:layout_height="44dp"
             android:layout_marginStart="0dp"
@@ -439,81 +443,91 @@
 
         </RelativeLayout>
 
-        <LinearLayout
+        <FrameLayout
             android:layout_width="match_parent"
-            android:layout_height="56dp"
-            android:layout_marginTop="8dp"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:paddingStart="20dp"
-            android:paddingEnd="20dp">
+            android:layout_height="48dp"
+            android:layout_marginTop="6dp">
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:layout_gravity="center_horizontal"
+                android:background="@drawable/bg_mode_bar"
+                android:orientation="horizontal"
+                android:padding="4dp">
+
+            <TextView
+                android:id="@+id/mode_video"
+                android:layout_width="74dp"
+                android:layout_height="match_parent"
+                android:autoSizeMaxTextSize="13sp"
+                android:autoSizeMinTextSize="9sp"
+                android:autoSizeStepGranularity="1sp"
+                android:autoSizeTextType="uniform"
+                android:gravity="center"
+                android:maxLines="1"
+                android:text="VIDEO"
+                android:textColor="#8E8E93"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/mode_photo"
+                android:layout_width="74dp"
+                android:layout_height="match_parent"
+                android:autoSizeMaxTextSize="13sp"
+                android:autoSizeMinTextSize="9sp"
+                android:autoSizeStepGranularity="1sp"
+                android:autoSizeTextType="uniform"
+                android:gravity="center"
+                android:maxLines="1"
+                android:text="PHOTO"
+                android:textColor="#8E8E93"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/mode_more"
+                android:layout_width="74dp"
+                android:layout_height="match_parent"
+                android:autoSizeMaxTextSize="13sp"
+                android:autoSizeMinTextSize="9sp"
+                android:autoSizeStepGranularity="1sp"
+                android:autoSizeTextType="uniform"
+                android:gravity="center"
+                android:maxLines="1"
+                android:text="PORTRAIT"
+                android:textColor="#8E8E93"
+                android:textStyle="bold" />
+            </LinearLayout>
+        </FrameLayout>
+
+        <RelativeLayout
+            android:layout_width="match_parent"
+            android:layout_height="60dp"
+            android:paddingEnd="24dp"
+            android:paddingStart="24dp">
 
             <ImageView
                 android:id="@+id/thumb"
                 android:layout_width="48dp"
                 android:layout_height="48dp"
+                android:layout_alignParentStart="true"
+                android:layout_centerVertical="true"
                 android:background="@drawable/bg_thumb"
                 android:contentDescription="Gallery"
                 android:scaleType="centerCrop"
                 android:visibility="invisible" />
 
-        <LinearLayout
-            android:layout_width="0dp"
-            android:layout_height="52dp"
-            android:layout_weight="1"
-            android:layout_marginStart="14dp"
-            android:layout_marginEnd="14dp"
-            android:background="@drawable/bg_mode_bar"
-            android:paddingStart="10dp"
-            android:paddingEnd="10dp"
-            android:orientation="horizontal">
-
-            <TextView
-                android:id="@+id/mode_video"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:gravity="center"
-                android:singleLine="true"
-                android:text="VIDEO"
-                android:textColor="#8E8E93"
-                android:textSize="13sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/mode_photo"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:gravity="center"
-                android:singleLine="true"
-                android:text="PHOTO"
-                android:textColor="#FFFFFF"
-                android:textSize="13sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/mode_more"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:gravity="center"
-                android:singleLine="true"
-                android:text="PORTRAIT"
-                android:textColor="#8E8E93"
-                android:textSize="13sp"
-                android:textStyle="bold" />
-        </LinearLayout>
-
             <ImageButton
                 android:id="@+id/flip_btn"
                 android:layout_width="48dp"
                 android:layout_height="48dp"
+                android:layout_alignParentEnd="true"
+                android:layout_centerVertical="true"
                 android:background="@drawable/bg_round_btn"
                 android:contentDescription="Switch camera"
                 android:padding="12dp"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_flip" />
-        </LinearLayout>
+        </RelativeLayout>
     </LinearLayout>
 </FrameLayout>

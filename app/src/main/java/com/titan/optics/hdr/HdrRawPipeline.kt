@@ -31,9 +31,9 @@ object HdrRawPipeline {
             // Two workers on <=4 logical cores avoid starving camera/UI; three on larger CPUs
             // give a modest throughput gain without creating a wide pool on little cores.
             val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
-            val threads = if (cores <= 4) minOf(2, cores) else 3
+            val threads = if (cores <= 4) minOf(2, cores) else if (cores >= 8) 4 else 3
             Log.i(TAG, "start frames=${files.size} size=${w}x$h threads=$threads " +
-                "rawBytes=${files.sumOf { it.length() }} allocationMs=$allocationMs")
+                "rawBytes=${files.sumOf { it.length() }} allocationMs=$allocationMs orientation=$orientationDegrees")
             val nativeStart = System.nanoTime()
             val r = HdrRawNative.nativeMerge(
                 files.map { it.absolutePath }.toTypedArray(), meta.width, meta.height, meta.cfa,
