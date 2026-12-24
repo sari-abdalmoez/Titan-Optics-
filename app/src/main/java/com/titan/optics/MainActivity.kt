@@ -1008,7 +1008,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         // Pro mode is opened from the camera-tools sheet; there is no PRO chip in the zoom row any more.
         proChip.visibility = View.GONE
         ratioBtn.visibility = if (isPhoto && ratio169 && info?.isFront != true) View.VISIBLE else View.GONE
-        val hdrUsable = isPhoto && info?.let { hdrSupported(it) && (!it.isFront || rawHdrCapable(it)) } == true
+        val hdrUsable = isPhoto && info?.let { hdrSupported(it) && (!it.isFront || rawHdrFrameCount(it) != null) } == true
         hdrBtn.visibility = if (hdrUsable) View.VISIBLE else View.INVISIBLE
         hdrBtn.setTextColor(if (prefs.hdr) Ui.YELLOW else Color.WHITE)
         hdrBtn.text = if (prefs.hdr) "HDR+" else "HDR"
@@ -1332,7 +1332,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         // JPEG, so such scenes are captured as an exposure bracket even when the HDR button is off.
         // The front camera has no RAW burst; its JPEG-bracket HDR is slower and softer than a single full-resolution
         // frame, so HDR (manual or automatic) is only used there when RAW HDR is possible.
-        val frontWithoutRaw = inf.isFront && !rawHdrCapable(inf)
+        val frontWithoutRaw = inf.isFront && !rawHdrFrameCount(inf) != null
         val autoBacklight = !prefs.hdr && prefs.autoHdr && !flashForced && settings.mode == Mode.PHOTO && !frontWithoutRaw &&
             hdrSupported(inf) && !hdrRunning && sceneIsBacklit()
         if (autoBacklight) toast("Backlight detected: using HDR")
