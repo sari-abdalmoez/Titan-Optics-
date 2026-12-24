@@ -748,7 +748,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                         return
                     }
                     Log.e("TitanCameraSession", "Configure failed camera=${inf.id} mode=${cfg.mode} outputs=${outputs.size} " +
-                        "preview=${previewDim} photo=${sessionPhotoSize ?: cfg.photo} reader=${readerSize} " +
+                        "photo=${sessionPhotoSize ?: cfg.photo} reader=${readerSize} " +
                         "raw=${astroRawSize} focusSize=${focusAnalysisSize} focus=${focusAnalysisReader != null} " +
                         "recording=$recording gpu=$gpuRecording astro=$astroCaptureActive generation=$generation")
                     if (focusAnalysisReader != null && allowFocusAnalysisFallback) {
@@ -1920,7 +1920,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             }
             // Keep ISO fixed across the Bayer bracket. A per-frame ISO change can alter dynamic
             // black level and the sensor noise profile while the native merge uses one calibration.
-            val plan = HdrRawExposurePlanner.create(
+            val plan = RawHdrExposurePlanner.create(
                 meteredExposureNs = aeT,
                 meteredIso = aeIso,
                 exposureMinNs = expRange.lower,

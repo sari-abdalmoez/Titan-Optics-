@@ -1560,6 +1560,15 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     /** HDR needs a real bracket; cameras without both positive and negative compensation use a normal photo. */
     private fun hdrSupported(inf: CamInfo): Boolean = hdrEvSteps(inf).size >= 3
 
+    /** RAW HDR requires RAW_SENSOR output and manual sensor exposure controls. */
+    private fun rawHdrCapable(inf: CamInfo): Boolean =
+        inf.rawSupported &&
+        inf.rawSizes.isNotEmpty() &&
+        inf.manualSensor &&
+        inf.isoRange != null &&
+        inf.exposureRangeNs != null
+
+
     private fun showHdrProgress(done: Int, total: Int) {
         evLabel.text = "HDR $done/$total"
         evLabel.visibility = View.VISIBLE
