@@ -104,26 +104,24 @@ internal object Align {
             var n = 0
             var sa = 0.0
             var sb = 0.0
+            var sab = 0.0
+            var saa = 0.0
+            var sbb = 0.0
+            // Normalized cross-correlation from sufficient statistics. The previous code traversed
+            // every candidate overlap twice; this one-pass form cuts most of the coarse-search work.
             for (y in y0 until y1 step stride) for (x in x0 until x1 step stride) {
-                sa += ref.d[y * w + x]
-                sb += mov.d[(y - dy) * w + (x - dx)]
+                val a = ref.d[y * w + x].toDouble()
+                val b = mov.d[(y - dy) * w + (x - dx)].toDouble()
+                sa += a; sb += b; sab += a * b; saa += a * a; sbb += b * b
                 n++
             }
-            val ma = sa / n
-            val mb = sb / n
-            var ab = 0.0
-            var aa = 0.0
-            var bb = 0.0
-            for (y in y0 until y1 step stride) for (x in x0 until x1 step stride) {
-                val a = ref.d[y * w + x] - ma
-                val b = mov.d[(y - dy) * w + (x - dx)] - mb
-                ab += a * b
-                aa += a * a
-                bb += b * b
-            }
+            if (n < 2) continue
+            val cov = sab - sa * sb / n
+            val aa = saa - sa * sa / n
+            val bb = sbb - sb * sb / n
             val den = kotlin.math.sqrt(aa * bb)
             if (den <= 1e-12) continue
-            val c = ab / den
+            val c = cov / den
             if (c > best) {
                 best = c
                 bdy = dy
@@ -148,10 +146,21 @@ internal object Align {
         searchTop: Int = 4,
         searchFine: Int = 2
     ): Pair<Int, Int> {
+        return findShiftFromDetails(detailMap(ref), detailMap(mov), levels, searchTop, searchFine)
+    }
+
+
+    private fun findShiftFromDetails(
+        refDetail: Plane,
+        movDetail: Plane,
+        levels: Int = 4,
+        searchTop: Int = 4,
+        searchFine: Int = 2
+    ): Pair<Int, Int> {
         val rp = ArrayList<Plane>()
         val mp = ArrayList<Plane>()
-        rp.add(detailMap(ref))
-        mp.add(detailMap(mov))
+        rp.add(refDetail)
+        mp.add(movDetail)
         for (i in 1 until levels) {
             if (rp[i - 1].w < 64 || rp[i - 1].h < 64) break
             rp.add(downsample2(rp[i - 1]))
@@ -160,16 +169,12 @@ internal object Align {
         var dy = 0
         var dx = 0
         for (lvl in rp.size - 1 downTo 0) {
-            if (lvl < rp.size - 1) {
-                dy *= 2
-                dx *= 2
-            }
+            if (lvl < rp.size - 1) { dy *= 2; dx *= 2 }
             val pre = shift(mp[lvl], dy, dx)
             val search = if (lvl == rp.size - 1) searchTop else searchFine
             val stride = if (rp[lvl].w * rp[lvl].h > BIG_LEVEL_PIXELS) 2 else 1
             val (sy, sx) = bestShift(rp[lvl], pre, search, stride)
-            dy += sy
-            dx += sx
+            dy += sy; dx += sx
         }
         return Pair(dy, dx)
     }
@@ -193,9 +198,10 @@ internal object Align {
      */
     fun findSimilarity(ref: Plane, mov: Plane): SimilarityTransform {
         require(ref.w == mov.w && ref.h == mov.h)
-        val (dy, dx) = findShift(ref, mov)
+        // Build each detail map once and reuse it for translation and similarity refinement.
         val refDetailFull = detailMap(ref)
         val movDetailFull = detailMap(mov)
+        val (dy, dx) = findShiftFromDetails(refDetailFull, movDetailFull)
         var refSmall = refDetailFull
         var movSmall = movDetailFull
         var factor = 1
@@ -207,7 +213,8 @@ internal object Align {
 
         val initial = SimilarityTransform(dy.toFloat() / factor, dx.toFloat() / factor, 0f, 1f)
         var best = initial
-        var bestScore = similarityScore(refSmall, movSmall, initial)
+        val initialScore = similarityScore(refSmall, movSmall, initial)
+        var bestScore = initialScore
         // Search a compact coarse grid first. The old 9-angle x 7-scale grid followed by an
         // 9x9 refinement evaluated 144 full-image correlation candidates per frame. On budget
         // CPUs this dominated JPEG HDR even though the transform range is intentionally tiny.
@@ -238,7 +245,7 @@ internal object Align {
         }
 
         // Keep pure translation when the scene contains too little texture to justify a rotation/scale fit.
-        val improvement = bestScore - similarityScore(refSmall, movSmall, initial)
+        val improvement = bestScore - initialScore
         if (improvement < 0.0015f) best = initial
         return best.copy(dx = best.dx * factor, dy = best.dy * factor)
     }

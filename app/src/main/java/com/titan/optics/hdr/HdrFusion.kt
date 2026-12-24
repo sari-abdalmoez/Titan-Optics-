@@ -8,7 +8,8 @@ import kotlin.math.sqrt
 /**
  * Multi-exposure fusion into one radiance image, then global tone mapping.
  *
- * Each frame is linearised and divided by its measured exposure, so all frames share one radiance scale.
+ * Each JPEG is linearised and exposure-normalised using measured metadata with a robust overlap calibration,
+ * because ISP-rendered JPEG values are not a perfect inverse of sensor exposure.
  * Clipped and black samples get zero weight. Per pixel, a consensus radiance is taken (median), and any
  * sample that disagrees with it by more than GHOST_K standard deviations is rejected as a moving object.
  * The surviving samples are averaged, weighted by their exposure for signal-to-noise.
@@ -33,9 +34,18 @@ internal object HdrFusion {
      * @param exposures relative exposure of each frame (measured exposure time times ISO). Any scale.
      * @param ghost enable ghost rejection.
      */
-    fun fuse(frames: List<FloatArray>, exposures: FloatArray, w: Int, h: Int, ghost: Boolean = true): Result {
+    fun fuse(
+        frames: List<FloatArray>,
+        exposures: FloatArray,
+        w: Int,
+        h: Int,
+        ghost: Boolean = true,
+        referenceIndex: Int = exposures.indices.minByOrNull { kotlin.math.abs(exposures[it] - 1f) } ?: 0
+    ): Result {
         require(frames.isNotEmpty() && frames.size == exposures.size)
         require(exposures.all { it > 0f && it.isFinite() })
+        require(referenceIndex in frames.indices)
+        require(w > 0 && h > 0 && frames.all { it.size == w * h * 3 })
         val n = frames.size
         val pixels = w * h
         val out = FloatArray(pixels * 3)
@@ -43,6 +53,10 @@ internal object HdrFusion {
         var rejected = 0L
         var fallback = 0L
         val tMin = exposures.min()
+        // Camera JPEGs are already tone-mapped by the ISP. Exposure metadata is a useful prior,
+        // but it is not a reliable inverse of that nonlinear rendering. Calibrate each JPEG against
+        // the reference from shared, unsaturated mid-tone pixels before radiance-like fusion.
+        val frameScales = estimateJpegScales(frames, exposures, referenceIndex, w, h)
 
         val rad = FloatArray(n * 3)          // per frame radiance RGB for the current pixel
         val radLuma = FloatArray(n)
@@ -62,9 +76,10 @@ internal object HdrFusion {
                 weight[k] = hat(encLuma)
                 valid[k] = weight[k] > 0f
                 if (valid[k]) nValid++
-                val lr = ColorMath.toLinear(er) / exposures[k]
-                val lg = ColorMath.toLinear(eg) / exposures[k]
-                val lb = ColorMath.toLinear(eb) / exposures[k]
+                val scale = frameScales[k]
+                val lr = ColorMath.toLinear(er) * scale
+                val lg = ColorMath.toLinear(eg) * scale
+                val lb = ColorMath.toLinear(eb) * scale
                 rad[k * 3] = lr
                 rad[k * 3 + 1] = lg
                 rad[k * 3 + 2] = lb
@@ -95,7 +110,7 @@ internal object HdrFusion {
                     km = k
                 }
             }
-            val varMedian = varOf(exposures[km], consensus)
+            val varMedian = varOf(1f / frameScales[km], consensus)
 
             var sumW = 0.0
             var sumR = 0.0
@@ -105,13 +120,15 @@ internal object HdrFusion {
                 if (!valid[k]) continue
                 samples++
                 if (ghost && nValid >= 3) {
-                    val limit = GHOST_K * sqrt(varOf(exposures[k], consensus) + varMedian)
+                    val limit = GHOST_K * sqrt(varOf(1f / frameScales[k], consensus) + varMedian)
                     if (abs(radLuma[k] - consensus) > limit) {
                         rejected++
                         continue
                     }
                 }
-                val wk = weight[k].toDouble() * exposures[k]
+                // sqrt exposure weighting favors the cleaner long-exposure sample without letting
+                // one long frame dominate the colour and detail of the entire pixel.
+                val wk = weight[k].toDouble() * sqrt(exposures[k].toDouble().coerceAtLeast(1e-6))
                 sumW += wk
                 sumR += wk * rad[k * 3]
                 sumG += wk * rad[k * 3 + 1]
@@ -148,10 +165,83 @@ internal object HdrFusion {
         return n * n + r * r
     }
 
+    /** Median for the 2-5 bracket samples. Insertion sort is cheaper than Arrays.sort per image pixel. */
     private fun median(a: FloatArray, n: Int): Float {
-        java.util.Arrays.sort(a, 0, n)
+        if (n <= 0) return 0f
+        for (i in 1 until n) {
+            val value = a[i]
+            var j = i - 1
+            while (j >= 0 && a[j] > value) {
+                a[j + 1] = a[j]
+                j--
+            }
+            a[j + 1] = value
+        }
         val mid = n / 2
         return if (n % 2 == 1) a[mid] else 0.5f * (a[mid - 1] + a[mid])
+    }
+
+    /**
+     * Estimate exposure scale from robust overlap ratios between the reference JPEG and each frame.
+     * Only pixels that are neither near black nor near clipping in both JPEGs participate. A 20% log-space
+     * metadata prior stabilizes scenes with little overlap; the image estimate remains dominant when usable.
+     */
+    private fun estimateJpegScales(
+        frames: List<FloatArray>,
+        exposures: FloatArray,
+        referenceIndex: Int,
+        w: Int,
+        h: Int
+    ): FloatArray {
+        val scales = FloatArray(frames.size) { 1f }
+        val reference = frames[referenceIndex]
+        val pixels = w * h
+        val step = max(1, kotlin.math.sqrt(pixels / 12000.0).toInt())
+        for (k in frames.indices) {
+            val metadataScale = (1f / exposures[k]).coerceIn(1f / 64f, 64f)
+            if (k == referenceIndex) {
+                scales[k] = 1f
+                continue
+            }
+            val frame = frames[k]
+            val ratios = FloatArray((pixels + step * step - 1) / (step * step) + 1)
+            var count = 0
+            var y = step / 2
+            while (y < h) {
+                var x = step / 2
+                while (x < w) {
+                    val i = (y * w + x) * 3
+                    val rr = reference[i]; val rg = reference[i + 1]; val rb = reference[i + 2]
+                    val fr = frame[i]; val fg = frame[i + 1]; val fb = frame[i + 2]
+                    val refY = ColorMath.lumaLinear(ColorMath.toLinear(rr), ColorMath.toLinear(rg), ColorMath.toLinear(rb))
+                    val frameY = ColorMath.lumaLinear(ColorMath.toLinear(fr), ColorMath.toLinear(fg), ColorMath.toLinear(fb))
+                    val refEncoded = ColorMath.lumaEncoded(rr, rg, rb)
+                    val frameEncoded = ColorMath.lumaEncoded(fr, fg, fb)
+                    if (refEncoded in 0.07f..0.86f && frameEncoded in 0.07f..0.86f &&
+                        refY > 0.003f && frameY > 0.003f) {
+                        val ratio = refY / frameY
+                        if (ratio.isFinite() && ratio in 1f / 64f..64f) ratios[count++] = ratio
+                    }
+                    x += step
+                }
+                y += step
+            }
+            if (count >= 48) {
+                java.util.Arrays.sort(ratios, 0, count)
+                val measured = if (count and 1 == 1) ratios[count / 2]
+                    else 0.5f * (ratios[count / 2 - 1] + ratios[count / 2])
+                val bounded = measured.coerceIn(metadataScale * 0.5f, metadataScale * 2f)
+                val calibrated = kotlin.math.exp(
+                    0.80 * kotlin.math.ln(bounded.toDouble()) + 0.20 * kotlin.math.ln(metadataScale.toDouble())
+                ).toFloat()
+                scales[k] = calibrated.coerceIn(1f / 64f, 64f)
+                android.util.Log.d("TitanHdrPerf", "jpegScale frame=$k metadata=$metadataScale measured=$measured used=${scales[k]} samples=$count")
+            } else {
+                scales[k] = metadataScale
+                android.util.Log.d("TitanHdrPerf", "jpegScale frame=$k metadataFallback=$metadataScale overlapSamples=$count")
+            }
+        }
+        return scales
     }
 
     // ---- Tone mapping anchored to the reference frame ---------------------------------------------
@@ -161,15 +251,18 @@ internal object HdrFusion {
     // mid-tones, so the reference frame's own colour rendering is kept there, a soft shoulder keeps
     // highlights below clipping, and a toe lifts shadows.
 
-    private const val KNEE = 0.35f
-    private const val TOE_AMOUNT = 1.2f
-    private const val TOE_WIDTH = 0.04f
+    // Keep the mid-tones close to the camera's normal JPEG. A wider, gentler toe lifts the wall/ground
+    // without crushing colour; the shoulder now starts near the upper range instead of darkening mid-highs.
+    private const val KNEE = 0.88f
+    private const val SHOULDER = 3.20f
+    private const val TOE_AMOUNT = 1.70f
+    private const val TOE_WIDTH = 0.05f
 
     fun toneCurve(l: Float): Float {
         val lifted = l * (1f + TOE_AMOUNT * kotlin.math.exp(-l / TOE_WIDTH))
         if (lifted <= KNEE) return lifted
         val u = lifted - KNEE
-        return KNEE + (1f - KNEE) * u / (u + (1f - KNEE))
+        return KNEE + (1f - KNEE) * u / (u + SHOULDER)
     }
 
     internal fun smoothstep(a: Float, b: Float, x: Float): Float {
@@ -214,6 +307,9 @@ internal object HdrFusion {
             val gainA = lt / maxOf(lref, 1e-6f)
             val gainB = lt / maxOf(l, 1e-9f)
             val wA = smoothstep(0.02f, 0.08f, encLuma) * (1f - smoothstep(0.80f, 0.95f, encLuma))
+            // Preserve the reference ISP colour in reliable midtones, but restore chroma from
+            // the fused bracket when the reference is clipped or too dark. Each channel is blended
+            // in linear light; clipping happens only after the blend, not before colour recovery.
             ratio[i] = (wA * lr * gainA + (1f - wA) * rr * gainB).coerceIn(0f, 1f) / maxOf(lr, 1e-3f)
             ratio[i + 1] = (wA * lg * gainA + (1f - wA) * rg * gainB).coerceIn(0f, 1f) / maxOf(lg, 1e-3f)
             ratio[i + 2] = (wA * lb * gainA + (1f - wA) * rb * gainB).coerceIn(0f, 1f) / maxOf(lb, 1e-3f)

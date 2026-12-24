@@ -34,8 +34,8 @@ import kotlin.math.min
  */
 object TitanAiSceneAnalyzer {
     private const val TAG = "TitanAiScene"
-    const val MASK_W = 128
-    const val MASK_H = 96
+    const val MASK_W = 192
+    const val MASK_H = 144
     private const val MIDRANGE_ANALYSIS_EDGE = 720
     private const val HIGHEND_ANALYSIS_EDGE = 1080
     private const val TASK_TIMEOUT_MS = 2_200L
@@ -48,6 +48,8 @@ object TitanAiSceneAnalyzer {
         val faceMask: Bitmap,
         val hairMask: Bitmap,
         val personMask: Bitmap,
+        /** Packed RGBA scene probabilities: R=sky, G=vegetation, B=architecture. */
+        val sceneMask: Bitmap,
         val scene: Scene,
         val faceCount: Int,
         val labels: List<String>
@@ -138,6 +140,9 @@ object TitanAiSceneAnalyzer {
                         if (analysisBitmap !== source && !analysisBitmap.isRecycled) analysisBitmap.recycle()
                         inferenceBusy.set(false)
                     }
+                    // The outstanding ML tasks still own the proxy. Do not read it or create masks
+                    // while the completion callback may recycle it on another thread.
+                    return null
                 }
             }
 
@@ -162,8 +167,14 @@ object TitanAiSceneAnalyzer {
             else grayMask(IntArray(MASK_W * MASK_H))
             val personMask = if (segmentPerson) buildPersonMask(rotation, segmentation) else grayMask(IntArray(MASK_W * MASK_H))
             val names = labels.map { it.text.lowercase(Locale.ROOT) }
+            val labelScores = labels.associate { it.text.lowercase(Locale.ROOT) to it.confidence }
+            val sceneMask = SceneSemanticSegmenter.segment(
+                context.applicationContext, analysisBitmap, rotation, MASK_W, MASK_H
+            ) ?: buildSceneMask(analysisBitmap, rotation, labelScores, segmentation)
             val scene = classifyScene(names, faces.size)
-            return Result(faceMask, hairMask, personMask, scene, faces.size, names)
+            val coverage = sceneMaskCoverage(sceneMask)
+            Log.i(TAG, "regionMasks sky=${coverage[0]} vegetation=${coverage[1]} architecture=${coverage[2]}")
+            return Result(faceMask, hairMask, personMask, sceneMask, scene, faces.size, names)
         } catch (e: OutOfMemoryError) {
             Log.w(TAG, "AI scene analysis skipped by memory pressure")
             return null
@@ -262,6 +273,100 @@ object TitanAiSceneAnalyzer {
     private fun rotate(bitmap: Bitmap, degrees: Int): Bitmap {
         val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
         return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }
+
+    /**
+     * Builds soft region masks from ML Kit scene-label confidence plus per-pixel color/spatial evidence.
+     * ML Kit Image Labeling is not semantic segmentation, so this deliberately stays conservative:
+     * a class prior alone never paints a full image region. A dedicated ADE20K model can replace this
+     * composer when its TFLite asset is supplied; the current path is local, bounded, and has no new model download.
+     */
+    private fun buildSceneMask(
+        bitmap: Bitmap,
+        rotation: Int,
+        labels: Map<String, Float>,
+        person: SegmentationMask?
+    ): Bitmap {
+        val sourceW = bitmap.width
+        val sourceH = bitmap.height
+        val source = IntArray(sourceW * sourceH)
+        bitmap.getPixels(source, 0, sourceW, 0, 0, sourceW, sourceH)
+        val personValues = person?.let { mask ->
+            runCatching {
+                val buffer = mask.buffer.duplicate().order(mask.buffer.order()).apply { position(0) }
+                FloatArray(mask.width * mask.height).also { buffer.asFloatBuffer().get(it) }
+            }.getOrNull()
+        }
+        val personW = person?.width ?: 0
+        val personH = person?.height ?: 0
+        fun labelScore(keys: Set<String>): Float = labels.entries
+            .filter { (name, _) -> keys.any { key -> name == key || name.contains(key) } }
+            .maxOfOrNull { it.value }?.coerceIn(0f, 1f) ?: 0f
+        val skyLabel = labelScore(setOf("sky", "cloud"))
+        val vegetationLabel = labelScore(setOf("tree", "plant", "grass", "vegetation", "flower", "forest", "leaf"))
+        val architectureLabel = labelScore(setOf("building", "architecture", "wall", "house", "brick", "concrete", "bridge"))
+        val pixels = IntArray(MASK_W * MASK_H)
+        val hsv = FloatArray(3)
+        for (y in 0 until MASK_H) for (x in 0 until MASK_W) {
+            val (u, v) = rawToUpright((x + 0.5f) / MASK_W, (y + 0.5f) / MASK_H, rotation)
+            val sx = (u * (sourceW - 1)).toInt().coerceIn(0, sourceW - 1)
+            val sy = (v * (sourceH - 1)).toInt().coerceIn(0, sourceH - 1)
+            val c = source[sy * sourceW + sx]
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            Color.colorToHSV(c, hsv)
+            val saturation = hsv[1]
+            val value = hsv[2] * 255f
+            val maxChannel = max(r, max(g, b)).toFloat()
+            val minChannel = min(r, min(g, b)).toFloat()
+            val upperPrior = 1f - smoothStep(0.40f, 0.82f, v)
+            val blueEvidence = smoothStep(4f, 28f, (b - r).toFloat()) * smoothStep(0.10f, 0.34f, saturation)
+            val cloudEvidence = smoothStep(150f, 220f, value) * (1f - smoothStep(0.08f, 0.28f, saturation))
+            val skyEvidence = max(blueEvidence, cloudEvidence * 0.78f)
+            val sky = (upperPrior * skyEvidence * (0.72f + 0.28f * skyLabel.coerceIn(0f, 1f)))
+                .coerceIn(0f, 1f)
+
+            val greenDominance = smoothStep(2f, 34f, g - max(r, b).toFloat())
+            val greenHue = if (hsv[0] in 28f..170f) 1f else 0.12f
+            val vegetationEvidence = greenDominance * greenHue * smoothStep(0.12f, 0.36f, saturation)
+            val vegetationGate = if (vegetationLabel >= 0.20f) 0.58f + 0.42f * smoothStep(0.20f, 0.65f, vegetationLabel) else 0.36f
+            val vegetation = (vegetationEvidence * vegetationGate * (1f - sky * 0.85f)).coerceIn(0f, 1f)
+
+            val neutralSurface = 1f - smoothStep(0.10f, 0.34f, saturation)
+            val brickSurface = (1f - smoothStep(0f, 26f, kotlin.math.abs(hsv[0] - 15f))) *
+                smoothStep(0.18f, 0.38f, saturation) * (1f - smoothStep(0.72f, 0.95f, saturation))
+            // Include dim neutral masonry too; dark walls are exactly the regions HDR should not crush.
+            val midSurface = (0.52f + 0.48f * smoothStep(12f, 62f, value)) *
+                (1f - smoothStep(220f, 248f, value))
+            val lowerPrior = smoothStep(0.22f, 0.50f, v)
+            val architectureGate = smoothStep(0.16f, 0.58f, architectureLabel)
+            val architecture = (max(neutralSurface * 0.72f, brickSurface * 0.62f) * midSurface *
+                lowerPrior * architectureGate * (1f - sky * 0.9f) * (1f - vegetation * 0.75f)).coerceIn(0f, 1f)
+
+            val personProbability = if (personValues != null && personW > 0 && personH > 0)
+                sample(personValues, personW, personH, u, v).coerceIn(0f, 1f) else 0f
+            val protect = (1f - smoothStep(0.15f, 0.78f, personProbability) * 0.92f).coerceIn(0f, 1f)
+            val sr = (sky * protect * 255f + 0.5f).toInt().coerceIn(0, 255)
+            val vg = (vegetation * protect * 255f + 0.5f).toInt().coerceIn(0, 255)
+            val ar = (architecture * protect * 255f + 0.5f).toInt().coerceIn(0, 255)
+            pixels[y * MASK_W + x] = Color.argb(255, sr, vg, ar)
+        }
+        return Bitmap.createBitmap(MASK_W, MASK_H, Bitmap.Config.ARGB_8888).apply {
+            setPixels(pixels, 0, MASK_W, 0, 0, MASK_W, MASK_H)
+        }
+    }
+
+    private fun sceneMaskCoverage(mask: Bitmap): IntArray {
+        val pixels = IntArray(mask.width * mask.height)
+        mask.getPixels(pixels, 0, mask.width, 0, 0, mask.width, mask.height)
+        val sums = LongArray(3)
+        for (c in pixels) {
+            sums[0] += (c ushr 16) and 0xFF
+            sums[1] += (c ushr 8) and 0xFF
+            sums[2] += c and 0xFF
+        }
+        return IntArray(3) { (sums[it] / pixels.size.coerceAtLeast(1)).toInt() }
     }
 
     private fun buildFaceMask(

@@ -114,7 +114,7 @@ object HdrPipeline {
         check()
         val refExposure = exposures[referenceIndex]
         val rel = FloatArray(exposures.size) { exposures[it] / refExposure }
-        val fused = HdrFusion.fuse(rgbs, rel, w, h, ghost = true)
+        val fused = HdrFusion.fuse(rgbs, rel, w, h, ghost = true, referenceIndex = referenceIndex)
 
         reportStage("Tone mapping")
         check()

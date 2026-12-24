@@ -204,6 +204,25 @@ class HdrPipelineTest {
         assertEquals("highlight blue/red", 0.8, median(blueOverRed), 0.08)
     }
 
+    @Test
+    fun jpegScaleCalibrationCorrectsSmallMetadataMismatchFromImageOverlap() {
+        val truth = scene()
+        val actualExposure = floatArrayOf(1f, 0.125f, 1f / 64f)
+        // Simulate AE metadata drifting slightly from the JPEG's observed mid-tone exposure.
+        val measuredMetadata = floatArrayOf(1f, 0.14f, 0.02f)
+        val rnd = Random(19)
+        val frames = actualExposure.map { capture(truth, it, rnd) }
+        val result = HdrFusion.fuse(frames, measuredMetadata, w, h, ghost = true, referenceIndex = 0)
+        val relativeErrors = ArrayList<Double>()
+        for (p in 0 until w * h) {
+            val expected = lumaOf(truth, p)
+            val actual = lumaOf(result.radiance, p)
+            if (expected in 0.1f..8f) relativeErrors.add(abs(actual - expected).toDouble() / expected)
+        }
+        assertTrue("overlap calibration samples", relativeErrors.size > 500)
+        assertTrue("median radiance error", median(relativeErrors) < 0.08)
+    }
+
     private fun packRgb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
 
     @Test

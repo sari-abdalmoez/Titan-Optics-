@@ -175,6 +175,7 @@ object GlPhotoProcessor {
                             tileFace = cropProxy(aiHints?.faceMask, region, w, h)
                             tileHair = cropProxy(aiHints?.hairMask, region, w, h)
                             tilePerson = cropProxy(aiHints?.personMask, region, w, h)
+                            tileScene = cropProxy(aiHints?.sceneMask, region, w, h)
 
                             val useNaf = nafNetEnabled && stats.p50 < 105
                             restored = if (useNaf) NafNetGpuDenoiser.restore(
@@ -182,7 +183,7 @@ object GlPhotoProcessor {
                             ) else null
                             val renderSource = restored ?: sourceTile
                             val baseTile = tileBase ?: error("Base proxy tile decode failed")
-                            val draw = gl.draw(renderSource, baseTile, tileFace, tileHair, tilePerson, tone, grade, tuning, portraitEnabled)
+                            val draw = gl.draw(renderSource, baseTile, tileFace, tileHair, tilePerson, tileScene, tone, grade, tuning, portraitEnabled)
 
                             // Only the core is copied. The 24px context border lets the spatial filter
                             // see real neighboring pixels and prevents seams between independently processed tiles.
@@ -197,6 +198,7 @@ object GlPhotoProcessor {
                             tileFace?.takeIf { !it.isRecycled }?.recycle()
                             tileHair?.takeIf { !it.isRecycled }?.recycle()
                             tilePerson?.takeIf { !it.isRecycled }?.recycle()
+                            tileScene?.takeIf { !it.isRecycled }?.recycle()
                             restored?.takeIf { !it.isRecycled }?.recycle()
                         }
                         x += CORE_TILE
@@ -216,6 +218,7 @@ object GlPhotoProcessor {
             aiHints?.faceMask?.takeIf { !it.isRecycled }?.recycle()
             aiHints?.hairMask?.takeIf { !it.isRecycled }?.recycle()
             aiHints?.personMask?.takeIf { !it.isRecycled }?.recycle()
+            aiHints?.sceneMask?.takeIf { !it.isRecycled }?.recycle()
             base?.takeIf { !it.isRecycled }?.recycle()
             output?.takeIf { !it.isRecycled }?.recycle()
             small.takeIf { !it.isRecycled }?.recycle()
@@ -361,7 +364,7 @@ object GlPhotoProcessor {
         private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
         private var context: EGLContext = EGL14.EGL_NO_CONTEXT
         private var surface: EGLSurface = EGL14.EGL_NO_SURFACE
-        private val ids = IntArray(6)
+        private val ids = IntArray(7)
         private var program = 0
         private var outTex = 0
         private var fbo = 0
@@ -404,6 +407,7 @@ object GlPhotoProcessor {
             faceMask: Bitmap?,
             hairMask: Bitmap?,
             personMask: Bitmap?,
+            sceneMask: Bitmap?,
             tone: ToneParams,
             grade: GradeParams,
             tuning: SceneTuning,
@@ -417,7 +421,7 @@ object GlPhotoProcessor {
             if (program == 0) program = program(VERTEX, FRAGMENT)
             // Allocate GL object names once; texImage2D below replaces storage for each differently sized tile.
             if (ids[0] == 0) {
-                GLES20.glGenTextures(6, ids, 0)
+                GLES20.glGenTextures(7, ids, 0)
                 srcTex = ids[0]; baseTex = ids[1]; outTex = ids[2]
                 faceMaskTex = ids[3]; personMaskTex = ids[4]
                 val framebufferIds = IntArray(1)
@@ -425,6 +429,7 @@ object GlPhotoProcessor {
                 fbo = framebufferIds[0]
             }
             val hairMaskTex = ids[5]
+            val sceneMaskTex = ids[6]
             check(fbo != 0 && ids.all { it != 0 }) { "could not allocate photo GL resources" }
 
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
@@ -439,22 +444,24 @@ object GlPhotoProcessor {
             filters()
             GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
 
-            val blankMask = if (faceMask == null || hairMask == null || personMask == null) {
+            val blankMask = if (faceMask == null || hairMask == null || personMask == null || sceneMask == null) {
                 Bitmap.createBitmap(TitanAiSceneAnalyzer.MASK_W, TitanAiSceneAnalyzer.MASK_H, Bitmap.Config.ARGB_8888).apply {
                     eraseColor(Color.BLACK)
                 }
             } else null
-            val fallbackMask = blankMask ?: faceMask ?: hairMask ?: personMask
-                ?: throw IllegalStateException("No mask texture fallback")
+            val empty = blankMask
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, faceMaskTex)
             filters()
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, faceMask ?: fallbackMask, 0)
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, faceMask ?: empty!!, 0)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, personMaskTex)
             filters()
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, personMask ?: fallbackMask, 0)
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, personMask ?: empty!!, 0)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, hairMaskTex)
             filters()
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, hairMask ?: fallbackMask, 0)
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, hairMask ?: empty!!, 0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sceneMaskTex)
+            filters()
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, sceneMask ?: empty!!, 0)
             blankMask?.recycle()
 
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
@@ -477,6 +484,7 @@ object GlPhotoProcessor {
             bindUnit(2, faceMaskTex, "uFaceMask")
             bindUnit(3, personMaskTex, "uPersonMask")
             bindUnit(4, hairMaskTex, "uHairMask")
+            bindUnit(5, sceneMaskTex, "uSceneMask")
             GLES20.glUniform4f(GLES20.glGetUniformLocation(program, "uTone"), tone.lift, tone.highlight, tone.knee, tone.strength)
             GLES20.glUniform2f(GLES20.glGetUniformLocation(program, "uContrastLift"), grade.contrast, grade.lift)
             GLES20.glUniform3f(GLES20.glGetUniformLocation(program, "uLook"), grade.look[0], grade.look[1], grade.look[2])
@@ -564,7 +572,7 @@ object GlPhotoProcessor {
                     context != EGL14.EGL_NO_CONTEXT && EGL14.eglGetCurrentContext() == context
                 if (contextCurrent) {
                     if (fbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
-                    if (ids.any { it != 0 }) GLES20.glDeleteTextures(6, ids, 0)
+                    if (ids.any { it != 0 }) GLES20.glDeleteTextures(7, ids, 0)
                     if (program != 0) GLES20.glDeleteProgram(program)
                 }
                 if (display != EGL14.EGL_NO_DISPLAY) {
@@ -603,6 +611,7 @@ object GlPhotoProcessor {
         uniform sampler2D uFaceMask;
         uniform sampler2D uPersonMask;
         uniform sampler2D uHairMask;
+        uniform sampler2D uSceneMask;
         uniform vec4 uTone;
         uniform vec2 uContrastLift;
         uniform vec3 uLook;
@@ -683,6 +692,17 @@ object GlPhotoProcessor {
             float g = clamp(mapBase(b) / b, 0.55, 1.8);
             g = pow(g, uTone.w);
             c *= g;
+
+            // Packed scene probabilities: R=sky, G=vegetation, B=architecture. Apply a shared
+            // luminance gain only; never tint RGB channels independently (prevents purple/green casts).
+            vec3 regions = texture2D(uSceneMask, vTex).rgb;
+            float currentY = luma(c);
+            float shadowRegion = 1.0 - smoothstep(0.20, 0.58, currentY);
+            float architectureLift = regions.b * shadowRegion * 0.15;
+            float vegetationLift = regions.g * shadowRegion * 0.065;
+            float skyRollOff = regions.r * smoothstep(0.62, 0.94, currentY) * 0.075;
+            float regionGain = clamp(1.0 + architectureLift + vegetationLift - skyRollOff, 0.94, 1.16);
+            c *= regionGain;
 
             // Veil removal, then local contrast around the tone-mapped local mean (luma only, so hue is kept).
             c = max((c - vec3(uDehaze.x)) / max(1.0 - uDehaze.x, 0.6), vec3(0.0));
