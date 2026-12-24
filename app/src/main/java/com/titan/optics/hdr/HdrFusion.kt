@@ -235,10 +235,8 @@ internal object HdrFusion {
                     0.80 * kotlin.math.ln(bounded.toDouble()) + 0.20 * kotlin.math.ln(metadataScale.toDouble())
                 ).toFloat()
                 scales[k] = calibrated.coerceIn(1f / 64f, 64f)
-                android.util.Log.d("TitanHdrPerf", "jpegScale frame=$k metadata=$metadataScale measured=$measured used=${scales[k]} samples=$count")
             } else {
                 scales[k] = metadataScale
-                android.util.Log.d("TitanHdrPerf", "jpegScale frame=$k metadataFallback=$metadataScale overlapSamples=$count")
             }
         }
         return scales
