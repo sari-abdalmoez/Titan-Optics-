@@ -296,4 +296,22 @@ class HdrPipelineTest {
         assertTrue("five-frame equal-exposure stack should reduce average noise", mergedError < singleError)
     }
 
+    @Test
+    fun allClippedFallbackKeepsTheChosenFrameChroma() {
+        val f0 = floatArrayOf(0.995f, 0.990f, 0.998f)
+        val f1 = floatArrayOf(0.980f, 0.940f, 0.970f)
+        val result = HdrFusion.fuse(listOf(f0, f1), floatArrayOf(1f, 0.5f), 1, 1, ghost = false)
+        assertTrue("fallback keeps colour separation", abs(result.radiance[0] - result.radiance[1]) > 0.01f)
+        assertTrue("fallback is finite", result.radiance.all { it.isFinite() })
+    }
+
+    @Test
+    fun deepShadowGainIsSharedAcrossRgbToAvoidColourCast() {
+        val reference = floatArrayOf(0.025f, 0.018f, 0.032f)
+        val radiance = floatArrayOf(0.012f, 0.009f, 0.016f)
+        val anchored = HdrFusion.anchored(radiance, reference, 1, 1)
+        assertEquals(anchored.ratio[0], anchored.ratio[1], 1e-6f)
+        assertEquals(anchored.ratio[1], anchored.ratio[2], 1e-6f)
+    }
+
 }

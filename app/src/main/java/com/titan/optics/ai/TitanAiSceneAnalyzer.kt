@@ -340,7 +340,10 @@ object TitanAiSceneAnalyzer {
             val midSurface = (0.52f + 0.48f * smoothStep(12f, 62f, value)) *
                 (1f - smoothStep(220f, 248f, value))
             val lowerPrior = smoothStep(0.22f, 0.50f, v)
-            val architectureGate = smoothStep(0.16f, 0.58f, architectureLabel)
+            // ML Kit image labels are whole-image classification, not pixel segmentation. A weak
+            // "wall/building" label must therefore not zero the masonry mask: use it only as a
+            // modest confidence multiplier over the local material/position evidence.
+            val architectureGate = 0.62f + 0.38f * smoothStep(0.08f, 0.52f, architectureLabel)
             val architecture = (max(neutralSurface * 0.72f, brickSurface * 0.62f) * midSurface *
                 lowerPrior * architectureGate * (1f - sky * 0.9f) * (1f - vegetation * 0.75f)).coerceIn(0f, 1f)
 

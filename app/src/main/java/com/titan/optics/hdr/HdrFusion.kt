@@ -52,7 +52,6 @@ internal object HdrFusion {
         var samples = 0L
         var rejected = 0L
         var fallback = 0L
-        val tMin = exposures.min()
         // Camera JPEGs are already tone-mapped by the ISP. Exposure metadata is a useful prior,
         // but it is not a reliable inverse of that nonlinear rendering. Calibrate each JPEG against
         // the reference from shared, unsaturated mid-tone pixels before radiance-like fusion.
@@ -87,11 +86,20 @@ internal object HdrFusion {
             }
 
             if (nValid == 0) {
-                // Every frame clipped or black: report the best lower bound from the shortest exposure.
-                val v = SAT / tMin
-                out[base] = v
-                out[base + 1] = v
-                out[base + 2] = v
+                // No frame has a fully reliable luma sample. Keep the chroma from the least
+                // clipped / least crushed candidate instead of replacing the pixel with neutral
+                // grey (which creates desaturation and colour discontinuities at HDR boundaries).
+                var bestFrame = 0
+                var bestScore = Float.MAX_VALUE
+                for (k in 0 until n) {
+                    val score = kotlin.math.abs(ColorMath.lumaEncoded(
+                        frames[k][base], frames[k][base + 1], frames[k][base + 2]
+                    ) - 0.50f)
+                    if (score < bestScore) { bestScore = score; bestFrame = k }
+                }
+                out[base] = rad[bestFrame * 3]
+                out[base + 1] = rad[bestFrame * 3 + 1]
+                out[base + 2] = rad[bestFrame * 3 + 2]
                 fallback++
                 continue
             }
@@ -139,12 +147,18 @@ internal object HdrFusion {
                 out[base + 1] = (sumG / sumW).toFloat()
                 out[base + 2] = (sumB / sumW).toFloat()
             } else {
-                // No sample survived rejection (cannot happen while the median sample itself is kept,
-                // but kept for safety): same lower-bound fallback as the prototype.
-                val v = SAT / tMin
-                out[base] = v
-                out[base + 1] = v
-                out[base + 2] = v
+                // Defensive path: retain the best bracket sample's colour rather than neutral grey.
+                var bestFrame = 0
+                var bestScore = Float.MAX_VALUE
+                for (k in 0 until n) {
+                    val score = kotlin.math.abs(ColorMath.lumaEncoded(
+                        frames[k][base], frames[k][base + 1], frames[k][base + 2]
+                    ) - 0.50f)
+                    if (score < bestScore) { bestScore = score; bestFrame = k }
+                }
+                out[base] = rad[bestFrame * 3]
+                out[base + 1] = rad[bestFrame * 3 + 1]
+                out[base + 2] = rad[bestFrame * 3 + 2]
                 fallback++
             }
         }
@@ -235,8 +249,10 @@ internal object HdrFusion {
                     0.80 * kotlin.math.ln(bounded.toDouble()) + 0.20 * kotlin.math.ln(metadataScale.toDouble())
                 ).toFloat()
                 scales[k] = calibrated.coerceIn(1f / 64f, 64f)
+                android.util.Log.d("TitanHdrPerf", "jpegScale frame=$k metadata=$metadataScale measured=$measured used=${scales[k]} samples=$count")
             } else {
                 scales[k] = metadataScale
+                android.util.Log.d("TitanHdrPerf", "jpegScale frame=$k metadataFallback=$metadataScale overlapSamples=$count")
             }
         }
         return scales
@@ -308,10 +324,20 @@ internal object HdrFusion {
             // Preserve the reference ISP colour in reliable midtones, but restore chroma from
             // the fused bracket when the reference is clipped or too dark. Each channel is blended
             // in linear light; clipping happens only after the blend, not before colour recovery.
-            ratio[i] = (wA * lr * gainA + (1f - wA) * rr * gainB).coerceIn(0f, 1f) / maxOf(lr, 1e-3f)
-            ratio[i + 1] = (wA * lg * gainA + (1f - wA) * rg * gainB).coerceIn(0f, 1f) / maxOf(lg, 1e-3f)
-            ratio[i + 2] = (wA * lb * gainA + (1f - wA) * rb * gainB).coerceIn(0f, 1f) / maxOf(lb, 1e-3f)
-            for (c in 0 until 3) ratio[i + c] = ratio[i + c].coerceIn(0f, 6f)
+            if (encLuma < 0.16f) {
+                // In deep shadows, independent channel ratios amplify tiny blue/red values and
+                // can produce magenta/green casts. Lift the original pixel with one shared gain;
+                // this preserves its measured chroma while the fused radiance sets brightness.
+                val sharedGain = (lt / maxOf(lref, 0.012f)).coerceIn(0.72f, 5.0f)
+                ratio[i] = sharedGain
+                ratio[i + 1] = sharedGain
+                ratio[i + 2] = sharedGain
+            } else {
+                ratio[i] = (wA * lr * gainA + (1f - wA) * rr * gainB).coerceIn(0f, 1f) / maxOf(lr, 1e-3f)
+                ratio[i + 1] = (wA * lg * gainA + (1f - wA) * rg * gainB).coerceIn(0f, 1f) / maxOf(lg, 1e-3f)
+                ratio[i + 2] = (wA * lb * gainA + (1f - wA) * rb * gainB).coerceIn(0f, 1f) / maxOf(lb, 1e-3f)
+                for (c in 0 until 3) ratio[i + c] = ratio[i + c].coerceIn(0f, 6f)
+            }
         }
         return Anchored(ratio, refLuma)
     }

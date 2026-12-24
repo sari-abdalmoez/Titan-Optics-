@@ -84,20 +84,34 @@ object NafNetGpuDenoiser {
                         val output = state.outputs[0].readFloat()
                         if (output.size != input.size) throw IllegalStateException("Unexpected NAFNet output tensor")
                         for (i in restoredPixels.indices) {
-                            val rValue = if (output[i].isFinite()) output[i].coerceIn(0f, 1f) else input[i]
-                            val gValue = if (output[planeSize + i].isFinite()) output[planeSize + i].coerceIn(0f, 1f) else input[planeSize + i]
-                            val bValue = if (output[2 * planeSize + i].isFinite()) output[2 * planeSize + i].coerceIn(0f, 1f) else input[2 * planeSize + i]
-                            // Keep more of the original capture in detected face/hair areas.
+                            val modelR = if (output[i].isFinite()) output[i].coerceIn(0f, 1f) else input[i]
+                            val modelG = if (output[planeSize + i].isFinite()) output[planeSize + i].coerceIn(0f, 1f) else input[planeSize + i]
+                            val modelB = if (output[2 * planeSize + i].isFinite()) output[2 * planeSize + i].coerceIn(0f, 1f) else input[2 * planeSize + i]
+                            // The SIDD model is a denoiser, not a colour-calibration model. Its
+                            // independent RGB predictions can drift toward magenta/green on some
+                            // phone ISPs. Use its restored luminance only, preserving the captured
+                            // chroma ratios. This avoids a global colour cast while retaining the
+                            // model's denoising/exposure-restoration contribution.
+                            val sourceR = input[i]
+                            val sourceG = input[planeSize + i]
+                            val sourceB = input[2 * planeSize + i]
+                            val sourceY = 0.2126f * sourceR + 0.7152f * sourceG + 0.0722f * sourceB
+                            val modelY = 0.2126f * modelR + 0.7152f * modelG + 0.0722f * modelB
+                            val lumaGain = (modelY / sourceY.coerceAtLeast(0.025f)).coerceIn(0.78f, 1.42f)
+                            val rValue = (sourceR * lumaGain).coerceIn(0f, 1f)
+                            val gValue = (sourceG * lumaGain).coerceIn(0f, 1f)
+                            val bValue = (sourceB * lumaGain).coerceIn(0f, 1f)
+                            // Keep more of the original luminance in detected face/hair areas.
                             // This is a soft protection prior, not synthetic face reconstruction.
                             val localX = x + ((i % TILE) * cropW / TILE)
                             val localY = y + ((i / TILE) * cropH / TILE)
                             val faceProtect = maskAt(faceMaskPixels, faceMask, localX, localY, source.width, source.height)
                             val hairProtect = maskAt(hairMaskPixels, hairMask, localX, localY, source.width, source.height)
-                            val keepOriginal = (0.16f + 0.48f * maxOf(faceProtect, hairProtect)).coerceIn(0.16f, 0.70f)
+                            val keepOriginal = (0.22f + 0.48f * maxOf(faceProtect, hairProtect)).coerceIn(0.22f, 0.70f)
                             val modelWeight = 1f - keepOriginal
-                            val r = ((rValue * modelWeight + input[i] * keepOriginal) * 255f).roundToInt()
-                            val g = ((gValue * modelWeight + input[planeSize + i] * keepOriginal) * 255f).roundToInt()
-                            val b = ((bValue * modelWeight + input[2 * planeSize + i] * keepOriginal) * 255f).roundToInt()
+                            val r = ((rValue * modelWeight + sourceR * keepOriginal) * 255f).roundToInt()
+                            val g = ((gValue * modelWeight + sourceG * keepOriginal) * 255f).roundToInt()
+                            val b = ((bValue * modelWeight + sourceB * keepOriginal) * 255f).roundToInt()
                             restoredPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                         }
 
