@@ -40,6 +40,15 @@ jobs:
       - name: Unit tests
         run: gradle --no-daemon --stacktrace :app:testDebugUnitTest
 
+      - name: Upload unit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TitanOptics-UnitTest-Reports
+          path: app/build/test-results/testDebugUnitTest/
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Build debug APK
         run: gradle --no-daemon --stacktrace :app:assembleDebug
 
