@@ -1332,7 +1332,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         // JPEG, so such scenes are captured as an exposure bracket even when the HDR button is off.
         // The front camera has no RAW burst; its JPEG-bracket HDR is slower and softer than a single full-resolution
         // frame, so HDR (manual or automatic) is only used there when RAW HDR is possible.
-        val frontWithoutRaw = inf.isFront && !rawHdrFrameCount(inf) != null
+        val frontWithoutRaw = inf.isFront && rawHdrFrameCount(inf) == null
         val autoBacklight = !prefs.hdr && prefs.autoHdr && !flashForced && settings.mode == Mode.PHOTO && !frontWithoutRaw &&
             hdrSupported(inf) && !hdrRunning && sceneIsBacklit()
         if (autoBacklight) toast("Backlight detected: using HDR")
