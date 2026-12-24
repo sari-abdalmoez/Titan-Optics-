@@ -198,7 +198,7 @@ internal object HdrFusion {
         val pixels = w * h
         val step = max(1, kotlin.math.sqrt(pixels / 12000.0).toInt())
         for (k in frames.indices) {
-            val metadataScale = (1f / exposures[k]).coerceIn(1f / 64f, 64f)
+            val metadataScale = (exposures[referenceIndex] / exposures[k]).coerceIn(1f / 64f, 64f)
             if (k == referenceIndex) {
                 scales[k] = 1f
                 continue
