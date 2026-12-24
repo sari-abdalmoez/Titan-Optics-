@@ -168,6 +168,7 @@ object GlPhotoProcessor {
                         var tileFace: Bitmap? = null
                         var tileHair: Bitmap? = null
                         var tilePerson: Bitmap? = null
+                        var tileScene: Bitmap? = null
                         var restored: Bitmap? = null
                         try {
                             sourceTile = regionDecoder.decodeRegion(region, options) ?: error("JPEG tile decode failed at $x,$y")
