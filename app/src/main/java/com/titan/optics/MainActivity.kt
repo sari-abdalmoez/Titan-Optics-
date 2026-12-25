@@ -1535,47 +1535,62 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             var output: ByteArray? = null
             var usedFusion = false
             val valid = frames.filter { it.jpegFile.isFile && it.jpegFile.length() > 0L && it.exposureProduct > 0.0 }
-            val environmentIndex = valid.indices.filter { valid[it].role == MoonExposurePlanner.Role.ENVIRONMENT }
-                .maxByOrNull { valid[it].exposureProduct }
-                ?: valid.indices.maxByOrNull { valid[it].exposureProduct }
-            if (valid.size >= 2 && environmentIndex != null) {
+            // Moon HDR must never fuse the ambient/environment bracket with lunar frames. The
+            // environment exposure is often several stops brighter and makes the lunar disc wash out.
+            // Fuse only the dedicated short Moon frames, anchored to the shortest exposure so the
+            // full-resolution base retains the safest highlight headroom.
+            val lunarFrames = valid.filter {
+                it.role == MoonExposurePlanner.Role.MOON_REFERENCE ||
+                    it.role == MoonExposurePlanner.Role.MOON_DETAIL
+            }
+            val lunarReferenceIndex = lunarFrames.indices.minByOrNull { lunarFrames[it].exposureProduct }
+            if (lunarFrames.isNotEmpty()) {
                 try {
-                    val jpegBytes = valid.map { it.jpegFile.readBytes() }
-                    val exposureValues = valid.map { it.exposureProduct.toFloat().coerceAtLeast(1f) }.toFloatArray()
-                    val elapsed = SystemClock.elapsedRealtime() - started
-                    val remaining = (6_000L - elapsed - 350L).coerceAtLeast(0L)
-                    if (remaining >= 250L) {
-                        val profile = TitanDeviceProfile.get(this@MainActivity)
-                        val edge = when (profile.tier) {
-                            TitanDeviceProfile.Tier.LOW -> 768
-                            TitanDeviceProfile.Tier.MID -> 1024
-                            TitanDeviceProfile.Tier.HIGH -> 1280
+                    if (lunarFrames.size >= 2 && lunarReferenceIndex != null) {
+                        val jpegBytes = lunarFrames.map { it.jpegFile.readBytes() }
+                        val exposureValues = lunarFrames.map {
+                            it.exposureProduct.toFloat().coerceAtLeast(1f)
+                        }.toFloatArray()
+                        val elapsed = SystemClock.elapsedRealtime() - started
+                        val remaining = (6_000L - elapsed - 350L).coerceAtLeast(0L)
+                        if (remaining >= 250L) {
+                            val profile = TitanDeviceProfile.get(this@MainActivity)
+                            val edge = when (profile.tier) {
+                                TitanDeviceProfile.Tier.LOW -> 768
+                                TitanDeviceProfile.Tier.MID -> 1024
+                                TitanDeviceProfile.Tier.HIGH -> 1280
+                            }
+                            var retainedReferenceOnOom = false
+                            output = com.titan.optics.hdr.HdrPipeline.process(
+                                jpegs = jpegBytes,
+                                exposures = exposureValues,
+                                referenceIndex = lunarReferenceIndex,
+                                cacheDir = cacheDir,
+                                stage = { stage ->
+                                    if (stage == "Keeping full-resolution reference") retainedReferenceOnOom = true
+                                    runOnUiThread { astroBanner.text = "MOON · lunar $stage" }
+                                },
+                                cancelled = { false },
+                                preferredWorkingEdge = edge,
+                                maxProcessingMs = remaining,
+                                applyBacklightTone = false,
+                                preserveTransientReference = true,
+                                preserveReferenceResolutionOnOom = true
+                            )
+                            usedFusion = !retainedReferenceOnOom
                         }
-                        var retainedReferenceOnOom = false
-                        output = com.titan.optics.hdr.HdrPipeline.process(
-                            jpegs = jpegBytes,
-                            exposures = exposureValues,
-                            referenceIndex = environmentIndex,
-                            cacheDir = cacheDir,
-                            stage = { stage ->
-                                if (stage == "Keeping full-resolution reference") retainedReferenceOnOom = true
-                                runOnUiThread { astroBanner.text = "MOON · $stage" }
-                            },
-                            cancelled = { false },
-                            preferredWorkingEdge = edge,
-                            maxProcessingMs = remaining,
-                            applyBacklightTone = false,
-                            preserveTransientReference = true,
-                            preserveReferenceResolutionOnOom = true
-                        )
-                        usedFusion = !retainedReferenceOnOom
                     }
                 } catch (t: Throwable) {
-                    Log.w("TitanMoon", "Bounded lunar fusion failed; keeping the environment reference JPEG", t)
+                    Log.w("TitanMoon", "Lunar-only HDR fusion failed; retaining the shortest lunar exposure", t)
                 }
-            }
-            if (output == null && environmentIndex != null) {
-                output = runCatching { valid[environmentIndex].jpegFile.readBytes() }.getOrNull()
+                // Never fall back to the ambient frame: it is deliberately exposed for buildings
+                // and sky, not for the Moon. Saving a single short lunar frame is safer than a
+                // successful-looking HDR result with a clipped lunar disc.
+                if (output == null && lunarReferenceIndex != null) {
+                    output = runCatching { lunarFrames[lunarReferenceIndex].jpegFile.readBytes() }.getOrNull()
+                }
+            } else {
+                Log.w("TitanMoon", "No valid lunar exposure was captured; refusing to publish an ambient-only Moon result")
             }
             val saved = output?.let { runCatching { media.saveMoonJpeg(it) }.getOrNull() }
             if (saved != null) cleanupMoonCaptureFolderWhenSafe(completedFolder)
