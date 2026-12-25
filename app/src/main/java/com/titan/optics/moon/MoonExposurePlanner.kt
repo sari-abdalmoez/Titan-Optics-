@@ -54,18 +54,24 @@ object MoonExposurePlanner {
             4 -> listOf(Role.MOON_REFERENCE, Role.MOON_DETAIL, Role.ENVIRONMENT, Role.ENVIRONMENT)
             else -> listOf(Role.MOON_REFERENCE, Role.MOON_DETAIL, Role.MOON_DETAIL, Role.ENVIRONMENT, Role.ENVIRONMENT)
         }
-        // The lunar surface is sunlit even when the surrounding sky is dark. Use a short,
-        // highlight-protecting bracket; the separate ENVIRONMENT frame retains ambient exposure.
-        // The ratios are relative to the centre AE meter, not fixed ISO/shutter presets.
-        val factors = when (count) {
-            3 -> doubleArrayOf(0.08, 0.13, 1.0)
-            4 -> doubleArrayOf(0.08, 0.13, 0.72, 1.0)
-            else -> doubleArrayOf(0.07, 0.10, 0.16, 0.72, 1.0)
+        // The Moon's illuminated surface is daylight-lit even when the surrounding scene is dark.
+        // The scene AE product is therefore used only as a coarse starting estimate, then bounded
+        // to a short handheld lunar bracket. Crucially, reference/detail shots use distinct ceilings
+        // so a dark-room AE reading cannot clamp both to the same 1/1600 s exposure.
+        val maxReferenceNs = minOf(500_000L, safeMaxExp)
+        val maxDetailNs = minOf(325_000L, safeMaxExp)
+        val lunarIso = minIso.coerceIn(minIso, maxIso)
+        val lunarBaseNs = (baseProduct / lunarIso.coerceAtLeast(1).toDouble()).toLong()
+            .coerceIn(safeMinExp, maxReferenceNs.coerceAtLeast(safeMinExp))
+        val detailFractions = when (count) {
+            3 -> doubleArrayOf(1.0, 0.65, 1.0)
+            4 -> doubleArrayOf(1.0, 0.65, 1.0, 1.0)
+            else -> doubleArrayOf(1.0, 0.70, 0.48, 1.0, 1.0)
         }
         val ev = when (count) {
-            3 -> floatArrayOf(-3.6f, -2.95f, 0f)
-            4 -> floatArrayOf(-3.6f, -2.95f, -0.5f, 0f)
-            else -> floatArrayOf(-3.8f, -3.3f, -2.65f, -0.5f, 0f)
+            3 -> floatArrayOf(-3.0f, -4.0f, 0f)
+            4 -> floatArrayOf(-3.0f, -4.0f, -0.5f, 0f)
+            else -> floatArrayOf(-3.0f, -3.8f, -4.6f, -0.5f, 0f)
         }
 
         return roles.indices.map { index ->
@@ -73,25 +79,16 @@ object MoonExposurePlanner {
             val rawReference = index == 0
             if (manualSensor) {
                 val moon = role != Role.ENVIRONMENT
-                // Lower ISO first for clean lunar texture. The requested exposure is derived from the
-                // live meter, with a short-motion ceiling to avoid long handheld lunar exposures.
-                val preferredIso = if (moon) minOf(baseIso, maxOf(minIso, minOf(maxIso, 200))) else ambientIso
-                val targetProduct = if (moon) baseProduct * factors[index]
-                    else ambientExposure.toDouble() * ambientIso.toDouble() * factors[index]
-                var actualIso = preferredIso.coerceIn(minIso, maxIso)
-                var requestedExposure = (targetProduct / actualIso.coerceAtLeast(1)).toLong()
-                if (moon && requestedExposure > 600_000L) {
-                    // A phone lens is much faster than the f/11 exposure basis often used for
-                    // lunar photography. Keep the handheld lunar exposure near 1/1600 s or faster.
-                    requestedExposure = 600_000L
-                    // Do not raise ISO to compensate for the short shutter: slight underexposure
-                    // is preferable to clipping lunar highlights and amplifying sensor noise.
+                val actualIso = if (moon) lunarIso else ambientIso
+                val requestedExposure = if (moon) {
+                    val fraction = detailFractions[index]
+                    val roleCeiling = if (role == Role.MOON_REFERENCE) maxReferenceNs else maxDetailNs
+                    (lunarBaseNs.toDouble() * fraction).toLong()
+                        .coerceIn(safeMinExp, roleCeiling.coerceAtLeast(safeMinExp))
+                } else {
+                    // Environment keeps the last settled ambient AE exposure independently.
+                    (ambientExposure.toDouble()).toLong().coerceIn(safeMinExp, safeMaxExp)
                 }
-                if (requestedExposure < safeMinExp) {
-                    requestedExposure = safeMinExp
-                    actualIso = minOf(actualIso, (targetProduct / requestedExposure.toDouble()).roundToInt().coerceIn(minIso, maxIso))
-                }
-                requestedExposure = requestedExposure.coerceIn(safeMinExp, safeMaxExp)
                 Shot(role, true, requestedExposure, actualIso.coerceIn(minIso, maxIso), 0, rawReference)
             } else {
                 val step = evStep.takeIf { it.isFinite() && it > 0f } ?: 1f

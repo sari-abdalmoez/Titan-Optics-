@@ -93,7 +93,10 @@ object NafNetGpuDenoiser {
                             val localY = y + ((i / TILE) * cropH / TILE)
                             val faceProtect = maskAt(faceMaskPixels, faceMask, localX, localY, source.width, source.height)
                             val hairProtect = maskAt(hairMaskPixels, hairMask, localX, localY, source.width, source.height)
-                            val keepOriginal = (0.16f + 0.48f * maxOf(faceProtect, hairProtect)).coerceIn(0.16f, 0.70f)
+                            // NAFNet restores sensor noise but can soften pores and facial hair.
+                            // Keep most original pixels inside face/hair mattes; the surrounding
+                            // walls and dark fabric still receive the full model benefit.
+                            val keepOriginal = (0.18f + 0.66f * maxOf(faceProtect, hairProtect)).coerceIn(0.18f, 0.86f)
                             val modelWeight = 1f - keepOriginal
                             val r = ((rValue * modelWeight + input[i] * keepOriginal) * 255f).roundToInt()
                             val g = ((gValue * modelWeight + input[planeSize + i] * keepOriginal) * 255f).roundToInt()

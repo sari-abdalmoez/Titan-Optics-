@@ -1,30 +1,23 @@
-# Titan Optics — Moon mode implementation status
+# Titan Optics — MOON mode implementation status (v26.3.12)
 
-## Implemented in this source update
+## Current implemented path
 
-- Added a dedicated `MOON` entry to the More/camera-tools modes and a Moon-specific shutter path. It does not change the Photo, Video, HDR, Astro, or preview rendering paths.
-- Moon capture uses the existing Camera2 RAW_SENSOR/DNG capture infrastructure, but requests a short exposure (nominal 4 ms, clamped to the camera's advertised exposure range) and derives ISO from the live AE exposure product, capped conservatively at ISO 800 where the sensor range permits.
-- Captures a five-frame RAW burst sequentially, using the largest supported RAW stream size allowed by a conservative device-tier and free-storage budget (LOW 16MP cap, MID 32MP cap, HIGH uncapped).
-- Adds `MoonFrameSelector`, which validates the saved linear RAW planes and selects the sharpest available frame using a sampled Laplacian-variance score. It does not invent or paint lunar surface detail.
-- Publishes the selected untouched DNG to `Pictures/TitanOptics/Moon`. Failed gallery publication keeps the private capture files for recovery.
-- Moon mode exits safely on camera switching or switching to another camera mode.
+- A dedicated `MOON` entry and shutter path remain separate from Photo, Video, ordinary HDR, and Astro.
+- The current capture flow requests a short JPEG exposure bracket (Moon reference, Moon detail, environment) and, when supported and allowed by the device/storage budget, one optional RAW_SENSOR reference on the first frame.
+- A lightweight classical-vision candidate detector analyses a small JPEG proxy. It can identify compact bright-on-dark or dark-on-bright disc-like regions and returns a normalized ROI when confidence is sufficient. Oversized connected sky/cloud components are fully marked visited before rejection to prevent repeated flood-fills and pathological daytime processing time.
+- The JPEG ROI is used for AE-region mapping and is converted between JPEG and RAW stream aspect ratios before sparse RAW highlight analysis.
+- RAW feedback can adjust later Moon frames without changing the separate environment frame.
+- The final output uses the existing bounded JPEG `HdrPipeline` and attempts to publish one JPEG within a six-second processing budget; if fusion cannot be completed, the environment JPEG is retained.
 
-## Important limitations — not implemented yet
+## Important limitations
 
-This is a safe first Moon capture workflow, **not the complete lunar fusion/AI system requested**.
+- The disc detector is not a trained Moon classifier and does not distinguish Moon from Sun/lamp by semantic understanding. Small low-contrast crescents and cloud-obscured Moons can be missed.
+- There is no phase recognition, crater detection/correspondence, reference-atlas registration, moon-specific multi-frame super-resolution, or occlusion model for aircraft, birds, or clouds.
+- The RAW DNG is an optional captured reference for sparse exposure feedback; it is not currently merged into the final JPEG. The final JPEG is based on the JPEG bracket and the generic bounded HDR fusion path.
+- One Camera2 exposure controls the full sensor frame. Moon and environment are handled as separate exposures, not independent pixel-wise sensor exposures in one frame.
+- Six seconds is a target with a reference-JPEG fallback, not a guaranteed completion time on every camera HAL.
 
-- The current Camera2 capture API uses one RAW stream size for the whole burst. It does not yet capture one 50MP reference plus separate medium-resolution auxiliary frames.
-- The five frames are inspected for sharpness; they are **not yet registered and stacked into one fused image**. The existing native Astro registration is star-feature based and is intentionally not reused for the Moon because that can fail on a close-up lunar disk.
-- No lunar reference atlas/transparent feature maps, phase classifier, crater correspondence model, aircraft/bird/cloud occlusion segmentation, or lunar-specific super-resolution model has been added. No suitable verified model assets were included in the uploaded archive.
-- The current short exposure is a conservative starting point. It needs device testing and potentially a live highlight-aware exposure controller before it can be considered optimal for all moon phases and atmospheric colours.
+## Validation
 
-## Validation performed
-
-- Uploaded ZIP integrity passed before extraction.
-- `MoonFrameSelector.kt` compiled independently with Kotlin using a stub frame type.
-- Source call paths and mode wiring were reviewed; Astro's native star stacker is not called from Moon mode.
-- Full Android Gradle/APK build and physical-device tests were not run: this environment has no Gradle executable/wrapper or Android SDK. No claim of APK build success is made.
-
-## Next engineering stage
-
-Implement a lunar-specific registration/stacker (crater/limb features plus gyro-assisted translation/rotation), mixed-resolution capture sequencing with session reconfiguration, reference-map assets with provenance, and occlusion-aware fusion. Validate on real RAW bursts from each supported camera module before enabling the fused output by default.
+- 36 pure JVM tests/smoke checks passed in a standalone Kotlin harness; these cover synthetic bright and dark disc candidates, uniform and oversized-scene rejection, small daytime discs, ROI aspect mapping, RAW highlight sampling, and exposure-plan distinctness. This is not a substitute for the Gradle test task or a physical camera test.
+- The current environment does not include Android SDK/Gradle or a physical camera, so Android APK build and on-device Moon tests have not been completed.

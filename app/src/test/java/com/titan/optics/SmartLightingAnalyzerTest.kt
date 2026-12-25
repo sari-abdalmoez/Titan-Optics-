@@ -123,6 +123,69 @@ class SmartLightingAnalyzerTest {
     }
 
     @Test
+    fun spatialAnalysisDetectsSmallBrightWindowBesideDarkRoomBelowGlobalClipThreshold() {
+        val width = 128
+        val height = 128
+        val pixels = IntArray(width * height)
+        val hist = IntArray(256)
+        // 8x8 coarse cells: five bright window cells, twenty-six dark room cells, and midtones.
+        for (y in 0 until height) for (x in 0 until width) {
+            val cellX = x / 16
+            val cellY = y / 16
+            val value = when {
+                (cellY == 2 && cellX in 5..7) || (cellY == 3 && cellX == 7) || (cellY == 4 && cellX == 7) -> 232
+                (cellY < 5 && cellX < 5) || (cellY >= 5 && cellX < 4) -> 24
+                else -> 112
+            }
+            pixels[y * width + x] = (0xFF shl 24) or (value shl 16) or (value shl 8) or value
+            hist[value]++
+        }
+        val stats = SmartLightingAnalyzer.stats(hist, pixels, width, height)
+        assertTrue("spatial cells should identify a window-like bright/dark split", stats.backlit)
+        assertTrue(stats.brightCellFraction >= 0.04f)
+        assertTrue(stats.shadowCellFraction >= 0.10f)
+        assertTrue(SmartLightingAnalyzer.backlightTarget(stats).lift > 0f)
+    }
+
+    @Test
+    fun spatialAnalysisDoesNotTreatBroadBrightPortraitLikeSceneAsWindowBacklight() {
+        val width = 128
+        val height = 128
+        val pixels = IntArray(width * height)
+        val hist = IntArray(256)
+        // Bright cells are distributed across most of the frame, while dark cells represent hair
+        // and clothing. This is not the localized bright-window/dark-room pattern.
+        for (y in 0 until height) for (x in 0 until width) {
+            val cellX = x / 16
+            val cellY = y / 16
+            val cellIndex = cellY * 8 + cellX
+            val value = when {
+                cellIndex < 39 -> 224
+                cellIndex < 47 -> 24
+                else -> 128
+            }
+            pixels[y * width + x] = (0xFF shl 24) or (value shl 16) or (value shl 8) or value
+            hist[value]++
+        }
+        val stats = SmartLightingAnalyzer.stats(hist, pixels, width, height)
+        assertTrue(stats.brightCellFraction > 0.50f)
+        assertTrue(stats.shadowCellFraction >= 0.10f)
+        assertTrue("broadly bright subject/background must not trigger window lift", !stats.backlit)
+        assertEquals(0f, SmartLightingAnalyzer.backlightTarget(stats).strength, 0f)
+    }
+
+    @Test
+    fun spatialAnalysisDoesNotTreatUniformBrightOutdoorSceneAsBacklit() {
+        val width = 128
+        val height = 128
+        val pixels = IntArray(width * height) { 0xFFE0E0E0.toInt() }
+        val hist = IntArray(256).also { it[224] = pixels.size }
+        val stats = SmartLightingAnalyzer.stats(hist, pixels, width, height)
+        assertTrue(!stats.backlit)
+        assertEquals(0f, SmartLightingAnalyzer.backlightTarget(stats).strength, 0f)
+    }
+
+    @Test
     fun smootherConvergesWithoutOvershoot() {
         val sm = ToneSmoother()
         sm.step(ToneParams(0f, 1f, 0.7f, 1f))

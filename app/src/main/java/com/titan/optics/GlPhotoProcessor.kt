@@ -129,7 +129,7 @@ object GlPhotoProcessor {
             val px = IntArray(analysisW * analysisH)
             small.getPixels(px, 0, analysisW, 0, 0, analysisW, analysisH)
             val hist = parallelHistogram(px, activeWorkers)
-            val stats = SmartLightingAnalyzer.stats(hist)
+            val stats = SmartLightingAnalyzer.stats(hist, px, analysisW, analysisH)
             // Smart Lighting is forced OFF in Prefs, which left the whole photo pass without any tonal change
             // (only a mild denoise/detail). When enhancement is running, use a gentle statistics-driven tone
             // target; bright, well-exposed scenes get almost none because the target adapts to the histogram.
@@ -195,7 +195,11 @@ object GlPhotoProcessor {
                             tileHair = cropProxy(aiHints?.hairMask, region, w, h)
                             tilePerson = cropProxy(aiHints?.personMask, region, w, h)
 
-                            val useNaf = nafNetEnabled && allowHeavyAiNow && stats.p50 < 105 && availableHeap > 160L * 1024L * 1024L
+                            // Do not run the generative/restoration model on a confidently detected portrait.
+                            // It can reduce noise, but the edge-aware still path preserves pores and facial hair better.
+                            val useNaf = nafNetEnabled && allowHeavyAiNow && stats.p50 < 105 &&
+                                aiHints?.scene != TitanAiSceneAnalyzer.Scene.PORTRAIT &&
+                                availableHeap > 160L * 1024L * 1024L
                             restored = if (useNaf) NafNetGpuDenoiser.restore(
                                 context, sourceTile, tileFace, tileHair
                             ) else null
@@ -273,19 +277,18 @@ object GlPhotoProcessor {
         stats: SmartLightingAnalyzer.Stats,
         scene: TitanAiSceneAnalyzer.Scene?
     ): Pair<Float, Float> {
-        val rawBlackPoint = ((stats.p05 / 255f - 0.035f) * 0.65f).coerceIn(0f, 0.12f)
-        val backlit = stats.clipped > 0.02f && stats.shadows > 0.18f
-        // Sky scenes need only a very restrained veil correction: stronger global dehaze
-        // darkens cloud edges and exaggerates blue saturation. This remains scene-level guidance,
-        // not a claim of a per-pixel sky mask.
-        if (scene == TitanAiSceneAnalyzer.Scene.SKY) {
-            return (rawBlackPoint * 0.30f).coerceAtMost(0.025f) to 0.10f
+        val rawBlackPoint = ((stats.p05 / 255f - 0.035f) * 0.45f).coerceIn(0f, 0.065f)
+        // Avoid a global black-point shift on faces and backlit rooms: it can make skin grey,
+        // crush dark fabric, and amplify sensor noise. Local base-layer contrast does the useful work.
+        if (scene == TitanAiSceneAnalyzer.Scene.PORTRAIT) return 0f to 0.12f
+        if (scene == TitanAiSceneAnalyzer.Scene.SKY) return 0f to 0.08f
+        if (stats.backlit) {
+            // A little more local contrast counters the low-frequency veil around bright windows,
+            // while the tiny black-point cap avoids turning room shadows grey or crushing them.
+            val veilContrast = (0.15f + stats.spatialRange * 0.04f).coerceIn(0.15f, 0.19f)
+            return minOf(rawBlackPoint, 0.010f) to veilContrast
         }
-        val localContrast = when {
-            backlit -> 0.24f
-            stats.p50 < 70 -> 0.14f
-            else -> 0.22f
-        }
+        val localContrast = if (stats.p50 < 70) 0.12f else 0.17f
         return rawBlackPoint to localContrast
     }
 
@@ -295,32 +298,34 @@ object GlPhotoProcessor {
         val baseDenoise = 0.27f + darkness * 0.17f
         return when (scene) {
             TitanAiSceneAnalyzer.Scene.PORTRAIT -> SceneTuning(
-                denoise = (baseDenoise * 0.92f).coerceIn(0.22f, 0.46f),
-                detail = 0.34f, faceLift = 0.18f, personLift = 0.095f
+                // Retain pores, fine facial hair and hair strands. Keep luminance smoothing
+                // very light; the edge-aware chroma filter handles most flat-region colour grain.
+                denoise = (baseDenoise * 0.62f).coerceIn(0.12f, 0.25f),
+                detail = 0.50f, faceLift = 0.105f, personLift = 0.050f
             )
             TitanAiSceneAnalyzer.Scene.ARCHITECTURE -> SceneTuning(
-                denoise = (baseDenoise * 1.04f).coerceIn(0.20f, 0.52f),
-                detail = 0.44f, faceLift = 0.15f, personLift = 0.075f
+                denoise = (baseDenoise * 0.90f).coerceIn(0.18f, 0.40f),
+                detail = 0.47f, faceLift = 0.12f, personLift = 0.060f
             )
             TitanAiSceneAnalyzer.Scene.VEGETATION -> SceneTuning(
-                denoise = (baseDenoise * 0.94f).coerceIn(0.20f, 0.48f),
-                detail = 0.40f, faceLift = 0.16f, personLift = 0.08f
+                denoise = (baseDenoise * 0.82f).coerceIn(0.17f, 0.38f),
+                detail = 0.45f, faceLift = 0.12f, personLift = 0.060f
             )
             TitanAiSceneAnalyzer.Scene.LANDSCAPE -> SceneTuning(
-                denoise = (baseDenoise * 1.02f).coerceIn(0.20f, 0.50f),
-                detail = 0.38f, faceLift = 0.16f, personLift = 0.08f
+                denoise = (baseDenoise * 0.88f).coerceIn(0.18f, 0.40f),
+                detail = 0.43f, faceLift = 0.12f, personLift = 0.060f
             )
             TitanAiSceneAnalyzer.Scene.SKY -> SceneTuning(
-                denoise = (baseDenoise * 1.16f).coerceIn(0.24f, 0.54f),
-                detail = 0.12f, faceLift = 0.12f, personLift = 0.055f
+                denoise = (baseDenoise * 0.92f).coerceIn(0.18f, 0.40f),
+                detail = 0.22f, faceLift = 0.08f, personLift = 0.040f
             )
             TitanAiSceneAnalyzer.Scene.ANIMAL -> SceneTuning(
-                denoise = (baseDenoise * 0.78f).coerceIn(0.16f, 0.40f),
-                detail = 0.43f, faceLift = 0.13f, personLift = 0.065f
+                denoise = (baseDenoise * 0.72f).coerceIn(0.14f, 0.34f),
+                detail = 0.48f, faceLift = 0.10f, personLift = 0.050f
             )
             else -> SceneTuning(
-                denoise = baseDenoise.coerceIn(0.20f, 0.48f),
-                detail = 0.37f, faceLift = 0.16f, personLift = 0.08f
+                denoise = (baseDenoise * 0.85f).coerceIn(0.16f, 0.38f),
+                detail = 0.42f, faceLift = 0.11f, personLift = 0.055f
             )
         }
     }
@@ -699,17 +704,18 @@ object GlPhotoProcessor {
             float lumaAvg = lumaSum / max(chromaWeights, 0.0001);
             float grad = abs(luma(n1)-luma(n2)) + abs(luma(n3)-luma(n4));
             float flatRegion = 1.0 - smoothstep(0.022, 0.115, grad);
-            float faceProtection = 1.0 - 0.28 * face - 0.24 * hair;
-            float chromaMix = clamp(uDenoise * flatRegion * faceProtection, 0.0, 0.48);
-            // A much lighter luminance blend targets sensor grain on smooth walls and dark fabric.
-            // Edge gradients and face/hair masks suppress it around facial texture and fine detail.
-            float lumaMix = clamp(uDenoise * flatRegion * faceProtection * 0.12, 0.0, 0.075);
+            // Protect skin pores, beard texture and fine hair from being mistaken for chroma noise.
+            // Smooth walls and dark fabric still receive mild colour denoise.
+            float faceProtection = clamp(1.0 - 0.62 * face - 0.54 * hair, 0.22, 1.0);
+            float chromaMix = clamp(uDenoise * flatRegion * faceProtection, 0.0, 0.40);
+            // Luminance denoise is much weaker than chroma denoise to preserve real texture.
+            float lumaMix = clamp(uDenoise * flatRegion * faceProtection * 0.085, 0.0, 0.045);
             float filteredLuma = mix(lc, lumaAvg, lumaMix);
             vec3 c = vec3(filteredLuma) + mix(cc, chromaAvg, chromaMix);
             // Detail is a low-amplitude luminance residual only; it cannot create a red/blue fringe.
             float detailGate = smoothstep(0.035, 0.13, grad) * smoothstep(0.035, 0.14, lc);
-            float detailProtection = 1.0 - 0.30 * face - 0.22 * hair;
-            float detailY = clamp(lc - lumaAvg, -0.014, 0.014);
+            float detailProtection = clamp(1.0 - 0.10 * face - 0.08 * hair, 0.78, 1.0);
+            float detailY = clamp(lc - lumaAvg, -0.020, 0.020);
             c += vec3(detailY * uDetail * detailGate * detailProtection);
 
             float b = max(texture2D(uBase, vTex).r, 0.02);
@@ -718,9 +724,13 @@ object GlPhotoProcessor {
             c *= g;
 
             // Veil removal, then local contrast around the tone-mapped local mean (luma only, so hue is kept).
-            c = max((c - vec3(uDehaze.x)) / max(1.0 - uDehaze.x, 0.6), vec3(0.0));
-            float localDelta = clamp(luma(c) - mapBase(b), -0.22, 0.22);
-            c += vec3(localDelta * uDehaze.y);
+            vec3 dehazed = max((c - vec3(uDehaze.x)) / max(1.0 - uDehaze.x, 0.6), vec3(0.0));
+            // Do not apply a global black-point shift to skin. Preserve its source hue and
+            // shadow transitions while retaining restrained local contrast around the subject.
+            float semanticSkin = clamp(face * 0.90 + hair * 0.32, 0.0, 1.0);
+            c = mix(dehazed, c, semanticSkin * 0.72);
+            float localDelta = clamp(luma(c) - mapBase(b), -0.18, 0.18);
+            c += vec3(localDelta * uDehaze.y * (1.0 - 0.55 * semanticSkin));
 
             // Small, scene-aware shadow lift on detected faces/people only. It is gated by darkness
             // and is not a beauty filter: skin texture and original colour remain the source.
