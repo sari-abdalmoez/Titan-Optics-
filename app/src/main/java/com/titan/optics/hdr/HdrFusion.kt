@@ -35,7 +35,16 @@ internal object HdrFusion {
      * @param exposures relative exposure of each frame (measured exposure time times ISO). Any scale.
      * @param ghost enable ghost rejection.
      */
-    fun fuse(frames: List<FloatArray>, exposures: FloatArray, w: Int, h: Int, ghost: Boolean = true): Result {
+    fun fuse(
+        frames: List<FloatArray>,
+        exposures: FloatArray,
+        w: Int,
+        h: Int,
+        ghost: Boolean = true,
+        shouldAbort: () -> Boolean = { false },
+        preserveReferenceEdges: Boolean = false,
+        referenceIndex: Int = -1
+    ): Result {
         require(frames.isNotEmpty() && frames.size == exposures.size)
         require(exposures.all { it > 0f && it.isFinite() })
         val n = frames.size
@@ -53,6 +62,7 @@ internal object HdrFusion {
         val scratch = FloatArray(n)
 
         for (p in 0 until pixels) {
+            if ((p and 2047) == 0 && shouldAbort()) throw HdrException("HDR processing deadline reached")
             val base = p * 3
             var nValid = 0
             for (k in 0 until n) {
@@ -85,7 +95,10 @@ internal object HdrFusion {
 
             var m = 0
             for (k in 0 until n) if (valid[k]) scratch[m++] = radLuma[k]
-            val consensus = median(scratch, m)
+            // The interactive JPEG path uses three bracket frames. Avoid a general-purpose
+            // sort for every pixel: median-of-three is allocation-free and materially cheaper
+            // on low/mid-range CPUs (including 4 GB devices).
+            val consensus = if (m == 3) median3(scratch[0], scratch[1], scratch[2]) else median(scratch, m)
 
             // The median is itself a single sample; its variance enters the tolerance too.
             var km = -1
@@ -98,6 +111,38 @@ internal object HdrFusion {
                 }
             }
             val varMedian = varOf(exposures[km], consensus)
+
+            // Moving silhouettes (e.g. aircraft or birds crossing the Moon) may exist in only
+            // the ambient reference frame. Keep its radiance around sharp local edges instead
+            // of ghost-rejecting the transient. This is a conservative edge heuristic, not a
+            // semantic object segmentation model.
+            if (preserveReferenceEdges && referenceIndex in 0 until n && valid[referenceIndex] && nValid >= 2) {
+                val refLuma = radLuma[referenceIndex]
+                val refLimit = GHOST_K * sqrt(varOf(exposures[referenceIndex], consensus) + varMedian)
+                if (abs(refLuma - consensus) > refLimit) {
+                    val x = p % w
+                    val y = p / w
+                    val ref = frames[referenceIndex]
+                    var lo = Float.POSITIVE_INFINITY
+                    var hi = Float.NEGATIVE_INFINITY
+                    for (dy in -2..2) for (dx in -2..2) {
+                        val nx = (x + dx).coerceIn(0, w - 1)
+                        val ny = (y + dy).coerceIn(0, h - 1)
+                        val q = (ny * w + nx) * 3
+                        val l = ColorMath.lumaEncoded(ref[q], ref[q + 1], ref[q + 2])
+                        if (l < lo) lo = l
+                        if (l > hi) hi = l
+                    }
+                    if (hi - lo >= 0.075f) {
+                        samples++
+                        rejected += (nValid - 1).toLong()
+                        out[base] = rad[referenceIndex * 3]
+                        out[base + 1] = rad[referenceIndex * 3 + 1]
+                        out[base + 2] = rad[referenceIndex * 3 + 2]
+                        continue
+                    }
+                }
+            }
 
             var sumW = 0.0
             var sumR = 0.0
@@ -148,6 +193,14 @@ internal object HdrFusion {
         val n = NOISE / exposure
         val r = REL_TOL * abs(consensus)
         return n * n + r * r
+    }
+
+    private fun median3(a: Float, b: Float, c: Float): Float {
+        return if (a < b) {
+            if (b < c) b else if (a < c) c else a
+        } else {
+            if (a < c) a else if (b < c) c else b
+        }
     }
 
     private fun median(a: FloatArray, n: Int): Float {

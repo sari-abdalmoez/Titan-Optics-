@@ -52,13 +52,21 @@ object HdrPipeline {
         cacheDir: File,
         stage: (String) -> Unit,
         cancelled: () -> Boolean,
-        preferredWorkingEdge: Int = WORK_LONG_EDGE
+        preferredWorkingEdge: Int = WORK_LONG_EDGE,
+        maxProcessingMs: Long = 5_000L,
+        applyBacklightTone: Boolean = true,
+        preserveTransientReference: Boolean = false,
+        preserveReferenceResolutionOnOom: Boolean = false
     ): ByteArray {
         if (jpegs.size < 2 || jpegs.size != exposures.size) throw HdrException("Not enough frames for HDR")
         if (referenceIndex !in jpegs.indices) throw HdrException("Invalid reference frame")
         if (exposures.any { !it.isFinite() || it <= 0f }) throw HdrException("Exposure data is missing")
+        val processingStartNs = System.nanoTime()
+        fun deadlineReached(): Boolean =
+            (System.nanoTime() - processingStartNs) / 1_000_000L >= maxProcessingMs
         fun check() {
             if (cancelled()) throw HdrException("HDR cancelled")
+            if (deadlineReached()) throw HdrException("HDR processing deadline reached")
         }
         var previousStageNs = System.nanoTime()
         fun reportStage(name: String) {
@@ -116,7 +124,12 @@ object HdrPipeline {
         check()
         val refExposure = exposures[referenceIndex]
         val rel = FloatArray(exposures.size) { exposures[it] / refExposure }
-        val fused = HdrFusion.fuse(rgbs, rel, w, h, ghost = true)
+        val fused = HdrFusion.fuse(
+            rgbs, rel, w, h, ghost = true,
+            shouldAbort = { cancelled() || deadlineReached() },
+            preserveReferenceEdges = preserveTransientReference,
+            referenceIndex = referenceIndex
+        )
 
         reportStage("Tone mapping")
         check()
@@ -130,9 +143,9 @@ object HdrPipeline {
             pixel++
         }
         val exposureStats = SmartLightingAnalyzer.stats(histogram)
-        val backlightTone = SmartLightingAnalyzer.backlightTarget(exposureStats)
+        val backlightTone = if (applyBacklightTone) SmartLightingAnalyzer.backlightTarget(exposureStats) else null
         Log.i("TitanHdrPerf", "backlight=${exposureStats.backlit} clipped=${exposureStats.clipped} " +
-            "shadows=${exposureStats.shadows} tone=$backlightTone")
+            "shadows=${exposureStats.shadows} tone=$backlightTone enabled=$applyBacklightTone")
         val anchored = HdrFusion.anchored(fused.radiance, reference, w, h, backlightTone)
 
         reportStage("Saving full resolution")
@@ -142,9 +155,15 @@ object HdrPipeline {
         val jpeg = try {
             renderFullResolution(jpegs[referenceIndex], anchored, w, h, ::check)
         } catch (e: OutOfMemoryError) {
-            // Not enough memory for the full-size pass: fall back to the working size rather than failing.
-            reportStage("Saving (reduced size)")
-            renderWorkingSize(rgbs[referenceIndex], anchored, w, h)
+            if (preserveReferenceResolutionOnOom) {
+                // Moon mode must never silently publish a smaller file than the camera captured.
+                // Preserve the original full-resolution environment JPEG instead of downscaling.
+                reportStage("Keeping full-resolution reference")
+                jpegs[referenceIndex]
+            } else {
+                reportStage("Saving (reduced size)")
+                renderWorkingSize(rgbs[referenceIndex], anchored, w, h)
+            }
         }
         Log.i("TitanHdrPerf", "renderAndEncodeMs=${(System.nanoTime() - renderStart) / 1_000_000L}")
         val oriented = withOrientation(jpeg, orientation, cacheDir)

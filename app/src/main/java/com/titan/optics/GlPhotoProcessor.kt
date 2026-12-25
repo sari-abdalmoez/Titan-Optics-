@@ -149,7 +149,7 @@ object GlPhotoProcessor {
             aiHints = TitanAiSceneAnalyzer.analyze(
                 context, small, orientation, faceAware = faceAware, segmentPerson = sceneSegmentation && profile.tier != TitanDeviceProfile.Tier.LOW, enableHairModel = profile.tier != TitanDeviceProfile.Tier.LOW
             )
-            val (hazeBlack, hazeContrast) = hazeParameters(stats)
+            val (hazeBlack, hazeContrast) = hazeParameters(stats, aiHints?.scene)
             val tuning = sceneTuning(aiHints?.scene, stats).copy(dehaze = hazeBlack, localContrast = hazeContrast)
             Log.i(TAG, "dehaze blackPoint=$hazeBlack localContrast=$hazeContrast p05=${stats.p05} clipped=${stats.clipped} shadows=${stats.shadows}")
             if (aiHints != null) {
@@ -269,15 +269,24 @@ object GlPhotoProcessor {
      * reach black (glare or haze), so the black point is moved there, bounded. Backlit scenes (clipped window and
      * a lot of shadow) get stronger local contrast; dark, noisy scenes get less so noise is not emphasised.
      */
-    private fun hazeParameters(stats: SmartLightingAnalyzer.Stats): Pair<Float, Float> {
-        val blackPoint = ((stats.p05 / 255f - 0.035f) * 0.65f).coerceIn(0f, 0.12f)
+    private fun hazeParameters(
+        stats: SmartLightingAnalyzer.Stats,
+        scene: TitanAiSceneAnalyzer.Scene?
+    ): Pair<Float, Float> {
+        val rawBlackPoint = ((stats.p05 / 255f - 0.035f) * 0.65f).coerceIn(0f, 0.12f)
         val backlit = stats.clipped > 0.02f && stats.shadows > 0.18f
+        // Sky scenes need only a very restrained veil correction: stronger global dehaze
+        // darkens cloud edges and exaggerates blue saturation. This remains scene-level guidance,
+        // not a claim of a per-pixel sky mask.
+        if (scene == TitanAiSceneAnalyzer.Scene.SKY) {
+            return (rawBlackPoint * 0.30f).coerceAtMost(0.025f) to 0.10f
+        }
         val localContrast = when {
-            backlit -> 0.34f
+            backlit -> 0.24f
             stats.p50 < 70 -> 0.14f
             else -> 0.22f
         }
-        return blackPoint to localContrast
+        return rawBlackPoint to localContrast
     }
 
     /** Conservative scene-aware settings: masks guide local treatment; no face identity or biometric storage. */
@@ -286,7 +295,7 @@ object GlPhotoProcessor {
         val baseDenoise = 0.27f + darkness * 0.17f
         return when (scene) {
             TitanAiSceneAnalyzer.Scene.PORTRAIT -> SceneTuning(
-                denoise = (baseDenoise * 0.82f).coerceIn(0.18f, 0.42f),
+                denoise = (baseDenoise * 0.92f).coerceIn(0.22f, 0.46f),
                 detail = 0.34f, faceLift = 0.18f, personLift = 0.095f
             )
             TitanAiSceneAnalyzer.Scene.ARCHITECTURE -> SceneTuning(
@@ -692,7 +701,11 @@ object GlPhotoProcessor {
             float flatRegion = 1.0 - smoothstep(0.022, 0.115, grad);
             float faceProtection = 1.0 - 0.28 * face - 0.24 * hair;
             float chromaMix = clamp(uDenoise * flatRegion * faceProtection, 0.0, 0.48);
-            vec3 c = vec3(lc) + mix(cc, chromaAvg, chromaMix);
+            // A much lighter luminance blend targets sensor grain on smooth walls and dark fabric.
+            // Edge gradients and face/hair masks suppress it around facial texture and fine detail.
+            float lumaMix = clamp(uDenoise * flatRegion * faceProtection * 0.12, 0.0, 0.075);
+            float filteredLuma = mix(lc, lumaAvg, lumaMix);
+            vec3 c = vec3(filteredLuma) + mix(cc, chromaAvg, chromaMix);
             // Detail is a low-amplitude luminance residual only; it cannot create a red/blue fringe.
             float detailGate = smoothstep(0.035, 0.13, grad) * smoothstep(0.035, 0.14, lc);
             float detailProtection = 1.0 - 0.30 * face - 0.22 * hair;

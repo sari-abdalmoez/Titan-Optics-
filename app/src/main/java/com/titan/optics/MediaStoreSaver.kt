@@ -102,6 +102,51 @@ class MediaStoreSaver(context: Context) {
         }
     }
 
+    /** Publishes the untouched sensor DNG selected by Moon mode. */
+    fun saveMoonDng(file: File): Uri? {
+        if (!file.isFile || file.length() <= 0L) return null
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "TitanMoon_${stamp()}.dng")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/TitanOptics/Moon")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        return try {
+            FileInputStream(file).use { input ->
+                resolver.openOutputStream(uri)?.use { output -> input.copyTo(output) }
+                    ?: throw IOException("no output stream")
+            }
+            publish(uri)
+            uri
+        } catch (e: Exception) {
+            android.util.Log.e("TitanMediaStore", "Moon DNG save failed", e)
+            resolver.delete(uri, null, null)
+            null
+        }
+    }
+
+    /** Publishes the single rendered Moon JPEG; temporary burst frames remain app-private. */
+    fun saveMoonJpeg(bytes: ByteArray): Uri? {
+        if (bytes.size < 4 || bytes[0] != 0xFF.toByte() || bytes[1] != 0xD8.toByte()) return null
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "TitanMoon_${stamp()}.jpg")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/TitanOptics/Moon")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        return try {
+            resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: throw IOException("no output stream")
+            publish(uri)
+            uri
+        } catch (e: Exception) {
+            android.util.Log.e("TitanMediaStore", "Moon JPEG save failed", e)
+            resolver.delete(uri, null, null)
+            null
+        }
+    }
+
     /** Deletes a photo URI created by Titan only after a replacement JPEG was saved successfully. */
     fun deletePhoto(uri: Uri): Boolean = try {
         resolver.delete(uri, null, null) > 0

@@ -90,6 +90,25 @@ class HdrPipelineTest {
     }
 
     @Test
+    fun fusionCanAbortAtTheProcessingDeadline() {
+        val frame = FloatArray(w * h * 3) { 0.4f }
+        var checks = 0
+        try {
+            HdrFusion.fuse(
+                frames = listOf(frame, frame.copyOf(), frame.copyOf()),
+                exposures = floatArrayOf(0.25f, 1f, 4f),
+                w = w,
+                h = h,
+                ghost = true,
+                shouldAbort = { ++checks >= 2 }
+            )
+            throw AssertionError("Expected HDR fusion to stop when the deadline callback fires")
+        } catch (_: HdrException) {
+            assertTrue("deadline callback was polled", checks >= 2)
+        }
+    }
+
+    @Test
     fun movingObjectIsRejectedOnlyWhenGhostRejectionIsOn() {
         val truth = scene()
 
