@@ -195,6 +195,57 @@ static void testHighlightEdgeFringes() {
 }
 
 
+// Local tone engine on a mixed-light scene: sky above, a dark wall with a bright window, a face in shadow in front of
+// the wall and thin branches across the sky. Each part must end up moderate, with no halo around the window.
+static void testToneEngine() {
+  const int TW = 640, TH = 480; std::mt19937 g(5); std::normal_distribution<float> n(0.f, 1.f);
+  auto radiance = [&](int x, int y) { float v;
+    if (y < 170) { v = 0.85f - 0.10f * (y / 170.f); if (std::abs((y - 90) - 0.25 * (x - 300)) < 1.6 && x > 220 && x < 420) v = 0.05f; }
+    else { v = 0.05f; if (x > 430 && x < 560 && y > 230 && y < 340) v = 0.95f; if ((x - 200) * (x - 200) / 2300.f + (y - 300) * (y - 300) / 3600.f < 1) v = 0.03f; }
+    return v; };
+  Mosaic m; m.w = TW; m.h = TH; m.d.resize((size_t)TW * TH);
+  for (int y = 0; y < TH; ++y) for (int x = 0; x < TW; ++x) { float xr = radiance(x, y) * 0.95f; m.d[(size_t)y * TW + x] = xr + std::sqrt(3e-3f * xr + 2e-5f) * n(g); }
+  Params p; p.w = TW; p.h = TH; p.white = 1023; p.threads = 1; p.shadowLift = 0.45f; p.sharpen = 0.16f; p.upSide = 0;
+  p.faces = {(200 - 48) / 640.f, (300 - 60) / 480.f, (200 + 48) / 640.f, (300 - 5) / 480.f};
+  auto run = [&](float strength, std::vector<uint8_t>& out, Report* rep) { Params q = p; q.toneStrength = strength; out.assign((size_t)TW * TH * 4, 0);
+    return renderMosaic(m, q, out.data(), rep); };
+  std::vector<uint8_t> off, on; Report rep;
+  CHECK(run(0.f, off, nullptr) == Status::Ok && run(1.f, on, &rep) == Status::Ok, "tone render failed");
+  auto mean = [&](const std::vector<uint8_t>& o, int x0, int y0, int x1, int y1) { double a = 0; long c = 0;
+    for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) { a += o[((size_t)y * TW + x) * 4 + 1]; ++c; } return a / c; };
+  const double skyOff = mean(off, 20, 20, 180, 70), sky = mean(on, 20, 20, 180, 70);
+  const double wallOff = mean(off, 20, 200, 160, 420), wall = mean(on, 20, 200, 160, 420);
+  const double win = mean(on, 450, 250, 540, 320), face = mean(on, 170, 260, 230, 295), faceOff = mean(off, 170, 260, 230, 295);
+  const double nearWin = mean(on, 560, 230, 590, 340), farWall = mean(on, 600, 380, 630, 460);
+  std::printf("tone: sky %.0f->%.0f wall %.0f->%.0f window %.0f face %.0f->%.0f near-window wall %.0f far wall %.0f | sky %.0f%% person %.1f%%\n",
+              skyOff, sky, wallOff, wall, win, faceOff, face, nearWin, farWall, rep.skyFraction * 100, rep.personFraction * 100);
+  CHECK(rep.skyFraction > 0.2f && rep.skyFraction < 0.5f, "sky not detected (%.2f)", rep.skyFraction);
+  CHECK(sky > skyOff - 25.0 && sky < 245.0, "sky changed too much: %.0f -> %.0f", skyOff, sky);
+  CHECK(wall > wallOff + 25.0 && wall < 140.0, "wall not lifted moderately: %.0f -> %.0f", wallOff, wall);
+  CHECK(win < 215.0 && win > wall + 40.0, "window not tamed or lost its brightness: %.0f (wall %.0f)", win, wall);
+  CHECK(face > faceOff + 25.0 && face >= 65.0, "face not lifted: %.0f -> %.0f", faceOff, face);
+  CHECK(nearWin < farWall * 1.12, "halo next to the window: %.0f vs %.0f", nearWin, farWall);
+  // chroma must stay at noise level on this neutral scene
+  double ch = 0; long c = 0;
+  for (int y = 200; y < 420; ++y) for (int x = 20; x < 160; ++x) { const uint8_t* q = &on[((size_t)y * TW + x) * 4]; ch += std::max(std::abs(q[0] - q[1]), std::abs(q[2] - q[1])); ++c; }
+  CHECK(ch / c < 9.0, "lifted wall is coloured: %.1f", ch / c);
+  // gains must stay inside the documented limits (-1.2 .. +2.1 stops)
+  CHECK(rep.meanGainEV > -1.2f && rep.meanGainEV < 2.1f, "mean gain out of range %.2f", rep.meanGainEV);
+}
+
+// A frame that is far from neutral (green) is pulled back towards neutral, within a bounded amount.
+static void testColourGuard() {
+  const int CW = 256, CH = 192; Mosaic m; m.w = CW; m.h = CH; m.d.resize((size_t)CW * CH);
+  for (int y = 0; y < CH; ++y) for (int x = 0; x < CW; ++x) { int pos = ((y & 1) << 1) | (x & 1); m.d[(size_t)y * CW + x] = 0.2f * (pos == 0 ? 0.4f : (pos == 3 ? 0.4f : 1.f)); }
+  Params p; p.w = CW; p.h = CH; p.white = 1023; p.threads = 1; p.sharpen = 0.f; p.toneStrength = 0.f;
+  std::vector<uint8_t> out((size_t)CW * CH * 4); Report rep; renderMosaic(m, p, out.data(), &rep);  // no white balance applied: strongly green
+  const uint8_t* q = &out[((size_t)(CH / 2) * CW + CW / 2) * 4];
+  std::printf("colour guard: cast %.2f -> pixel %d %d %d\n", rep.castGreen, q[0], q[1], q[2]);
+  CHECK(rep.castGreen > 1.6f, "test scene should be green (%.2f)", rep.castGreen);
+  CHECK(q[0] > 0 && (int)q[1] - (int)q[0] < 140, "green cast was not reduced: %d %d %d", q[0], q[1], q[2]);
+}
+
+
 int main() {
   Params p = baseParams();
   // 1) Alignment recovers known even shifts and the merge lowers noise versus the reference frame.
@@ -277,6 +328,8 @@ int main() {
   testPhysicalBracket();
   testColourRender();
   testHighlightEdgeFringes();
+  testToneEngine();
+  testColourGuard();
   std::printf(failures ? "HDR TESTS FAILED (%d)\n" : "HDR TESTS PASSED\n", failures);
   return failures ? 1 : 0;
 }

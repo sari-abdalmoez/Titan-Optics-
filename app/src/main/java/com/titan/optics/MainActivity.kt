@@ -55,13 +55,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import java.util.Locale
 import java.io.File
 import com.titan.optics.astro.AstroRawFrameWriter
-import com.titan.optics.moon.MoonCaptureFrame
-import com.titan.optics.moon.MoonExposurePlanner
+import com.titan.optics.hdr.HdrBudget
 import com.titan.optics.hdr.HdrRawFrameWriter
 import com.titan.optics.hdr.HdrRawNative
 import com.titan.optics.hdr.HdrRawPipeline
 import com.titan.optics.astro.AstroStackCoordinator
-import com.titan.optics.astro.MoonFrameSelector
 import com.titan.optics.astro.nativebridge.AstroNative
 import com.titan.optics.astro.nativebridge.DeviceProfile
 import android.os.StatFs
@@ -148,12 +146,14 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private var thumbUri: Uri? = null
     private var evAccumPx = 0f
     private var hdrRunning = false
+    // Time budget of the RAW HDR shot in progress (see HdrBudget).
+    private var hdrPlan: HdrBudget.Plan? = null
+    private var hdrStartMs = 0L
+    private var hdrCaptureMs = 0L
     private var astroActive = false
-    private var moonActive = false
     private var astroCapturing = false
     private var astroStacking = false
     private var astroCaptureFolder: File? = null
-    private var moonCaptureStartedMs = 0L
     private lateinit var astroBanner: TextView
     private var astroStackCoordinator: AstroStackCoordinator? = null
     private var gl: GlRenderer? = null
@@ -887,12 +887,11 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private fun enterMode(m: Mode) {
         if (astroCapturing || astroStacking) {
-            toast("Wait for the current capture and stacking to finish")
+            toast("Wait for Astro capture and stacking to finish")
             return
         }
-        if (astroActive || moonActive) {
+        if (astroActive) {
             astroActive = false
-            moonActive = false
             astroBanner.visibility = View.GONE
             modeMore.text = "PORTRAIT"
         }
@@ -995,19 +994,18 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private fun updateModeUi() {
         val isPhoto = settings.mode != Mode.VIDEO
-        val plainPhotoSelected = isPhoto && !astroActive && !moonActive && !prefs.portraitMode
+        val plainPhotoSelected = isPhoto && !astroActive && !prefs.portraitMode
         modePhoto.setTextColor(if (plainPhotoSelected) Ui.YELLOW else Ui.WHITE_SOFT)
         modePhoto.setTypeface(null, if (plainPhotoSelected) Typeface.BOLD else Typeface.NORMAL)
         modePhoto.background = modeSelectionBackground(plainPhotoSelected)
         modeVideo.setTextColor(if (!isPhoto) Ui.YELLOW else Ui.WHITE_SOFT)
         modeVideo.setTypeface(null, if (!isPhoto) Typeface.BOLD else Typeface.NORMAL)
         modeVideo.background = modeSelectionBackground(!isPhoto)
-        modeMore.text = when { moonActive -> "MOON"; astroActive -> "ASTRO"; else -> "PORTRAIT" }
-        val specialSelected = astroActive || moonActive
-        val portraitSelected = prefs.portraitMode && !specialSelected
-        modeMore.setTextColor(if (specialSelected || portraitSelected) Ui.YELLOW else Ui.WHITE_SOFT)
-        modeMore.setTypeface(null, if (specialSelected || portraitSelected) Typeface.BOLD else Typeface.NORMAL)
-        modeMore.background = modeSelectionBackground(specialSelected || portraitSelected)
+        modeMore.text = if (astroActive) "ASTRO" else "PORTRAIT"
+        val portraitSelected = prefs.portraitMode && !astroActive
+        modeMore.setTextColor(if (astroActive || portraitSelected) Ui.YELLOW else Ui.WHITE_SOFT)
+        modeMore.setTypeface(null, if (astroActive || portraitSelected) Typeface.BOLD else Typeface.NORMAL)
+        modeMore.background = modeSelectionBackground(astroActive || portraitSelected)
         modeVideo.visibility = if (videoAvailable()) View.VISIBLE else View.GONE
         // Timer and aspect live in the tools sheet; they only show in the bar while they are not at their default.
         timerBtn.visibility = if (isPhoto && timerIndex != 0) View.VISIBLE else View.GONE
@@ -1015,12 +1013,12 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         // Pro mode is opened from the camera-tools sheet; there is no PRO chip in the zoom row any more.
         proChip.visibility = View.GONE
         ratioBtn.visibility = if (isPhoto && ratio169 && info?.isFront != true) View.VISIBLE else View.GONE
-        val hdrUsable = isPhoto && info?.let { hdrSupported(it) && (!it.isFront || rawHdrFrameCount(it) != null) } == true
+        val hdrUsable = isPhoto && info?.let { hdrSupported(it) && (!it.isFront || rawHdrCapable(it)) } == true
         hdrBtn.visibility = if (hdrUsable) View.VISIBLE else View.INVISIBLE
         hdrBtn.setTextColor(if (prefs.hdr) Ui.YELLOW else Color.WHITE)
         hdrBtn.text = if (prefs.hdr) "HDR+" else "HDR"
         shutter.state = when {
-            astroActive || moonActive -> ShutterView.State.ASTRO
+            astroActive -> ShutterView.State.ASTRO
             isPhoto -> ShutterView.State.PHOTO
             recording -> ShutterView.State.RECORDING
             else -> ShutterView.State.VIDEO_IDLE
@@ -1146,11 +1144,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         modePhoto.setOnClickListener { setMode(Mode.PHOTO) }
         modeVideo.setOnClickListener { setMode(Mode.VIDEO) }
         modeMore.setOnClickListener {
-            when {
-                astroActive -> exitAstroMode()
-                moonActive -> exitMoonMode()
-                else -> togglePortraitMode()
-            }
+            if (astroActive) exitAstroMode() else togglePortraitMode()
             updateModeUi()
         }
         proManual.setOnClickListener { toggleProAuto() }
@@ -1334,10 +1328,6 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private fun captureStill() {
         val inf = info ?: return
-        if (moonActive) {
-            startMoonCapture()
-            return
-        }
         if (astroActive) {
             startAstroCapture()
             return
@@ -1347,7 +1337,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         // JPEG, so such scenes are captured as an exposure bracket even when the HDR button is off.
         // The front camera has no RAW burst; its JPEG-bracket HDR is slower and softer than a single full-resolution
         // frame, so HDR (manual or automatic) is only used there when RAW HDR is possible.
-        val frontWithoutRaw = inf.isFront && rawHdrFrameCount(inf) == null
+        val frontWithoutRaw = inf.isFront && !rawHdrCapable(inf)
         val autoBacklight = !prefs.hdr && prefs.autoHdr && !flashForced && settings.mode == Mode.PHOTO && !frontWithoutRaw &&
             hdrSupported(inf) && !hdrRunning && sceneIsBacklit()
         if (autoBacklight) toast("Backlight detected: using HDR")
@@ -1364,9 +1354,24 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 return
             }
             hdrRunning = true
-            // Normal HDR uses the fast JPEG bracket on every device. RAW remains available to
-            // dedicated Pro/Astro workflows, but full-resolution RAW readout + native fusion is too
-            // slow and memory-heavy for the interactive five-second HDR target.
+            val rawFrames = rawHdrFrameCount(inf)
+            if (rawFrames != null) {
+                // Use RAW only when its advertised readout matches the selected photo size and the
+                // measured memory budget supports the whole burst. Budget devices use a 3-frame merge.
+                // The memory check gives the most frames this phone can hold; the time budget gives the most it
+                // can finish in about 10 s, from its own measured speed. The smaller of the two is used.
+                val rawMp = (Selection.rawSizeForPhoto(inf.rawSizes, settings.photo, HdrRawPipeline.MAX_RAW_PIXELS)?.area ?: 12_500_000L) / 1e6
+                val budget = HdrBudget.plan(this, rawMp)
+                val frames = minOf(rawFrames, budget.frames)
+                hdrPlan = budget
+                hdrStartMs = android.os.SystemClock.elapsedRealtime()
+                Log.i("TitanHdrBudget", "plan frames=$frames (memory allows $rawFrames) quality=${budget.quality} " +
+                    "threads=${budget.threads} predicted=${budget.predictedMs}ms measured=${budget.measured}")
+                showHdrProgress(0, frames)
+                val dir = File(cacheDir, "hdr_raw").apply { deleteRecursively(); mkdirs() }
+                engine.captureHdrRaw(frames, dir)
+                return
+            }
             startJpegHdr(inf)
         } else {
             takePhoto()
@@ -1376,10 +1381,9 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     private fun startJpegHdr(inf: CamInfo) {
         val availableBracket = hdrEvSteps(inf)
         val activityManager = getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager
-        // A three-frame bracket is the fast path on all devices. It retains a zero-EV reference
-        // plus short/long exposures for highlight and shadow recovery, avoiding the latency of five
-        // full-resolution JPEG readouts. The zero-EV reference is always included.
-        val bracket = if (availableBracket.size >= 3) {
+        // Three well-spaced exposures keep the fallback usable on small heaps; five are retained
+        // on devices with a larger app memory class. The zero-EV reference is always included.
+        val bracket = if (activityManager.memoryClass < 384 && availableBracket.size >= 5) {
             intArrayOf(availableBracket.first(), availableBracket[availableBracket.size / 2], availableBracket.last())
         } else availableBracket
         showHdrProgress(0, bracket.size)
@@ -1420,196 +1424,6 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
      * Exposure-compensation samples centred on zero EV. Each index is clamped to this camera's
      * range; narrow ranges reduce the burst to three distinct samples.
      */
-    private fun enterMoonMode() {
-        val inf = info ?: return
-        val reason = when {
-            !inf.isBack -> "Moon mode requires the rear camera"
-            inf.photoSizes.isEmpty() -> "This camera has no supported JPEG output"
-            else -> null
-        }
-        if (reason != null) {
-            toast(reason)
-            astroBanner.text = "MOON UNAVAILABLE · $reason"
-            astroBanner.visibility = View.VISIBLE
-            return
-        }
-        if (recording || astroCapturing || astroStacking) return
-        settings = settings.copy(mode = Mode.PHOTO, proIso = null, proExposureNs = null, proFocus = null)
-        applyPreviewLayout(); applySettings(); updateAllUi()
-        astroActive = false
-        moonActive = true
-        val rawText = if (inf.rawSupported && inf.rawSizes.isNotEmpty()) "RAW reference available" else "JPEG-only fallback"
-        val exposureText = if (inf.manualSensor) "manual sensor bracket" else "AE metering bracket"
-        astroBanner.text = "☾ MOON MODE · $rawText · $exposureText"
-        astroBanner.visibility = View.VISIBLE
-        updateModeUi()
-        toast("Moon mode ready · keep the Moon near the centre for spot metering")
-    }
-
-    private fun exitMoonMode() {
-        if (astroCapturing || astroStacking) { toast("Wait for Moon capture to finish"); return }
-        moonActive = false
-        astroBanner.visibility = View.GONE
-        updateModeUi()
-        toast("Moon mode closed")
-    }
-
-    private fun startMoonCapture() {
-        if (astroCapturing || astroStacking) return
-        val inf = info ?: return
-        val profile = TitanDeviceProfile.get(this)
-        val free = runCatching { StatFs(filesDir.absolutePath).availableBytes }.getOrDefault(0L)
-        val reserve = 192L * 1024L * 1024L
-        // Keep the JPEG burst memory-bounded: flagship cameras may use 25 MP frames, while
-        // 4 GB / LOW-tier phones use up to 12 MP so the fusion stage does not exhaust the app heap.
-        val activityManager = getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager
-        val liveMemory = android.app.ActivityManager.MemoryInfo().also { activityManager.getMemoryInfo(it) }
-        val freeHeap = (Runtime.getRuntime().maxMemory() - Runtime.getRuntime().totalMemory() + Runtime.getRuntime().freeMemory()).coerceAtLeast(0L)
-        val jpegPixelCap = when {
-            profile.tier == TitanDeviceProfile.Tier.LOW -> 12_000_000L
-            profile.tier == TitanDeviceProfile.Tier.MID -> 20_000_000L
-            liveMemory.availMem >= 1_000L * 1024L * 1024L && freeHeap >= 320L * 1024L * 1024L -> 25_000_000L
-            else -> 20_000_000L
-        }
-        val jpegSize = inf.photoSizes.filter { it.area <= jpegPixelCap && it.area * 2L + reserve < free }
-            .maxByOrNull { it.area }
-            ?: inf.photoSizes.filter { it.area * 2L + reserve < free }.minByOrNull { it.area }
-        if (jpegSize == null) { toast("Not enough storage for a Moon JPEG burst"); return }
-        // One RAW reference only. 50 MP is reserved for capable/high-memory devices; LOW tier
-        // intentionally caps at 12 MP to protect Camera HAL buffers and avoid 4 GB-device OOMs.
-        val rawPixelCap = when {
-            profile.tier == TitanDeviceProfile.Tier.HIGH && liveMemory.availMem >= 1_200L * 1024L * 1024L && freeHeap >= 256L * 1024L * 1024L -> 50_000_000L
-            profile.tier == TitanDeviceProfile.Tier.HIGH -> 25_000_000L
-            profile.tier == TitanDeviceProfile.Tier.MID && liveMemory.availMem >= 1_000L * 1024L * 1024L && freeHeap >= 192L * 1024L * 1024L -> 50_000_000L
-            profile.tier == TitanDeviceProfile.Tier.MID -> 20_000_000L
-            else -> 12_000_000L
-        }
-        val rawSize = if (inf.rawSupported) inf.rawSizes
-            .filter { it.area <= rawPixelCap && it.area * 2L + reserve < free }
-            .maxByOrNull { it.area } else null
-        val folder = File(filesDir, "moon/capture-${System.currentTimeMillis()}")
-        astroCaptureFolder = folder
-        astroCapturing = true
-        moonCaptureStartedMs = SystemClock.elapsedRealtime()
-        astroBanner.text = "MOON · capturing lunar + environment bracket…"
-        astroBanner.visibility = View.VISIBLE
-        // Three exposures bound capture time and memory: short Moon, shorter-detail, ambient scene.
-        engine.captureMoon(3, folder, rawSize, jpegSize)
-    }
-
-    override fun onMoonCaptureProgress(done: Int, total: Int) {
-        runOnUiThread {
-            if (!moonActive) return@runOnUiThread
-            astroCapturing = done < total
-            astroBanner.text = "MOON · sensor captures $done/$total"
-            astroBanner.visibility = View.VISIBLE
-        }
-    }
-
-    private fun cleanupMoonCaptureFolderWhenSafe(folder: File?) {
-        if (folder == null) return
-        val deadline = SystemClock.elapsedRealtime() + 15_000L
-        val cleanup = object : Runnable {
-            override fun run() {
-                if (engine.isMoonRawWritePending()) {
-                    if (SystemClock.elapsedRealtime() < deadline) ui.postDelayed(this, 200L)
-                    else Log.w("TitanMoon", "Retaining temporary Moon folder because RAW writer is still active")
-                    return
-                }
-                runCatching { folder.deleteRecursively() }
-            }
-        }
-        ui.post(cleanup)
-    }
-
-    override fun onMoonCaptureFinished(frames: List<MoonCaptureFrame>, rawReference: File?, error: String?) {
-        val completedFolder = astroCaptureFolder
-        runOnUiThread {
-            astroCapturing = false
-            astroStacking = true
-            astroBanner.text = "MOON · merging real exposures…"
-            astroBanner.visibility = View.VISIBLE
-        }
-        io.execute {
-            val started = moonCaptureStartedMs
-            var output: ByteArray? = null
-            var usedFusion = false
-            val valid = frames.filter { it.jpegFile.isFile && it.jpegFile.length() > 0L && it.exposureProduct > 0.0 }
-            // Moon HDR must never fuse the ambient/environment bracket with lunar frames. The
-            // environment exposure is often several stops brighter and makes the lunar disc wash out.
-            // Fuse only the dedicated short Moon frames, anchored to the shortest exposure so the
-            // full-resolution base retains the safest highlight headroom.
-            val lunarFrames = valid.filter {
-                it.role == MoonExposurePlanner.Role.MOON_REFERENCE ||
-                    it.role == MoonExposurePlanner.Role.MOON_DETAIL
-            }
-            val lunarReferenceIndex = lunarFrames.indices.minByOrNull { lunarFrames[it].exposureProduct }
-            if (lunarFrames.isNotEmpty()) {
-                try {
-                    if (lunarFrames.size >= 2 && lunarReferenceIndex != null) {
-                        val jpegBytes = lunarFrames.map { it.jpegFile.readBytes() }
-                        val exposureValues = lunarFrames.map {
-                            it.exposureProduct.toFloat().coerceAtLeast(1f)
-                        }.toFloatArray()
-                        val elapsed = SystemClock.elapsedRealtime() - started
-                        val remaining = (6_000L - elapsed - 350L).coerceAtLeast(0L)
-                        if (remaining >= 250L) {
-                            val profile = TitanDeviceProfile.get(this@MainActivity)
-                            val edge = when (profile.tier) {
-                                TitanDeviceProfile.Tier.LOW -> 768
-                                TitanDeviceProfile.Tier.MID -> 1024
-                                TitanDeviceProfile.Tier.HIGH -> 1280
-                            }
-                            var retainedReferenceOnOom = false
-                            output = com.titan.optics.hdr.HdrPipeline.process(
-                                jpegs = jpegBytes,
-                                exposures = exposureValues,
-                                referenceIndex = lunarReferenceIndex,
-                                cacheDir = cacheDir,
-                                stage = { stage ->
-                                    if (stage == "Keeping full-resolution reference") retainedReferenceOnOom = true
-                                    runOnUiThread { astroBanner.text = "MOON · lunar $stage" }
-                                },
-                                cancelled = { false },
-                                preferredWorkingEdge = edge,
-                                maxProcessingMs = remaining,
-                                applyBacklightTone = false,
-                                preserveTransientReference = true,
-                                preserveReferenceResolutionOnOom = true
-                            )
-                            usedFusion = !retainedReferenceOnOom
-                        }
-                    }
-                } catch (t: Throwable) {
-                    Log.w("TitanMoon", "Lunar-only HDR fusion failed; retaining the shortest lunar exposure", t)
-                }
-                // Never fall back to the ambient frame: it is deliberately exposed for buildings
-                // and sky, not for the Moon. Saving a single short lunar frame is safer than a
-                // successful-looking HDR result with a clipped lunar disc.
-                if (output == null && lunarReferenceIndex != null) {
-                    output = runCatching { lunarFrames[lunarReferenceIndex].jpegFile.readBytes() }.getOrNull()
-                }
-            } else {
-                Log.w("TitanMoon", "No valid lunar exposure was captured; refusing to publish an ambient-only Moon result")
-            }
-            val saved = output?.let { runCatching { media.saveMoonJpeg(it) }.getOrNull() }
-            if (saved != null) cleanupMoonCaptureFolderWhenSafe(completedFolder)
-            runOnUiThread {
-                astroStacking = false
-                if (saved != null) {
-                    astroCaptureFolder = null
-                    val elapsed = SystemClock.elapsedRealtime() - moonCaptureStartedMs
-                    val rawNote = if (rawReference != null) " · RAW sensor sampled" else " · JPEG-only"
-                    astroBanner.text = "☾ MOON · ONE JPEG SAVED${if (usedFusion) " · MULTI-FRAME" else " · REFERENCE FALLBACK"}$rawNote · ${elapsed}ms"
-                    toast(if (elapsed <= 6_000L) "Moon JPEG saved in ${elapsed}ms" else "Moon JPEG saved; capture exceeded 6 s budget on this camera")
-                } else {
-                    astroBanner.text = "MOON · save failed; source frames retained"
-                    toast(error ?: "Could not save the Moon JPEG; source frames were retained")
-                }
-            }
-        }
-    }
-
     private fun enterAstroMode() {
         val inf = info ?: return
         val unavailableReason = when {
@@ -1632,7 +1446,6 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         applyPreviewLayout()
         applySettings()
         updateAllUi()
-        moonActive = false
         astroActive = true
         astroBanner.text = "✦ ASTRO MODE · tap shutter to capture RAW frames"
         astroBanner.visibility = View.VISIBLE
@@ -1685,7 +1498,7 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
         }
         runOnUiThread {
             astroCapturing = done < total
-            astroBanner.text = "${if (moonActive) "MOON" else "ASTRO"} · RAW capture $done/$total"
+            astroBanner.text = "ASTRO · RAW capture $done/$total"
             astroBanner.visibility = View.VISIBLE
         }
     }
@@ -1693,34 +1506,6 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
     override fun onAstroCaptureFinished(frames: List<AstroRawFrameWriter.Frame>, error: String?) {
         runOnUiThread {
             astroCapturing = false
-            if (moonActive) {
-                val selected = MoonFrameSelector.selectSharpest(frames)
-                if (selected == null) {
-                    runCatching { astroCaptureFolder?.deleteRecursively() }
-                    astroCaptureFolder = null
-                    astroBanner.text = "MOON · no valid sharp RAW frame"
-                    toast("Moon capture failed: no valid RAW frame")
-                    return@runOnUiThread
-                }
-                astroStacking = true
-                astroBanner.text = "MOON · selecting sharpest ${frames.size} RAW frames…"
-                io.execute {
-                    val saved = runCatching { media.saveMoonDng(selected.frame.rawFile) }.getOrNull()
-                    if (saved != null) runCatching { astroCaptureFolder?.deleteRecursively() }
-                    runOnUiThread {
-                        astroStacking = false
-                        if (saved != null) {
-                            astroCaptureFolder = null
-                            astroBanner.text = "☾ MOON · ORIGINAL RAW SAVED · ${frames.size} frames checked"
-                            toast("Sharpest original Moon DNG saved · no synthetic details added")
-                        } else {
-                            astroBanner.text = "MOON · gallery save failed; RAW files retained"
-                            toast("Could not save Moon DNG; captured RAW files were retained")
-                        }
-                    }
-                }
-                return@runOnUiThread
-            }
             if (frames.size < 3) {
                 // An unusable partial burst cannot be stacked; remove its private RAW/DNG files
                 // so repeated camera failures do not silently consume storage.
@@ -2154,9 +1939,6 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             true, row2) {
             if (astroActive) exitAstroMode() else enterAstroMode()
         }
-        addTile(if (moonActive) "EXIT MOON" else "MOON", R.drawable.ic_moon, true, row2) {
-            if (moonActive) exitMoonMode() else enterMoonMode()
-        }
         panel.addView(TextView(this).apply {
             text = "Camera modes"
             setTextColor(Ui.WHITE_SOFT)
@@ -2427,8 +2209,6 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
                 proAvailable(inf), "Pro mode is not available on this camera", true) { enterPro() }
             list += Tool(if (astroActive) "Exit Astro" else "Astro", "", R.drawable.ic_astro,
                 null, astroActive, true, "", true) { if (astroActive) exitAstroMode() else enterAstroMode() }
-            list += Tool(if (moonActive) "Exit Moon" else "Moon", "", R.drawable.ic_moon,
-                null, moonActive, true, "", true) { if (moonActive) exitMoonMode() else enterMoonMode() }
             list += Tool("Settings", "", R.drawable.ic_settings, null, false, true, "", true) {
                 startActivity(Intent(this, SettingsActivity::class.java))
             }
@@ -2671,9 +2451,8 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
 
     private fun switchCamera() {
         if (recording || !running || astroCapturing || astroStacking) return
-        if (astroActive || moonActive) {
+        if (astroActive) {
             astroActive = false
-            moonActive = false
             astroBanner.visibility = View.GONE
             modeMore.text = "PORTRAIT"
         }
@@ -2856,14 +2635,28 @@ class MainActivity : ComponentActivity(), CameraEngine.Listener {
             }
             evLabel.text = "HDR: merging RAW burst"
             evLabel.visibility = View.VISIBLE
+            hdrCaptureMs = android.os.SystemClock.elapsedRealtime() - hdrStartMs
+            val plan = hdrPlan
+            val threads = plan?.threads ?: HdrBudget.threads(this)
+            val quality = plan?.quality ?: 1
+            val faces = engine.hdrRawFaces
             io.execute {
                 val result = try {
-                    HdrRawPipeline.process(this@MainActivity, files, meta, exposureScales, orientation, cacheDir)
+                    HdrRawPipeline.process(files, meta, exposureScales, orientation, cacheDir, threads, quality, faces)
                 } catch (t: Throwable) {
                     HdrRawPipeline.Result(null, t.message ?: t.javaClass.simpleName)
                 }
                 files.forEach { it.delete() }
                 val uri = result.jpeg?.let { runCatching { media.savePhoto(it) }.getOrNull() }
+                val totalMs = android.os.SystemClock.elapsedRealtime() - hdrStartMs
+                if (uri != null) {
+                    // Learn this phone's real speed so the next shot is planned to finish within the budget.
+                    HdrBudget.record(this, files.size, quality, threads, result.megapixels, hdrCaptureMs,
+                        result.nativeMs, result.encodeMs, totalMs)
+                    Log.i("TitanHdrBudget", "done total=${totalMs}ms capture=${hdrCaptureMs}ms native=${result.nativeMs}ms " +
+                        "encode=${result.encodeMs}ms frames=${files.size} threads=$threads quality=$quality " +
+                        "predicted=${plan?.predictedMs}ms")
+                }
                 runOnUiThread {
                     if (uri != null) {
                         hdrRunning = false

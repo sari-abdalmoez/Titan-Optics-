@@ -4,8 +4,6 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.hardware.camera2.CameraAccessException
@@ -39,13 +37,7 @@ import com.titan.optics.hdr.HdrRawFrameWriter
 import com.titan.optics.hdr.RawHdrExposurePlanner
 import java.nio.ByteBuffer
 import com.titan.optics.astro.AstroRawFrameWriter
-import com.titan.optics.moon.MoonCaptureFrame
-import com.titan.optics.moon.MoonExposurePlanner
-import com.titan.optics.moon.MoonRawReferenceWriter
-import com.titan.optics.moon.MoonRawExposureAnalyzer
-import com.titan.optics.moon.MoonDiscDetector
 import kotlin.math.abs
-import kotlin.math.roundToInt
 import java.io.IOException
 import java.util.concurrent.Executors
 import java.util.concurrent.Executor
@@ -90,8 +82,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         fun onHdrDone(uri: Uri?, error: String?)
         fun onAstroCaptureProgress(done: Int, total: Int) {}
         fun onAstroCaptureFinished(frames: List<AstroRawFrameWriter.Frame>, error: String?) {}
-        fun onMoonCaptureProgress(done: Int, total: Int) {}
-        fun onMoonCaptureFinished(frames: List<MoonCaptureFrame>, rawReference: File?, error: String?) {}
         /** RAW burst for HDR finished. [error] is null on success; files are packed uint16 frames. */
         fun onHdrRawFinished(files: List<File>, meta: HdrRawFrameWriter.Meta?, exposureScales: FloatArray, orientation: Int, error: String?) {}
     }
@@ -149,8 +139,14 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var readerSize: Dim? = null
     private var astroReader: ImageReader? = null
     private val astroIo = Executors.newSingleThreadExecutor { r -> Thread(r, "titan-astro-raw").apply { isDaemon = true } }
-    private val moonRawIo = Executors.newSingleThreadExecutor { r -> Thread(r, "titan-moon-raw").apply { isDaemon = true } }
     private var astroCaptureActive = false
+    /** Faces the camera reported most recently, as x0,y0,x1,y1 normalised to the active array (sensor raster). */
+    @Volatile private var lastFaceBoxes = FloatArray(0)
+    @Volatile private var lastFaceNs = 0L
+    private var activeArrayCache: android.graphics.Rect? = null
+    /** Faces handed to the RAW HDR tone engine for the shot in progress (empty when none were seen recently). */
+    @Volatile var hdrRawFaces: FloatArray = FloatArray(0)
+        private set
     // RAW burst HDR reuses the RAW reader/session machinery of Astro, with its own exposure policy and writer.
     private var rawBurstHdr = false
     private val hdrRawFiles = ArrayList<File>()
@@ -172,31 +168,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var astroPendingImage: Image? = null
     private var astroFrameWriting = false
     private val astroFrames = ArrayList<AstroRawFrameWriter.Frame>()
-    // Moon uses a dedicated JPEG+optional RAW session. It never reuses Astro's long-exposure stacker.
-    private var moonCaptureActive = false
-    private var moonRawEnabled = false
-    private var moonRawReader: ImageReader? = null
-    private var moonJpegReader: ImageReader? = null
-    private var moonRawSize: Dim? = null
-    private var moonJpegSize: Dim? = null
-    private var moonCharacteristics: CameraCharacteristics? = null
-    private var moonDirectory: File? = null
-    private var moonPlan: List<MoonExposurePlanner.Shot> = emptyList()
-    private var moonIndex = 0
-    private var moonRequestedFrameCount = 3
-    private var moonAmbientExposureNs: Long? = null
-    private var moonAmbientIso: Int? = null
-    private var moonPendingJpeg: Image? = null
-    private var moonPendingRaw: Image? = null
-    private var moonPendingResult: TotalCaptureResult? = null
-    private var moonFrameWriting = false
-    private var moonRawFallbackIssued = false
-    /** Normalized to the active crop, derived from the first Moon JPEG proxy; null means no confident disc. */
-    private var moonSensorRoi: MoonDiscDetector.Roi? = null
-    @Volatile private var moonRawWritePending = false
-    @Volatile private var moonRawFile: File? = null
-    private val moonFrames = ArrayList<MoonCaptureFrame>()
-    private var moonStartedAtNs = 0L
     private var astroCharacteristics: CameraCharacteristics? = null
     /** Separate low-resolution YUV stream used only while the F (Smart Focus) button is enabled. */
     private var focusAnalysisReader: ImageReader? = null
@@ -357,7 +328,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var hdrActive = false
     private var hdrExpected = 0
     private var hdrRefIndex = 0
-    private var hdrStartedAtMs = 0L
     private var hdrSuppress = 0
     private var hdrSuppressUntil = 0L   // frames of a cancelled burst are dropped only inside this window
     private var hdrToken = 0L
@@ -505,8 +475,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             io.shutdown()
             photoIo.shutdown()
             astroIo.shutdown()
-            // Let an already-queued DNG writer finish; shutdown() does not interrupt its Image buffer.
-            moonRawIo.shutdown()
         }
     }
 
@@ -533,7 +501,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
     private fun recoverFromConfigureFailure(inf: CamInfo): Boolean {
         if (configureReopenAttempts >= MAX_CONFIGURE_REOPENS || surface == null ||
-            recording || astroCaptureActive || moonCaptureActive || hdrActive) return false
+            recording || astroCaptureActive || hdrActive) return false
         configureReopenAttempts++
         val delayMs = 300L * configureReopenAttempts * configureReopenAttempts
         Log.w("TitanCameraLifecycle", "Session configuration failed on camera ${inf.id}; reopening the device " +
@@ -717,11 +685,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             astroReader = null
             astroCharacteristics = null
         }
-        if (!moonCaptureActive) closeMoonReaders()
-        if (moonCaptureActive) {
-            // The Moon burst uses the complete still stream budget; retire optional focus analysis.
-            closeFocusAnalysisReader()
-        } else if (cfg.mode == Mode.VIDEO) {
+        if (cfg.mode == Mode.VIDEO) {
             // Retire any YUV analysis surface inherited from PHOTO before configuring the
             // preview/recorder session. This avoids unsupported 3-output combinations.
             closeFocusAnalysisReader()
@@ -733,21 +697,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         if (recording) {
             // With the GPU path the encoder is fed by GL, so the camera only writes to the GL input.
             if (!gpuRecording) recorder?.surface?.let { outputs += it }
-        } else if (moonCaptureActive) {
-            val jpeg = ensureMoonJpegReader() ?: run {
-                abortMoonCapture("Moon JPEG stream is unavailable")
-                return
-            }
-            outputs += jpeg.surface
-            if (moonRawEnabled) {
-                val raw = ensureMoonRawReader() ?: run {
-                    moonRawEnabled = false
-                    closeMoonRawReader()
-                    restartSession(after, onFailure, allowFocusAnalysisFallback)
-                    return
-                }
-                outputs += raw.surface
-            }
         } else if (astroCaptureActive) {
             val raw = ensureAstroReader(inf)
             if (raw == null) {
@@ -806,28 +755,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                         return
                     }
                     Log.e("TitanCameraSession", "Configure failed camera=${inf.id} mode=${cfg.mode} outputs=${outputs.size} " +
-                        "preview=${idleInputSize ?: "unknown"} photo=${sessionPhotoSize ?: cfg.photo} reader=${readerSize} " +
+                        "preview=${previewDim} photo=${sessionPhotoSize ?: cfg.photo} reader=${readerSize} " +
                         "raw=${astroRawSize} focusSize=${focusAnalysisSize} focus=${focusAnalysisReader != null} " +
-                        "recording=$recording gpu=$gpuRecording astro=$astroCaptureActive moon=$moonCaptureActive generation=$generation")
-                    if (moonCaptureActive && moonRawEnabled) {
-                        Log.w("TitanMoon", "HAL rejected preview+JPEG+RAW Moon session; retrying JPEG-only capture")
-                        moonRawEnabled = false
-                        closeMoonRawReader()
-                        restartSession(after, onFailure, allowFocusAnalysisFallback = false)
-                        return
-                    }
-                    if (moonCaptureActive && moonJpegSize != null) {
-                        val current = moonJpegSize!!
-                        val smaller = inf.photoSizes.filter { it.area < current.area && it.area <= 25_000_000L }
-                            .maxByOrNull { it.area }
-                        if (smaller != null) {
-                            moonJpegSize = smaller
-                            closeMoonJpegReader()
-                            Log.w("TitanMoon", "Retrying Moon JPEG stream at ${smaller.w}x${smaller.h}")
-                            restartSession(after, onFailure, allowFocusAnalysisFallback = false)
-                            return
-                        }
-                    }
+                        "recording=$recording gpu=$gpuRecording astro=$astroCaptureActive generation=$generation")
                     if (focusAnalysisReader != null && allowFocusAnalysisFallback) {
                         Log.w("TitanFocus", "Camera rejected the optional YUV analysis output; retrying without F analysis")
                         focusAnalysisUnavailable = true
@@ -836,7 +766,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                         return
                     }
                     // Retry with smaller camera-advertised JPEG streams before failing the whole preview.
-                    if (!recording && !astroCaptureActive && !moonCaptureActive && cfg.mode != Mode.VIDEO && sessionPhotoFallbackAttempts < 3) {
+                    if (!recording && !astroCaptureActive && cfg.mode != Mode.VIDEO && sessionPhotoFallbackAttempts < 3) {
                         val current = sessionPhotoSize ?: cfg.photo
                         val next = inf.photoSizes
                             .filter { it.area < current.area && kotlin.math.abs(it.ratio - current.ratio) < 0.08 }
@@ -891,22 +821,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             }
         } catch (e: CameraAccessException) {
             Log.e("TitanCameraSession", "createCaptureSession reason=${e.reason} outputs=${outputs.size} mode=${cfg.mode}", e)
-            if (moonCaptureActive && moonRawEnabled) {
-                moonRawEnabled = false
-                closeMoonRawReader()
-                restartSession(after, onFailure, allowFocusAnalysisFallback = false)
-                return
-            }
-            if (moonCaptureActive && moonJpegSize != null) {
-                val current = moonJpegSize!!
-                val smaller = inf.photoSizes.filter { it.area < current.area && it.area <= 25_000_000L }.maxByOrNull { it.area }
-                if (smaller != null) {
-                    moonJpegSize = smaller
-                    closeMoonJpegReader()
-                    restartSession(after, onFailure, allowFocusAnalysisFallback = false)
-                    return
-                }
-            }
             // CAMERA_ERROR / DISCONNECTED / IN_USE mean the device (not the stream list) is unusable, typically
             // because another camera app just held the sensor. Smaller photo sizes cannot fix that; reopen the device.
             if (onFailure == null && isDeviceFault(e.reason) && recoverFromConfigureFailure(inf)) return
@@ -917,7 +831,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 restartSession(after, onFailure, allowFocusAnalysisFallback = false)
                 return
             }
-            if (!recording && !astroCaptureActive && !moonCaptureActive && cfg.mode != Mode.VIDEO && sessionPhotoFallbackAttempts < 3) {
+            if (!recording && !astroCaptureActive && cfg.mode != Mode.VIDEO && sessionPhotoFallbackAttempts < 3) {
                 val current = sessionPhotoSize ?: cfg.photo
                 val next = inf.photoSizes.filter { it.area < current.area && kotlin.math.abs(it.ratio - current.ratio) < 0.08 }
                     .sortedByDescending { it.area }.firstOrNull()
@@ -938,22 +852,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             onFailure?.invoke()
         } catch (e: IllegalArgumentException) {
             Log.e("TitanCameraSession", "createCaptureSession rejected outputs=${outputs.size} mode=${cfg.mode}", e)
-            if (moonCaptureActive && moonRawEnabled) {
-                moonRawEnabled = false
-                closeMoonRawReader()
-                restartSession(after, onFailure, allowFocusAnalysisFallback = false)
-                return
-            }
-            if (moonCaptureActive && moonJpegSize != null) {
-                val current = moonJpegSize!!
-                val smaller = inf.photoSizes.filter { it.area < current.area && it.area <= 25_000_000L }.maxByOrNull { it.area }
-                if (smaller != null) {
-                    moonJpegSize = smaller
-                    closeMoonJpegReader()
-                    restartSession(after, onFailure, allowFocusAnalysisFallback = false)
-                    return
-                }
-            }
             if (focusAnalysisReader != null && allowFocusAnalysisFallback) {
                 Log.w("TitanFocus", "YUV analysis output was rejected; retrying without it", e)
                 focusAnalysisUnavailable = true
@@ -961,7 +859,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 restartSession(after, onFailure, allowFocusAnalysisFallback = false)
                 return
             }
-            if (!recording && !astroCaptureActive && !moonCaptureActive && cfg.mode != Mode.VIDEO && sessionPhotoFallbackAttempts < 3) {
+            if (!recording && !astroCaptureActive && cfg.mode != Mode.VIDEO && sessionPhotoFallbackAttempts < 3) {
                 val current = sessionPhotoSize ?: cfg.photo
                 val next = inf.photoSizes.filter { it.area < current.area && kotlin.math.abs(it.ratio - current.ratio) < 0.08 }
                     .sortedByDescending { it.area }.firstOrNull()
@@ -990,14 +888,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     }
 
     private fun closeCamera() {
+        activeArrayCache = null
+        lastFaceBoxes = FloatArray(0)
         if (hdrActive) abortHdr("HDR was interrupted because the camera closed")
-        if (moonCaptureActive) {
-            moonCaptureActive = false
-            moonPendingJpeg?.close(); moonPendingJpeg = null
-            moonPendingRaw?.close(); moonPendingRaw = null
-            moonPendingResult = null
-            listener.onMoonCaptureFinished(moonFrames.toList(), moonRawFile, "Moon capture interrupted because the camera closed")
-        }
         if (astroCaptureActive) {
             astroCaptureActive = false
             astroPendingImage?.close(); astroPendingImage = null
@@ -1018,11 +911,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         astroReader?.close(); astroReader = null
         astroCharacteristics = null
         astroRawSize = null
-        closeMoonReaders()
-        moonCaptureActive = false
-        moonPendingJpeg?.close(); moonPendingJpeg = null
-        moonPendingRaw?.close(); moonPendingRaw = null
-        moonPendingResult = null
         closeFocusAnalysisReader()
         focusTapPoint = null
         focusTapPointExpiresMs = 0L
@@ -1238,15 +1126,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         if (recording && !gpuRecording) recorder?.surface?.let { b.addTarget(it) }
         if (still) imageReader?.surface?.let { b.addTarget(it) }
         b.applyCommon(inf, still)
-        if (moonCaptureActive && !still && inf.maxAeRegions > 0) {
-            val active = moonCharacteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-            if (active != null) {
-                val crop = lastCrop?.let { Rect(it) }?.apply { intersect(active) }
-                    ?.takeIf { it.width() > 0 && it.height() > 0 } ?: active
-                val region = moonMeteringRect(crop)
-                b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(MeteringRectangle(region, MeteringRectangle.METERING_WEIGHT_MAX)))
-            }
-        }
         return b
     }
 
@@ -1296,7 +1175,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         // sensor-to-output color calibration, not a look/filter control. Camera2 retains its vendor AWB/CCM.
         // Only the shared, channel-neutral Smart Lighting tone curve may be requested here. Creative looks are
         // applied after ISP output by the same Titan shader in preview/recording and photo processing.
-        val smart = !moonCaptureActive && ispGrading && cfg.smartLighting != SmartLighting.OFF && inf.manualPostProcessing
+        val smart = ispGrading && cfg.smartLighting != SmartLighting.OFF && inf.manualPostProcessing
         if (smart && inf.tonemapModes.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)) {
             val curve = SmartLighting.curve(cfg.smartLighting, lastEvApplied)
             set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
@@ -1424,6 +1303,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             if (cfg.smartLighting == SmartLighting.STRONG_AUTO) trackExposureValue(result)
             reportTapFocusResult(result)
             updateVideoFaceRegion(result, info)
+            info?.let { recordFaces(result, it) }
             updateFaceMetering(result, info)
             if (precaptureToken != 0L) onPrecaptureResult(result)
         }
@@ -1464,6 +1344,28 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
      * Uses HAL face rectangles to guide AE/AF on supported devices. A user tap has priority for 3.5 seconds;
      * region updates are rate-limited and ignored when the face box barely moves to avoid request churn.
      */
+    private fun recordFaces(result: TotalCaptureResult, inf: CamInfo) {
+        val faces = result.get(CaptureResult.STATISTICS_FACES)
+        if (faces == null || faces.isEmpty()) {
+            lastFaceBoxes = FloatArray(0)
+            return
+        }
+        val ar = activeArrayCache ?: runCatching {
+            manager.getCameraCharacteristics(inf.id).get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        }.getOrNull()?.also { activeArrayCache = it } ?: return
+        val w = ar.width().toFloat(); val h = ar.height().toFloat()
+        if (w <= 0f || h <= 0f) return
+        val out = ArrayList<Float>()
+        for (f in faces) {
+            if (f.score < 50 || out.size >= 32) continue
+            val b = f.bounds
+            out += ((b.left - ar.left) / w).coerceIn(0f, 1f); out += ((b.top - ar.top) / h).coerceIn(0f, 1f)
+            out += ((b.right - ar.left) / w).coerceIn(0f, 1f); out += ((b.bottom - ar.top) / h).coerceIn(0f, 1f)
+        }
+        lastFaceBoxes = out.toFloatArray()
+        lastFaceNs = System.nanoTime()
+    }
+
     private fun updateFaceMetering(result: TotalCaptureResult, inf: CamInfo?) {
         if (!smartFocusEnabled || inf == null || inf.maxDetectedFaces <= 0 ||
             (inf.maxAfRegions <= 0 && inf.maxAeRegions <= 0) || cfg.proFocus != null && !recording) return
@@ -1701,491 +1603,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
     }
 
-    private fun closeMoonJpegReader() {
-        moonJpegReader?.close()
-        moonJpegReader = null
-    }
-
-    private fun closeMoonRawReader() {
-        moonRawReader?.close()
-        moonRawReader = null
-    }
-
-    private fun closeMoonReaders() {
-        closeMoonJpegReader()
-        // DngCreator must finish reading an acquired RAW Image before its ImageReader is closed.
-        if (!moonRawWritePending) closeMoonRawReader()
-    }
-
-    /** Safe to query from the UI thread while the optional private DNG write finishes. */
-    fun isMoonRawWritePending(): Boolean = moonRawWritePending
-
-    private fun ensureMoonJpegReader(): ImageReader? {
-        val size = moonJpegSize ?: return null
-        val current = moonJpegReader
-        if (current != null && current.width == size.w && current.height == size.h) return current
-        closeMoonJpegReader()
-        return try {
-            ImageReader.newInstance(size.w, size.h, ImageFormat.JPEG, 2).also { reader ->
-                reader.setOnImageAvailableListener({ source ->
-                    val image = try { source.acquireNextImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
-                    if (!moonCaptureActive || moonPendingJpeg != null) image.close()
-                    else {
-                        moonPendingJpeg = image
-                        tryFinishMoonFrame()
-                    }
-                }, bg)
-                moonJpegReader = reader
-            }
-        } catch (e: Exception) {
-            Log.e("TitanMoon", "Could not create Moon JPEG reader", e)
-            null
-        }
-    }
-
-    private fun ensureMoonRawReader(): ImageReader? {
-        val size = moonRawSize ?: return null
-        val current = moonRawReader
-        if (current != null && current.width == size.w && current.height == size.h) return current
-        closeMoonRawReader()
-        return try {
-            ImageReader.newInstance(size.w, size.h, ImageFormat.RAW_SENSOR, 2).also { reader ->
-                reader.setOnImageAvailableListener({ source ->
-                    val image = try { source.acquireNextImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
-                    if (!moonCaptureActive || !moonRawEnabled || moonIndex != 0 || moonPendingRaw != null) image.close()
-                    else {
-                        moonPendingRaw = image
-                        tryFinishMoonFrame()
-                    }
-                }, bg)
-                moonRawReader = reader
-            }
-        } catch (e: Exception) {
-            Log.e("TitanMoon", "Could not create Moon RAW reader", e)
-            null
-        }
-    }
-
-    /** Capture a short lunar bracket. Sensor exposure remains global per frame; JPEG fusion localizes its effect. */
-    fun captureMoon(frameCount: Int, directory: File, rawSize: Dim?, jpegSize: Dim) {
-        bg.post {
-            val cam = device
-            val inf = info
-            fun fail(message: String) { listener.onMoonCaptureFinished(emptyList(), null, message) }
-            if (cam == null || inf == null || session == null) return@post fail("Camera is not ready")
-            if (recording || cfg.mode == Mode.VIDEO || astroCaptureActive || moonCaptureActive || hdrActive || moonRawWritePending)
-                return@post fail("Wait for the previous Moon RAW buffer to be released")
-            if (!inf.isBack) return@post fail("Moon mode requires the rear camera")
-            if (!directory.exists() && !directory.mkdirs()) return@post fail("Moon temporary storage is unavailable")
-            val chars = try { manager.getCameraCharacteristics(inf.id) }
-            catch (e: Exception) { return@post fail("Could not read camera characteristics") }
-            moonCharacteristics = chars
-            moonAmbientExposureNs = lastExposureNs
-            moonAmbientIso = lastIso
-            moonDirectory = directory
-            moonJpegSize = jpegSize.takeIf { size -> inf.photoSizes.contains(size) }
-                ?: inf.photoSizes.filter { it.area <= 25_000_000L }.maxByOrNull { it.area }
-                ?: inf.photoSizes.maxByOrNull { it.area }
-            if (moonJpegSize == null) return@post fail("Camera has no supported JPEG size")
-            moonRawSize = rawSize?.takeIf { inf.rawSupported && inf.rawSizes.contains(it) }
-            moonRawEnabled = moonRawSize != null
-            moonRequestedFrameCount = frameCount.coerceIn(3, 5)
-            moonPlan = emptyList() // Build only after the central AE metering region has settled.
-            moonIndex = 0
-            moonFrames.clear()
-            moonRawFile?.delete(); moonRawFile = null
-            moonPendingJpeg?.close(); moonPendingJpeg = null
-            moonPendingRaw?.close(); moonPendingRaw = null
-            moonPendingResult = null
-            moonFrameWriting = false
-            moonRawFallbackIssued = false
-            moonSensorRoi = null
-            moonStartedAtNs = System.nanoTime()
-            moonCaptureActive = true
-            Log.i("TitanMoon", "frameCount=${moonRequestedFrameCount} jpeg=${moonJpegSize} raw=${moonRawSize} manual=${inf.manualSensor}")
-            val afterMoonMetering = { startMoonBurstAfterMetering() }
-            restartSession(after = afterMoonMetering, onFailure = {
-                if (moonRawEnabled) {
-                    moonRawEnabled = false
-                    closeMoonRawReader()
-                    restartSession(after = afterMoonMetering, onFailure = {
-                        abortMoonCapture("Camera could not configure Moon JPEG capture")
-                    }, allowFocusAnalysisFallback = false)
-                } else abortMoonCapture("Camera could not configure Moon JPEG capture")
-            }, allowFocusAnalysisFallback = false)
-        }
-    }
-
-    private fun startMoonBurstAfterMetering() {
-        bg.postDelayed({
-            if (!moonCaptureActive) return@postDelayed
-            val inf = info ?: return@postDelayed abortMoonCapture("Camera information unavailable")
-            val exposureRange = inf.exposureRangeNs
-            val isoRange = inf.isoRange
-            moonPlan = MoonExposurePlanner.create(
-                frameCount = moonRequestedFrameCount,
-                meteredExposureNs = lastExposureNs,
-                meteredIso = lastIso,
-                minExposureNs = exposureRange?.lower ?: 1_000_000L,
-                maxExposureNs = exposureRange?.upper ?: 1_000_000_000L,
-                minIso = isoRange?.lower ?: 100,
-                maxIso = isoRange?.upper ?: 1600,
-                manualSensor = inf.manualSensor && exposureRange != null && isoRange != null,
-                evMin = inf.evMin,
-                evMax = inf.evMax,
-                evStep = inf.evStep,
-                environmentExposureNs = moonAmbientExposureNs,
-                environmentIso = moonAmbientIso
-            )
-            listener.onMoonCaptureProgress(0, moonPlan.size)
-            Log.i("TitanMoon", "metered centre exposure=${lastExposureNs}ns ISO=$lastIso; ambient=${moonAmbientExposureNs}ns/ISO$moonAmbientIso; " +
-                "plan=${moonPlan.joinToString { "${it.role}:${it.exposureNs}ns/ISO${it.iso}" }}")
-            captureNextMoonFrame()
-        }, 300L)
-    }
-
-    private fun captureNextMoonFrame() {
-        if (!moonCaptureActive) return
-        if (moonIndex >= moonPlan.size) return finishMoonCapture(null)
-        // Reserve time for fusion and publication. On slow HALs return a clean environment reference
-        // rather than starting another full-resolution stall after the 4.5 s capture budget.
-        val elapsedMs = (System.nanoTime() - moonStartedAtNs) / 1_000_000L
-        if (elapsedMs >= 4_500L && moonFrames.isNotEmpty()) {
-            val hasEnvironment = moonFrames.any { it.role == MoonExposurePlanner.Role.ENVIRONMENT }
-            val nextEnvironment = moonPlan.indexOfFirst { it.role == MoonExposurePlanner.Role.ENVIRONMENT }
-            if (!hasEnvironment && nextEnvironment >= moonIndex) moonIndex = nextEnvironment
-            else return finishMoonCapture("Capture time budget reached; using captured frames")
-        }
-        val cam = device ?: return abortMoonCapture("Camera closed during Moon capture")
-        val inf = info ?: return abortMoonCapture("Camera information unavailable")
-        val s = session ?: return abortMoonCapture("Moon capture session unavailable")
-        val shot = moonPlan[moonIndex]
-        try {
-            val request = cam.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                surface?.let { addTarget(it) }
-                moonJpegReader?.surface?.let { addTarget(it) } ?: throw IllegalStateException("Moon JPEG reader missing")
-                if (moonIndex == 0 && moonRawEnabled) {
-                    moonRawReader?.surface?.let { addTarget(it) } ?: throw IllegalStateException("Moon RAW reader missing")
-                }
-                set(CaptureRequest.JPEG_ORIENTATION, mediaOrientation(inf))
-                set(CaptureRequest.JPEG_QUALITY, 96.toByte())
-                if (shot.manual && inf.manualSensor) {
-                    set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, shot.exposureNs.coerceIn(inf.exposureRangeNs?.lower ?: 1L, inf.exposureRangeNs?.upper ?: Long.MAX_VALUE))
-                    set(CaptureRequest.SENSOR_SENSITIVITY, shot.iso.coerceIn(inf.isoRange?.lower ?: 1, inf.isoRange?.upper ?: 1600))
-                    set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(shot.exposureNs + 2_000_000L, 12_000_000L))
-                } else {
-                    set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-                    if (inf.evMin <= inf.evMax) set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, shot.evCompensation.coerceIn(inf.evMin, inf.evMax))
-                    // Fallback for modules without manual sensor controls: bias AE toward a centred Moon.
-                    // This affects the whole sensor frame; the environment is preserved by its separate bracket frame.
-                    val active = moonCharacteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-                    if (shot.role != MoonExposurePlanner.Role.ENVIRONMENT && active != null && inf.maxAeRegions > 0) {
-                        val crop = lastCrop?.let { Rect(it) }?.apply { intersect(active) }
-                            ?.takeIf { it.width() > 0 && it.height() > 0 } ?: active
-                        val region = moonMeteringRect(crop)
-                        set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(MeteringRectangle(region, MeteringRectangle.METERING_WEIGHT_MAX)))
-                    }
-                }
-                if (inf.awbModes.contains(CameraMetadata.CONTROL_AWB_MODE_AUTO)) {
-                    set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
-                    if (moonCharacteristics?.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true)
-                        set(CaptureRequest.CONTROL_AWB_LOCK, true)
-                }
-                // Keep focus stable across the lunar burst so crater alignment does not fight AF hunting.
-                if (inf.afModes.contains(CameraMetadata.CONTROL_AF_MODE_OFF) && lastLensFocusDistance != null) {
-                    set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-                    if (inf.minFocusDistance > 0f) set(CaptureRequest.LENS_FOCUS_DISTANCE,
-                        lastLensFocusDistance!!.coerceIn(0f, inf.minFocusDistance))
-                } else if (inf.afModes.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
-                    set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                }
-                Selection.pickMode(inf.noiseModes, CameraMetadata.NOISE_REDUCTION_MODE_FAST,
-                    CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)?.let { set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
-                if (inf.edgeModes.contains(CameraMetadata.EDGE_MODE_OFF)) set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
-                setTag(moonIndex)
-            }.build()
-            s.capture(request, moonCaptureCallback, bg)
-            val expectedIndex = moonIndex
-            bg.postDelayed({
-                if (moonCaptureActive && moonIndex == expectedIndex && !moonFrameWriting)
-                    abortMoonCapture("Moon frame timed out (${moonFrames.size}/${moonPlan.size})")
-            }, if (expectedIndex == 0 && moonRawEnabled) 3_200L else 1_900L)
-            if (expectedIndex == 0 && moonRawEnabled) {
-                // RAW is optional. A slow/buggy RAW output must not discard the JPEG burst.
-                // If JPEG + capture metadata have arrived but RAW has stalled, continue JPEG-only.
-                bg.postDelayed({
-                    if (moonCaptureActive && moonIndex == 0 && !moonFrameWriting && moonRawEnabled &&
-                        moonPendingJpeg != null && moonPendingResult != null && moonPendingRaw == null &&
-                        !moonRawFallbackIssued) {
-                        moonRawFallbackIssued = true
-                        moonRawEnabled = false
-                        Log.w("TitanMoon", "RAW reference timed out; continuing with JPEG lunar bracket")
-                        tryFinishMoonFrame()
-                    }
-                }, 1_450L)
-            }
-        } catch (e: Exception) {
-            abortMoonCapture("Moon capture failed: ${e.message ?: e.javaClass.simpleName}")
-        }
-    }
-
-    private val moonCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
-        override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
-            if (!moonCaptureActive || (request.tag as? Int) != moonIndex) return
-            moonPendingResult = result
-            tryFinishMoonFrame()
-        }
-        override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
-            if (moonCaptureActive) abortMoonCapture("Camera rejected a Moon exposure")
-        }
-    }
-
-    private fun tryFinishMoonFrame() {
-        if (!moonCaptureActive || moonFrameWriting) return
-        val jpegImage = moonPendingJpeg ?: return
-        val result = moonPendingResult ?: return
-        val sensorTimestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return abortMoonCapture("Camera did not report frame timestamp")
-        if (jpegImage.timestamp != sensorTimestamp) return
-        val index = moonIndex
-        val rawImage = if (index == 0 && moonRawEnabled) moonPendingRaw ?: return else null
-        if (rawImage != null && rawImage.timestamp != sensorTimestamp) return
-        val jpegPlane = jpegImage.planes.firstOrNull() ?: return abortMoonCapture("Moon JPEG stream is empty")
-        val jpegBuffer = jpegPlane.buffer.duplicate()
-        val jpegBytes = ByteArray(jpegBuffer.remaining())
-        jpegBuffer.get(jpegBytes)
-        if (jpegBytes.isEmpty()) return abortMoonCapture("Moon JPEG stream is empty")
-        if (index == 0) updateMoonDiscRoi(jpegBytes)
-        if (rawImage != null) applyMoonRawHighlightFeedback(rawImage, index)
-        moonPendingJpeg = null
-        moonPendingRaw = null
-        moonPendingResult = null
-        moonFrameWriting = true
-        val shot = moonPlan[index]
-        val actualExposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: shot.exposureNs
-        val actualIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: shot.iso
-        Log.i("TitanMoon", "frame=$index role=${shot.role} actualExposureNs=$actualExposure actualISO=$actualIso " +
-            "requestedExposureNs=${shot.exposureNs} requestedISO=${shot.iso}")
-        val orientation = info?.let { mediaOrientation(it) } ?: 0
-        var rawQueued = false
-        if (rawImage != null) {
-            try {
-                val folder = moonDirectory ?: throw IOException("Moon directory missing")
-                val chars = moonCharacteristics ?: throw IOException("RAW calibration unavailable")
-                val rawFile = File(folder, "moon_reference.dng")
-                moonRawFile = rawFile
-                moonRawWritePending = true
-                moonRawIo.execute {
-                    val written = try {
-                        MoonRawReferenceWriter.write(rawImage, result, chars, rawFile, orientation)
-                    } catch (e: Throwable) {
-                        Log.w("TitanMoon", "Optional RAW reference write failed", e)
-                        false
-                    } finally {
-                        runCatching { rawImage.close() }
-                    }
-                    val complete = Runnable {
-                        moonRawWritePending = false
-                        moonRawFile = if (written) rawFile else null
-                        if (!written) Log.w("TitanMoon", "RAW DNG was not retained; JPEG Moon output remains available")
-                        if (!moonCaptureActive) closeMoonRawReader()
-                    }
-                    if (!bg.post(complete)) {
-                        // Camera thread may already have stopped during Activity teardown.
-                        moonRawWritePending = false
-                        moonRawFile = if (written) rawFile else null
-                        runCatching { moonRawReader?.close() }
-                        moonRawReader = null
-                    }
-                }
-                rawQueued = true
-            } catch (e: Exception) {
-                moonRawWritePending = false
-                moonRawFile = null
-                runCatching { rawImage.close() }
-                Log.w("TitanMoon", "Could not queue optional RAW reference write; continuing JPEG-only", e)
-            }
-        }
-        try {
-            astroIo.execute {
-                try {
-                    val folder = moonDirectory ?: throw IOException("Moon directory missing")
-                    val jpegFile = File(folder, "moon_${index.toString().padStart(2, '0')}.jpg")
-                    jpegFile.writeBytes(jpegBytes)
-                    jpegImage.close()
-                    bg.post {
-                        moonFrameWriting = false
-                        if (!moonCaptureActive) return@post
-                        moonFrames += MoonCaptureFrame(jpegFile, actualExposure, actualIso, shot.role, sensorTimestamp)
-                        moonIndex++
-                        listener.onMoonCaptureProgress(moonIndex, moonPlan.size)
-                        if (moonIndex >= moonPlan.size) finishMoonCapture(null) else captureNextMoonFrame()
-                    }
-                } catch (e: Throwable) {
-                    runCatching { jpegImage.close() }
-                    if (!rawQueued) runCatching { rawImage?.close() }
-                    bg.post { moonFrameWriting = false; abortMoonCapture("Could not store Moon frame: ${e.message ?: e.javaClass.simpleName}") }
-                }
-            }
-        } catch (e: Exception) {
-            moonFrameWriting = false
-            jpegImage.close()
-            if (!rawQueued) rawImage?.close()
-            abortMoonCapture("Moon storage queue is unavailable")
-        }
-    }
-
-    /**
-     * Detects a compact lunar-disc candidate from a small JPEG proxy. BitmapFactory does not apply
-     * the EXIF orientation tag, so the ROI remains in the camera stream's pixel axes and maps to the
-     * corresponding active-array crop. This runs only for the first frame of a Moon burst.
-     */
-    private fun updateMoonDiscRoi(jpeg: ByteArray) {
-        try {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return
-            var sample = 1
-            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 768) sample *= 2
-            val proxy = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.RGB_565
-                inScaled = false
-            }) ?: return
-            try {
-                val pixels = IntArray(proxy.width * proxy.height)
-                proxy.getPixels(pixels, 0, proxy.width, 0, 0, proxy.width, proxy.height)
-                val roi = MoonDiscDetector.detect(proxy.width, proxy.height, pixels)
-                    ?.takeIf { it.confidence >= 0.48f }
-                moonSensorRoi = roi
-                Log.i("TitanMoon", if (roi == null)
-                    "No confident lunar-disc candidate; retaining safe centre metering fallback"
-                else "Lunar-disc candidate detected in camera stream: $roi")
-            } finally {
-                if (!proxy.isRecycled) proxy.recycle()
-            }
-        } catch (e: OutOfMemoryError) {
-            moonSensorRoi = null
-            Log.w("TitanMoon", "Moon proxy detection skipped by memory pressure; using fallback ROI")
-        } catch (e: Exception) {
-            moonSensorRoi = null
-            Log.w("TitanMoon", "Moon proxy detection failed; using fallback ROI", e)
-        }
-    }
-
-    /** Builds an AE metering rectangle in active-array coordinates from the detected disc ROI. */
-    private fun moonMeteringRect(crop: Rect): Rect {
-        val roi = moonSensorRoi?.takeIf { it.isValid() }
-        // Camera2 scales/crops the active array to the JPEG output aspect ratio. Map normalized JPEG
-        // proxy coordinates through that same centred crop before creating an active-array AE region.
-        val mappedCrop = Rect(crop)
-        val output = moonJpegSize
-        if (output != null && output.w > 0 && output.h > 0 && mappedCrop.width() > 0 && mappedCrop.height() > 0) {
-            val outputAspect = output.w.toFloat() / output.h
-            val cropAspect = mappedCrop.width().toFloat() / mappedCrop.height()
-            if (cropAspect > outputAspect) {
-                val targetW = (mappedCrop.height() * outputAspect).toInt().coerceAtLeast(1)
-                val left = mappedCrop.centerX() - targetW / 2
-                mappedCrop.set(left, mappedCrop.top, left + targetW, mappedCrop.bottom)
-            } else if (cropAspect < outputAspect) {
-                val targetH = (mappedCrop.width() / outputAspect).toInt().coerceAtLeast(1)
-                val top = mappedCrop.centerY() - targetH / 2
-                mappedCrop.set(mappedCrop.left, top, mappedCrop.right, top + targetH)
-            }
-        }
-        if (roi == null) {
-            val halfW = (mappedCrop.width() / 24).coerceAtLeast(1)
-            val halfH = (mappedCrop.height() / 24).coerceAtLeast(1)
-            val cx = mappedCrop.centerX(); val cy = mappedCrop.centerY()
-            return Rect((cx - halfW).coerceAtLeast(mappedCrop.left), (cy - halfH).coerceAtLeast(mappedCrop.top),
-                (cx + halfW).coerceAtMost(mappedCrop.right), (cy + halfH).coerceAtMost(mappedCrop.bottom))
-        }
-        val cx = mappedCrop.left + (roi.centerX * mappedCrop.width()).toInt()
-        val cy = mappedCrop.top + (roi.centerY * mappedCrop.height()).toInt()
-        val halfW = (roi.halfWidth * mappedCrop.width()).toInt().coerceAtLeast(1)
-        val halfH = (roi.halfHeight * mappedCrop.height()).toInt().coerceAtLeast(1)
-        return Rect(
-            (cx - halfW).coerceAtLeast(mappedCrop.left), (cy - halfH).coerceAtLeast(mappedCrop.top),
-            (cx + halfW).coerceAtMost(mappedCrop.right), (cy + halfH).coerceAtMost(mappedCrop.bottom)
-        )
-    }
-
-    /**
-     * Reads a sparse patch around the detected Moon candidate directly from RAW_SENSOR. If the
-     * first lunar frame is near clipping, only later lunar frames are shortened; a confidently
-     * detected but very dim disc can receive a modest exposure increase. Environment frames are
-     * never changed by this feedback, so the surrounding sky/buildings keep their own exposure.
-     */
-    private fun applyMoonRawHighlightFeedback(image: Image, frameIndex: Int) {
-        if (frameIndex != 0 || moonPlan.size < 2) return
-        val white = moonCharacteristics?.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: return
-        val plane = image.planes.firstOrNull() ?: return
-        val jpegSize = moonJpegSize
-        val rawSize = moonRawSize
-        val jpegRoi = moonSensorRoi
-        val rawRoi = if (jpegRoi != null && jpegSize != null && rawSize != null) {
-            MoonDiscDetector.mapRoiToTargetAspect(
-                jpegRoi,
-                jpegSize.w.toFloat() / jpegSize.h,
-                rawSize.w.toFloat() / rawSize.h
-            )
-        } else null
-        val stats = MoonRawExposureAnalyzer.analyze(
-            plane.buffer, image.width, image.height, plane.rowStride, plane.pixelStride, white, rawRoi
-        ) ?: return
-        val scale = MoonRawExposureAnalyzer.adaptiveExposureScale(stats, rawRoi?.confidence ?: 0f)
-        Log.i("TitanMoon", "RAW lunar ROI jpeg=$jpegRoi raw=$rawRoi samples=${stats.samples} clipped=${stats.clippedFraction} " +
-            "p99=${stats.p99Fraction} p99.8=${stats.p998Fraction} p99.95=${stats.p9995Fraction} " +
-            "median=${stats.medianFraction} nextMoonScale=$scale")
-        if (scale in 0.999f..1.001f) return
-        val inf = info ?: return
-        val isoRange = inf.isoRange
-        val minExposure = inf.exposureRangeNs?.lower ?: 1L
-        val updated = moonPlan.toMutableList()
-        for (i in 1 until updated.size) {
-            val shot = updated[i]
-            if (shot.role == MoonExposurePlanner.Role.ENVIRONMENT) continue
-            updated[i] = if (shot.manual && isoRange != null) {
-                val targetProduct = shot.exposureProduct * scale
-                val maxExposure = minOf(inf.exposureRangeNs?.upper ?: 1_000_000_000L, 750_000L)
-                    .coerceAtLeast(minExposure)
-                val newExposure = (shot.exposureNs.toDouble() * scale).toLong()
-                    .coerceIn(minExposure, maxExposure)
-                val newIso = (targetProduct / newExposure.coerceAtLeast(1L)).toInt()
-                    .coerceIn(isoRange.lower, isoRange.upper)
-                shot.copy(exposureNs = newExposure, iso = newIso)
-            } else {
-                val evStep = inf.evStep.takeIf { it.isFinite() && it > 0f } ?: 1f
-                val correctionStops = (kotlin.math.ln(scale.toDouble()) / kotlin.math.ln(2.0) / evStep).roundToInt()
-                shot.copy(evCompensation = (shot.evCompensation + correctionStops).coerceIn(inf.evMin, inf.evMax))
-            }
-        }
-        moonPlan = updated
-    }
-
-    private fun finishMoonCapture(error: String?) {
-        if (!moonCaptureActive) return
-        moonCaptureActive = false
-        val frames = moonFrames.toList()
-        val raw = moonRawFile
-        moonSensorRoi = null
-        restartSession()
-        listener.onMoonCaptureFinished(frames, raw, error)
-    }
-
-    private fun abortMoonCapture(message: String) {
-        if (!moonCaptureActive) return
-        moonCaptureActive = false
-        moonPendingJpeg?.close(); moonPendingJpeg = null
-        moonPendingRaw?.close(); moonPendingRaw = null
-        moonPendingResult = null
-        moonFrameWriting = false
-        val frames = moonFrames.toList()
-        moonSensorRoi = null
-        restartSession()
-        listener.onMoonCaptureFinished(frames, moonRawFile, message)
-    }
-
     private fun ensureAstroReader(inf: CamInfo): ImageReader? {
         val size = astroRawSize ?: inf.rawSizes.maxByOrNull { it.area } ?: return null
         val current = astroReader
@@ -2211,7 +1628,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     }
 
     /** Enters the Titan-owned Astro capture path. It captures sequentially to bound RAW memory use. */
-    fun captureAstro(frameCount: Int, directory: File, rawSize: Dim, moonMode: Boolean = false) {
+    fun captureAstro(frameCount: Int, directory: File, rawSize: Dim) {
         bg.post {
             val cam = device
             val inf = info
@@ -2219,7 +1636,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 listener.onAstroCaptureFinished(emptyList(), "Camera is not ready")
                 return@post
             }
-            if (recording || cfg.mode == Mode.VIDEO || astroCaptureActive || moonCaptureActive) {
+            if (recording || cfg.mode == Mode.VIDEO || astroCaptureActive) {
                 listener.onAstroCaptureFinished(emptyList(), "Stop video recording before Astro capture")
                 return@post
             }
@@ -2250,31 +1667,24 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             val sensorDiagonalMm = if (physical != null) kotlin.math.hypot(physical.width.toDouble(), physical.height.toDouble()) else 0.0
             val equivalentFocalMm = if (focalMm != null && focalMm > 0.0 && sensorDiagonalMm > 0.0)
                 focalMm * 43.266 / sensorDiagonalMm else 0.0
+            // 300-rule star-trailing estimate, capped at Pixel's documented 16 s per sub-frame.
+            // If focal/sensor metadata is unavailable, use a conservative 8 s ceiling.
+            val starSafeNs = if (equivalentFocalMm > 0.0)
+                (300.0 / equivalentFocalMm * 1_000_000_000.0).toLong()
+            else 8_000_000_000L
+            val sensorMaxFrameNs = characteristics?.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION)
+                ?.takeIf { it > 0L } ?: (exposureRange.upper + 50_000_000L)
+            val frameDurationSafeExposure = (sensorMaxFrameNs - 50_000_000L).coerceAtLeast(exposureRange.lower)
+            val requestedMaxNs = minOf(16_000_000_000L, exposureRange.upper, starSafeNs, frameDurationSafeExposure)
+            astroExposureNs = requestedMaxNs.coerceAtLeast(exposureRange.lower)
+            // Keep the long RAW subframes near the brightness measured by the live AE preview.
+            // This avoids the former fixed ISO=1200/sqrt(time) heuristic, which could overexpose a
+            // light-polluted sky or underexpose a dark one on different camera modules.
             val meteredExposure = lastExposureNs?.takeIf { it > 0L } ?: exposureRange.lower
             val meteredIso = lastIso?.takeIf { it > 0 } ?: isoRange.upper
             val meteredExposureProduct = meteredExposure.toDouble() * meteredIso.toDouble()
-            if (moonMode) {
-                // Lunar capture is the opposite of deep-sky Astro: freeze motion and protect
-                // bright lunar highlights with a short, AE-informed shutter. Never use star-trailing
-                // exposure limits or multi-second subframes for the Moon.
-                val targetNs = 4_000_000L.coerceIn(exposureRange.lower, exposureRange.upper)
-                astroExposureNs = targetNs
-                val moonIsoUpper = maxOf(isoRange.lower, minOf(isoRange.upper, 800))
-                astroIso = (meteredExposureProduct / targetNs.toDouble()).toInt()
-                    .coerceIn(isoRange.lower, moonIsoUpper)
-                Log.i("TitanMoon", "short exposure=${astroExposureNs}ns ISO=$astroIso metered=${meteredExposure}ns/ISO$meteredIso")
-            } else {
-                // 300-rule star-trailing estimate, capped at 16 s per sub-frame.
-                val starSafeNs = if (equivalentFocalMm > 0.0)
-                    (300.0 / equivalentFocalMm * 1_000_000_000.0).toLong() else 8_000_000_000L
-                val sensorMaxFrameNs = characteristics?.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION)
-                    ?.takeIf { it > 0L } ?: (exposureRange.upper + 50_000_000L)
-                val frameDurationSafeExposure = (sensorMaxFrameNs - 50_000_000L).coerceAtLeast(exposureRange.lower)
-                val requestedMaxNs = minOf(16_000_000_000L, exposureRange.upper, starSafeNs, frameDurationSafeExposure)
-                astroExposureNs = requestedMaxNs.coerceAtLeast(exposureRange.lower)
-                astroIso = (meteredExposureProduct / astroExposureNs.toDouble()).toInt()
-                    .coerceIn(isoRange.lower, isoRange.upper)
-            }
+            astroIso = (meteredExposureProduct / astroExposureNs.toDouble()).toInt()
+                .coerceIn(isoRange.lower, isoRange.upper)
             Log.i("TitanAstro", "plan exposure=${astroExposureNs}ns ISO=$astroIso metered=${meteredExposure}ns/ISO$meteredIso " +
                 "eqFocal=${"%.1f".format(equivalentFocalMm)}mm range=${exposureRange.lower}..${exposureRange.upper}ns " +
                 "frames=${frameCount.coerceIn(3, 15)}")
@@ -2325,7 +1735,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure)
                 // Frame duration must never be shorter than exposure. The former 2 s cap silently
                 // contradicted long Astro exposures and could cause HAL request rejection.
-                set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(exposure + 2_000_000L, 10_000_000L))
+                set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(exposure + 50_000_000L, 33_333_333L))
                 if (rawBurstHdr) {
                     // Freeze the preview focus through the RAW bracket so AF does not hunt between exposures.
                     if (inf.afModes.contains(CameraMetadata.CONTROL_AF_MODE_OFF)) {
@@ -2370,7 +1780,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                     set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
                 }
                 if (inf.noiseModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF)) set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
-                if (inf.edgeModes.contains(CameraMetadata.EDGE_MODE_OFF)) set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+                if (inf.edgeModes.contains(CaptureRequest.EDGE_MODE_OFF)) set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
                 val oisModes = astroCharacteristics?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
                 if (oisModes?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF) == true) {
                     set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
@@ -2524,7 +1934,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 dispatchRawBurstEnd(msg)
             }
             if (cam == null || inf == null || session == null) return@post fail("Camera is not ready")
-            if (recording || cfg.mode == Mode.VIDEO || astroCaptureActive || moonCaptureActive || hdrActive) return@post fail("Camera is busy")
+            if (recording || cfg.mode == Mode.VIDEO || astroCaptureActive || hdrActive) return@post fail("Camera is busy")
             if (!inf.rawSupported || inf.rawSizes.isEmpty()) return@post fail("RAW_SENSOR is not supported")
             val isoRange = inf.isoRange
             val expRange = inf.exposureRangeNs
@@ -2542,7 +1952,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             }
             // Keep ISO fixed across the Bayer bracket. A per-frame ISO change can alter dynamic
             // black level and the sensor noise profile while the native merge uses one calibration.
-            val plan = RawHdrExposurePlanner.create(
+            val plan = HdrRawExposurePlanner.create(
                 meteredExposureNs = aeT,
                 meteredIso = aeIso,
                 exposureMinNs = expRange.lower,
@@ -2557,6 +1967,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             hdrRawFrameScales.clear()
             hdrRawLockedFocusDistance = lastLensFocusDistance
             hdrRawOrientation = mediaOrientation(inf)
+            // Faces seen in the last three seconds guide the tone engine (no extra detector is run).
+            hdrRawFaces = if (System.nanoTime() - lastFaceNs < 3_000_000_000L) lastFaceBoxes else FloatArray(0)
             Log.i("TitanHdrRaw", "RAW bracket ${size.w}x${size.h} frames=${exposurePlan.joinToString { "${it.exposureNs}ns/ISO${it.iso}" }}")
             hdrRawFiles.clear()
             hdrRawMeta = null
@@ -2841,17 +2253,18 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     }
 
     /**
-     * Starts video recording at the exact selected size. Never silently falls back to a smaller resolution;
-     * unsupported camera/encoder combinations are reported to the user.
+     * Starts video recording. Tries the selected size first, then smaller fallbacks when recorder preparation
+     * or the camera-plus-encoder capture session rejects the selected output combination.
      */
     fun startRecording(audio: Boolean) {
         bg.post {
             if (recording || device == null) return@post
             val inf = info ?: return@post
-            // Never silently downgrade the selected recording resolution. Only attempt the exact
-            // user-selected size; if the camera/encoder cannot sustain it, report the reason instead
-            // of quietly producing a lower-resolution file.
-            val sizes = listOf(cfg.video).filter { it in inf.videoSizes }
+            // Try the user's selected mode first. If the device rejects it, move through the real,
+            // camera-reported lower sizes, choosing only frame rates supported by that size and AE ranges.
+            val sizes = (listOf(cfg.video) + cfg.videoFallbacks)
+                .distinct()
+                .filter { it in inf.videoSizes }
             val attempts = sizes.flatMap { size ->
                 val previewCeiling = idleInputSize?.let { inf.previewMaxFps[it] ?: 30 } ?: 30
                 val recorderCeiling = inf.videoMaxFps[size] ?: 0
@@ -3155,7 +2568,6 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 return@post
             }
             hdrActive = true
-            hdrStartedAtMs = nowMs()
             hdrExpected = evSteps.size
             hdrRefIndex = referenceIndex
             clearHdrPairingState()
@@ -3181,10 +2593,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 abortHdr("HDR capture failed (reason ${e.reason})")
                 return@post
             }
-            // The interactive HDR budget is five seconds from the shutter request. If the
-            // camera cannot deliver the bracket in time, save the best available JPEG reference.
+            // A stalled camera must not leave the shutter locked.
             bg.postDelayed({
-                if (hdrActive && hdrToken == token) abortHdr("HDR capture exceeded 6 seconds", saveFallback = true)
+                if (hdrActive && hdrToken == token) abortHdr("HDR capture timed out")
             }, HDR_TIMEOUT_MS)
         }
     }
@@ -3482,29 +2893,20 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
     }
 
-    private fun abortHdr(reason: String?, saveFallback: Boolean = false) {
+    private fun abortHdr(reason: String?) {
         if (!hdrActive) return
         hdrActive = false
         hdrToken++
         val receivedImages = hdrImagesByIndex.size + hdrPendingImages.size
         hdrSuppress = maxOf(0, hdrExpected - receivedImages)
         hdrSuppressUntil = nowMs() + 2000L
-        // Prefer the exact zero-EV reference; if its metadata/image pair did not arrive, retain
-        // the first received JPEG rather than returning no photo at all.
-        val fallbackJpeg = if (saveFallback) {
-            hdrImagesByIndex[hdrRefIndex] ?: hdrPendingImages.values.firstOrNull() ?: hdrImagesByIndex.values.firstOrNull()
-        } else null
         clearHdrPairingState()
         try {
             session?.abortCaptures()
         } catch (e: IllegalStateException) {
             // Session already closed.
         }
-        val fallbackUri = fallbackJpeg?.let { runCatching { media.savePhoto(it) }.getOrNull() }
-        listener.onHdrDone(
-            fallbackUri,
-            if (fallbackUri != null) null else reason
-        )
+        listener.onHdrDone(null, reason)
     }
 
     private fun clearHdrPairingState() {
@@ -3544,9 +2946,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                     referenceIndex = ref,
                     cacheDir = app.cacheDir,
                     stage = { listener.onHdrStage(it) },
-                    cancelled = { hdrCancel },
-                    preferredWorkingEdge = TitanDeviceProfile.get(app).workingEdge,
-                    maxProcessingMs = (6_000L - (nowMs() - hdrStartedAtMs)).coerceAtLeast(1L)
+                    cancelled = { hdrCancel }
                 )
                 // HDR already performs exposure fusion and its own colour/tone rendering. A second
                 // generic AI photo pass here can take tens of seconds and smooth or flatten the HDR
@@ -3554,37 +2954,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                 val uri = media.savePhoto(bytes)
                 listener.onHdrDone(uri, if (uri == null) "HDR photo could not be saved" else null)
             } catch (e: com.titan.optics.hdr.HdrException) {
-                // A slow/unsupported fusion pass must not leave the user with no photograph.
-                // Save the correctly exposed zero-EV reference as one JPEG instead of failing the capture.
-                Log.w("TitanHdrPerf", "HDR fusion stopped; saving reference frame: ${e.message}")
-                val fallback = if (!hdrCancel && ref in images.indices) runCatching {
-                    media.savePhoto(images[ref])
-                }.getOrNull() else null
-                listener.onHdrDone(
-                    fallback,
-                    if (fallback != null) null else (e.message ?: "HDR photo could not be saved")
-                )
+                listener.onHdrDone(null, e.message)
             } catch (e: OutOfMemoryError) {
-                Log.w("TitanHdrPerf", "HDR ran out of memory; saving reference frame", e)
-                val fallback = if (!hdrCancel && ref in images.indices) runCatching {
-                    media.savePhoto(images[ref])
-                }.getOrNull() else null
-                listener.onHdrDone(
-                    fallback,
-                    if (fallback != null) null else "Not enough memory to save the HDR reference"
-                )
-            } catch (e: Exception) {
-                // Camera HAL JPEGs, EXIF parsing, alignment, and storage can fail independently.
-                // Never let an unexpected processing exception terminate the IO task without
-                // notifying the UI or saving the valid zero-EV frame.
-                Log.e("TitanHdrPerf", "HDR processing failed; saving reference frame", e)
-                val fallback = if (!hdrCancel && ref in images.indices) runCatching {
-                    media.savePhoto(images[ref])
-                }.getOrNull() else null
-                listener.onHdrDone(
-                    fallback,
-                    if (fallback != null) null else "HDR failed and the reference photo could not be saved"
-                )
+                listener.onHdrDone(null, "Not enough memory for HDR on this device")
             } finally {
                 hdrProcessing = false
             }
@@ -3626,7 +2998,7 @@ private const val FLASH_PRECAPTURE_TIMEOUT_MS = 2000L
 
 private data class HdrRequestTag(val token: Long, val index: Int)
 private data class HdrFrameMeta(val index: Int, val exposureNs: Long, val iso: Int)
-private const val HDR_TIMEOUT_MS = 6_000L
+private const val HDR_TIMEOUT_MS = 45_000L
 private const val PHOTO_CAPTURE_TIMEOUT_MS = 8_000L
 
 private const val PROBE_TAG = "TitanVideoProbe"

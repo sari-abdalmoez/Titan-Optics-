@@ -3,6 +3,7 @@
 #include <jni.h>
 #include <android/bitmap.h>
 #include <android/log.h>
+#include <algorithm>
 #include <cstdio>
 #include <cmath>
 #include <new>
@@ -64,13 +65,22 @@ bool readFloats(JNIEnv* env, jfloatArray a, float* dst, int n) {
 extern "C" JNIEXPORT jintArray JNICALL
 Java_com_titan_optics_hdr_HdrRawNative_nativeMerge(JNIEnv* env, jclass, jobjectArray paths, jint w, jint h, jint cfa,
     jfloatArray black, jfloat white, jfloatArray wb, jfloatArray ccm, jfloatArray noiseS, jfloatArray noiseO,
-    jfloatArray frameScales, jfloat shadowLift, jfloat sharpen, jint threads, jobject bitmap) {
+    jfloatArray frameScales, jfloat shadowLift, jfloat sharpen, jint threads, jint upSide, jfloatArray faces,
+    jint quality, jobject bitmap) {
   jint out[6] = {1, 0, 0, 0, 0, 0};
   auto result = [&]() { jintArray r = env->NewIntArray(6); if (r) env->SetIntArrayRegion(r, 0, 6, out); return r; };
   try {
     titanhdr::Params p;
     p.w = w; p.h = h; p.cfa = cfa; p.white = white; p.shadowLift = shadowLift;
     p.sharpen = sharpen; p.threads = threads;
+    p.upSide = upSide < 0 || upSide > 3 ? 0 : upSide;
+    p.quality = quality <= 0 ? 0 : 1;
+    if (faces) {  // x0,y0,x1,y1 per face, normalised to the raster; at most 8 faces
+      const jsize nf = std::min<jsize>(env->GetArrayLength(faces), 32);
+      p.faces.resize((size_t)nf);
+      if (nf > 0) env->GetFloatArrayRegion(faces, 0, nf, p.faces.data());
+      for (float& v : p.faces) if (!(v >= 0.f && v <= 1.f)) v = 0.f;
+    }
     if (!readFloats(env, black, p.black, 4) || !readFloats(env, wb, p.wb, 3) || !readFloats(env, ccm, p.ccm, 9) ||
         !readFloats(env, noiseS, p.noiseS, 4) || !readFloats(env, noiseO, p.noiseO, 4) || !paths || !frameScales) return result();
     const jsize n = env->GetArrayLength(paths);

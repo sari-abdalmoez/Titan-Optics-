@@ -24,6 +24,11 @@ struct Params {
   float shadowLift = 0.6f;   // 0..1 strength of the smooth shadow lift
   float sharpen = 0.25f;     // 0..1 unsharp amount on luma, overshoot clamped
   int threads = 4;
+  // Scene hints for the local tone engine (all optional).
+  int upSide = 0;                 // which raster edge is "up" in the scene: 0 top, 1 right, 2 bottom, 3 left
+  std::vector<float> faces;       // x0,y0,x1,y1 per face, normalised to the raster (0..1)
+  int quality = 1;                // 0 = fast tier (coarser tone grid, smaller chroma filter), 1 = full
+  float toneStrength = 1.0f;      // 0 disables the local tone engine (plain exposure), 1 = default
 };
 
 enum class Status { Ok = 0, InvalidArgument = 1, OutOfMemory = 2 };
@@ -33,6 +38,10 @@ struct Report {
   double alignMs = 0, mergeMs = 0, renderMs = 0;
   std::vector<std::pair<int, int>> frameShift;  // median tile shift per frame, in sensor pixels (x, y)
   double rejectedFraction = 0;                  // share of alt-frame samples with weight < 0.1
+  double toneMs = 0;                            // time spent building the tone field
+  float skyFraction = 0, personFraction = 0;    // share of the frame the tone engine treated as sky / person
+  float castGreen = 1.f;                        // global green-vs-red/blue balance before the colour guard (1 = neutral)
+  float meanGainEV = 0;                         // average local gain in stops
 };
 
 struct Mosaic {

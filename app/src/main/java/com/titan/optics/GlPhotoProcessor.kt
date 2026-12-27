@@ -38,25 +38,20 @@ import com.titan.optics.ai.NafNetGpuDenoiser
  */
 object GlPhotoProcessor {
     private const val TAG = "TitanGlPhoto"
-    @Volatile private var cpuPool: java.util.concurrent.ExecutorService? = null
-    @Volatile private var cpuPoolWorkers: Int = 0
-
-    /** The pool is created once from the cached device profile, never from a raw core-count guess. */
-    @Synchronized private fun cpuPool(workers: Int): java.util.concurrent.ExecutorService {
-        val safeWorkers = workers.coerceIn(1, 3)
-        if (cpuPool == null || cpuPoolWorkers != safeWorkers) {
-            cpuPool?.shutdown()
-            cpuPoolWorkers = safeWorkers
-            cpuPool = Executors.newFixedThreadPool(safeWorkers) { runnable ->
-                Thread(runnable, "titan-photo-cpu").apply { isDaemon = true; priority = Thread.NORM_PRIORITY - 1 }
-            }
-        }
-        return cpuPool!!
+    private const val MAX_CPU_WORKERS = 4
+    // Reserve at least one logical CPU for camera, UI and OS work whenever the device has >1 core.
+    private val CPU_WORKERS = minOf(
+        MAX_CPU_WORKERS,
+        (Runtime.getRuntime().availableProcessors() - 1).coerceAtLeast(1)
+    )
+    private val CPU_POOL = Executors.newFixedThreadPool(CPU_WORKERS) { runnable ->
+        Thread(runnable, "titan-photo-cpu").apply { isDaemon = true }
     }
     private const val ANALYSIS_EDGE = 1024
     private const val BASE_W = 64
     private const val BASE_H = 48
     private const val STRIP_ROWS = 128
+    private const val CORE_TILE = 768
     private const val TILE_OVERLAP = 24
     private const val MAX_PIXELS = 48_000_000L
 
@@ -79,10 +74,6 @@ object GlPhotoProcessor {
     private fun processOrThrow(context: Context, jpeg: ByteArray, level: Int, grade: GradeParams, cacheDir: File, faceAware: Boolean, sceneSegmentation: Boolean, nafNetEnabled: Boolean, portraitEnabled: Boolean): ByteArray? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
-        val profile = TitanDeviceProfile.get(context)
-        val activeWorkers = TitanDeviceProfile.activePhotoWorkers(context)
-        val allowHeavyAiNow = TitanDeviceProfile.allowHeavyAiNow(context)
-        var coreTile = profile.tileEdge
         val w = bounds.outWidth
         val h = bounds.outHeight
         if (w <= 0 || h <= 0 || w > 32768 || h > 32768) return null
@@ -98,12 +89,8 @@ object GlPhotoProcessor {
         val runtime = Runtime.getRuntime()
         val usedHeap = runtime.totalMemory() - runtime.freeMemory()
         val availableHeap = (runtime.maxMemory() - usedHeap).coerceAtLeast(0L)
-        // Runtime pressure can lower the cached profile's tile size for this capture without
-        // repeating hardware detection or changing the persisted device classification.
-        if (availableHeap < 180L * 1024L * 1024L) coreTile = minOf(coreTile, 384)
-        else if (availableHeap < 260L * 1024L * 1024L) coreTile = minOf(coreTile, 512)
         val outputBytes = pixels * 4L
-        val tileWorkingSet = (coreTile + TILE_OVERLAP * 2L) * (coreTile + TILE_OVERLAP * 2L) * 4L * 7L
+        val tileWorkingSet = (CORE_TILE + TILE_OVERLAP * 2L) * (CORE_TILE + TILE_OVERLAP * 2L) * 4L * 7L
         val estimatedPeak = outputBytes + tileWorkingSet + jpeg.size.toLong() * 2L + 24L * 1024L * 1024L
         if (estimatedPeak > (availableHeap * 0.72f).toLong()) {
             Log.i(TAG, "tiled photo enhancement skipped by heap budget: estimated=$estimatedPeak available=$availableHeap")
@@ -128,28 +115,22 @@ object GlPhotoProcessor {
             val analysisH = small.height
             val px = IntArray(analysisW * analysisH)
             small.getPixels(px, 0, analysisW, 0, 0, analysisW, analysisH)
-            val hist = parallelHistogram(px, activeWorkers)
-            val stats = SmartLightingAnalyzer.stats(hist, px, analysisW, analysisH)
+            val hist = parallelHistogram(px)
+            val stats = SmartLightingAnalyzer.stats(hist)
             // Smart Lighting is forced OFF in Prefs, which left the whole photo pass without any tonal change
             // (only a mild denoise/detail). When enhancement is running, use a gentle statistics-driven tone
             // target; bright, well-exposed scenes get almost none because the target adapts to the histogram.
-            // Preserve the user's Smart Lighting OFF setting for ordinary scenes. A separate,
-            // restrained backlight recovery remains active only when the histogram proves a
-            // bright-window / deep-shadow distribution.
-            val selectedTone = SmartLightingAnalyzer.target(stats, level)
-            val backlightTone = SmartLightingAnalyzer.backlightTarget(stats)
-            val tone = SmartLightingAnalyzer.mergeBacklight(selectedTone, backlightTone)
-            Log.i(TAG, "profile=${profile.tier} workers=$activeWorkers toneLevel=$level " +
-                "p05=${stats.p05} p50=${stats.p50} p95=${stats.p95} clipped=${stats.clipped} " +
-                "shadows=${stats.shadows} backlight=${stats.backlit} target=$tone")
+            val effectiveLevel = if (level == SmartLighting.OFF) SmartLighting.MEDIUM else level
+            val tone = SmartLightingAnalyzer.target(stats, effectiveLevel)
+            Log.i(TAG, "tone level=$effectiveLevel p50=${stats.p50} target=$tone")
             base = Bitmap.createScaledBitmap(small, BASE_W, BASE_H, true)
 
             val orientation = ExifInterface(ByteArrayInputStream(jpeg))
                 .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
             aiHints = TitanAiSceneAnalyzer.analyze(
-                context, small, orientation, faceAware = faceAware, segmentPerson = sceneSegmentation && profile.tier != TitanDeviceProfile.Tier.LOW, enableHairModel = profile.tier != TitanDeviceProfile.Tier.LOW
+                context, small, orientation, faceAware = faceAware, segmentPerson = sceneSegmentation
             )
-            val (hazeBlack, hazeContrast) = hazeParameters(stats, aiHints?.scene)
+            val (hazeBlack, hazeContrast) = hazeParameters(stats)
             val tuning = sceneTuning(aiHints?.scene, stats).copy(dehaze = hazeBlack, localContrast = hazeContrast)
             Log.i(TAG, "dehaze blackPoint=$hazeBlack localContrast=$hazeContrast p05=${stats.p05} clipped=${stats.clipped} shadows=${stats.shadows}")
             if (aiHints != null) {
@@ -172,10 +153,10 @@ object GlPhotoProcessor {
             GlOffscreen().use { gl ->
                 var y = 0
                 while (y < h) {
-                    val coreH = minOf(coreTile, h - y)
+                    val coreH = minOf(CORE_TILE, h - y)
                     var x = 0
                     while (x < w) {
-                        val coreW = minOf(coreTile, w - x)
+                        val coreW = minOf(CORE_TILE, w - x)
                         val region = Rect(
                             maxOf(0, x - TILE_OVERLAP),
                             maxOf(0, y - TILE_OVERLAP),
@@ -195,11 +176,7 @@ object GlPhotoProcessor {
                             tileHair = cropProxy(aiHints?.hairMask, region, w, h)
                             tilePerson = cropProxy(aiHints?.personMask, region, w, h)
 
-                            // Do not run the generative/restoration model on a confidently detected portrait.
-                            // It can reduce noise, but the edge-aware still path preserves pores and facial hair better.
-                            val useNaf = nafNetEnabled && allowHeavyAiNow && stats.p50 < 105 &&
-                                aiHints?.scene != TitanAiSceneAnalyzer.Scene.PORTRAIT &&
-                                availableHeap > 160L * 1024L * 1024L
+                            val useNaf = nafNetEnabled && stats.p50 < 105
                             restored = if (useNaf) NafNetGpuDenoiser.restore(
                                 context, sourceTile, tileFace, tileHair
                             ) else null
@@ -222,9 +199,9 @@ object GlPhotoProcessor {
                             tilePerson?.takeIf { !it.isRecycled }?.recycle()
                             restored?.takeIf { !it.isRecycled }?.recycle()
                         }
-                        x += coreTile
+                        x += CORE_TILE
                     }
-                    y += coreTile
+                    y += CORE_TILE
                 }
             }
             Log.i(TAG, "tiled photo processing completed: ${w}x${h}, tiles=$tileCount")
@@ -273,23 +250,15 @@ object GlPhotoProcessor {
      * reach black (glare or haze), so the black point is moved there, bounded. Backlit scenes (clipped window and
      * a lot of shadow) get stronger local contrast; dark, noisy scenes get less so noise is not emphasised.
      */
-    private fun hazeParameters(
-        stats: SmartLightingAnalyzer.Stats,
-        scene: TitanAiSceneAnalyzer.Scene?
-    ): Pair<Float, Float> {
-        val rawBlackPoint = ((stats.p05 / 255f - 0.035f) * 0.45f).coerceIn(0f, 0.065f)
-        // Avoid a global black-point shift on faces and backlit rooms: it can make skin grey,
-        // crush dark fabric, and amplify sensor noise. Local base-layer contrast does the useful work.
-        if (scene == TitanAiSceneAnalyzer.Scene.PORTRAIT) return 0f to 0.12f
-        if (scene == TitanAiSceneAnalyzer.Scene.SKY) return 0f to 0.08f
-        if (stats.backlit) {
-            // A little more local contrast counters the low-frequency veil around bright windows,
-            // while the tiny black-point cap avoids turning room shadows grey or crushing them.
-            val veilContrast = (0.15f + stats.spatialRange * 0.04f).coerceIn(0.15f, 0.19f)
-            return minOf(rawBlackPoint, 0.010f) to veilContrast
+    private fun hazeParameters(stats: SmartLightingAnalyzer.Stats): Pair<Float, Float> {
+        val blackPoint = ((stats.p05 / 255f - 0.035f) * 0.65f).coerceIn(0f, 0.12f)
+        val backlit = stats.clipped > 0.02f && stats.shadows > 0.18f
+        val localContrast = when {
+            backlit -> 0.34f
+            stats.p50 < 70 -> 0.14f
+            else -> 0.22f
         }
-        val localContrast = if (stats.p50 < 70) 0.12f else 0.17f
-        return rawBlackPoint to localContrast
+        return blackPoint to localContrast
     }
 
     /** Conservative scene-aware settings: masks guide local treatment; no face identity or biometric storage. */
@@ -298,34 +267,32 @@ object GlPhotoProcessor {
         val baseDenoise = 0.27f + darkness * 0.17f
         return when (scene) {
             TitanAiSceneAnalyzer.Scene.PORTRAIT -> SceneTuning(
-                // Retain pores, fine facial hair and hair strands. Keep luminance smoothing
-                // very light; the edge-aware chroma filter handles most flat-region colour grain.
-                denoise = (baseDenoise * 0.62f).coerceIn(0.12f, 0.25f),
-                detail = 0.50f, faceLift = 0.105f, personLift = 0.050f
+                denoise = (baseDenoise * 0.82f).coerceIn(0.18f, 0.42f),
+                detail = 0.34f, faceLift = 0.18f, personLift = 0.095f
             )
             TitanAiSceneAnalyzer.Scene.ARCHITECTURE -> SceneTuning(
-                denoise = (baseDenoise * 0.90f).coerceIn(0.18f, 0.40f),
-                detail = 0.47f, faceLift = 0.12f, personLift = 0.060f
+                denoise = (baseDenoise * 1.04f).coerceIn(0.20f, 0.52f),
+                detail = 0.44f, faceLift = 0.15f, personLift = 0.075f
             )
             TitanAiSceneAnalyzer.Scene.VEGETATION -> SceneTuning(
-                denoise = (baseDenoise * 0.82f).coerceIn(0.17f, 0.38f),
-                detail = 0.45f, faceLift = 0.12f, personLift = 0.060f
+                denoise = (baseDenoise * 0.94f).coerceIn(0.20f, 0.48f),
+                detail = 0.40f, faceLift = 0.16f, personLift = 0.08f
             )
             TitanAiSceneAnalyzer.Scene.LANDSCAPE -> SceneTuning(
-                denoise = (baseDenoise * 0.88f).coerceIn(0.18f, 0.40f),
-                detail = 0.43f, faceLift = 0.12f, personLift = 0.060f
+                denoise = (baseDenoise * 1.02f).coerceIn(0.20f, 0.50f),
+                detail = 0.38f, faceLift = 0.16f, personLift = 0.08f
             )
             TitanAiSceneAnalyzer.Scene.SKY -> SceneTuning(
-                denoise = (baseDenoise * 0.92f).coerceIn(0.18f, 0.40f),
-                detail = 0.22f, faceLift = 0.08f, personLift = 0.040f
+                denoise = (baseDenoise * 1.16f).coerceIn(0.24f, 0.54f),
+                detail = 0.12f, faceLift = 0.12f, personLift = 0.055f
             )
             TitanAiSceneAnalyzer.Scene.ANIMAL -> SceneTuning(
-                denoise = (baseDenoise * 0.72f).coerceIn(0.14f, 0.34f),
-                detail = 0.48f, faceLift = 0.10f, personLift = 0.050f
+                denoise = (baseDenoise * 0.78f).coerceIn(0.16f, 0.40f),
+                detail = 0.43f, faceLift = 0.13f, personLift = 0.065f
             )
             else -> SceneTuning(
-                denoise = (baseDenoise * 0.85f).coerceIn(0.16f, 0.38f),
-                detail = 0.42f, faceLift = 0.11f, personLift = 0.055f
+                denoise = baseDenoise.coerceIn(0.20f, 0.48f),
+                detail = 0.37f, faceLift = 0.16f, personLift = 0.08f
             )
         }
     }
@@ -334,16 +301,15 @@ object GlPhotoProcessor {
      * Parallel luminance histogram. Work is split into a small, bounded number of CPU tasks;
      * the full-resolution filtering itself runs in the GPU fragment pipeline.
      */
-    private fun parallelHistogram(pixels: IntArray, requestedWorkers: Int): IntArray {
-        val workers = requestedWorkers.coerceIn(1, 3)
+    private fun parallelHistogram(pixels: IntArray): IntArray {
+        val workers = CPU_WORKERS
         if (workers == 1 || pixels.size < 16_384) {
             return histogramRange(pixels, 0, pixels.size)
         }
-        val pool = cpuPool(workers)
         val futures = (0 until workers).map { worker ->
             val start = pixels.size * worker / workers
             val end = pixels.size * (worker + 1) / workers
-            pool.submit(Callable { histogramRange(pixels, start, end) })
+            CPU_POOL.submit(Callable { histogramRange(pixels, start, end) })
         }
         val total = IntArray(256)
         try {
@@ -704,18 +670,13 @@ object GlPhotoProcessor {
             float lumaAvg = lumaSum / max(chromaWeights, 0.0001);
             float grad = abs(luma(n1)-luma(n2)) + abs(luma(n3)-luma(n4));
             float flatRegion = 1.0 - smoothstep(0.022, 0.115, grad);
-            // Protect skin pores, beard texture and fine hair from being mistaken for chroma noise.
-            // Smooth walls and dark fabric still receive mild colour denoise.
-            float faceProtection = clamp(1.0 - 0.62 * face - 0.54 * hair, 0.22, 1.0);
-            float chromaMix = clamp(uDenoise * flatRegion * faceProtection, 0.0, 0.40);
-            // Luminance denoise is much weaker than chroma denoise to preserve real texture.
-            float lumaMix = clamp(uDenoise * flatRegion * faceProtection * 0.085, 0.0, 0.045);
-            float filteredLuma = mix(lc, lumaAvg, lumaMix);
-            vec3 c = vec3(filteredLuma) + mix(cc, chromaAvg, chromaMix);
+            float faceProtection = 1.0 - 0.28 * face - 0.24 * hair;
+            float chromaMix = clamp(uDenoise * flatRegion * faceProtection, 0.0, 0.48);
+            vec3 c = vec3(lc) + mix(cc, chromaAvg, chromaMix);
             // Detail is a low-amplitude luminance residual only; it cannot create a red/blue fringe.
             float detailGate = smoothstep(0.035, 0.13, grad) * smoothstep(0.035, 0.14, lc);
-            float detailProtection = clamp(1.0 - 0.10 * face - 0.08 * hair, 0.78, 1.0);
-            float detailY = clamp(lc - lumaAvg, -0.020, 0.020);
+            float detailProtection = 1.0 - 0.30 * face - 0.22 * hair;
+            float detailY = clamp(lc - lumaAvg, -0.014, 0.014);
             c += vec3(detailY * uDetail * detailGate * detailProtection);
 
             float b = max(texture2D(uBase, vTex).r, 0.02);
@@ -724,13 +685,9 @@ object GlPhotoProcessor {
             c *= g;
 
             // Veil removal, then local contrast around the tone-mapped local mean (luma only, so hue is kept).
-            vec3 dehazed = max((c - vec3(uDehaze.x)) / max(1.0 - uDehaze.x, 0.6), vec3(0.0));
-            // Do not apply a global black-point shift to skin. Preserve its source hue and
-            // shadow transitions while retaining restrained local contrast around the subject.
-            float semanticSkin = clamp(face * 0.90 + hair * 0.32, 0.0, 1.0);
-            c = mix(dehazed, c, semanticSkin * 0.72);
-            float localDelta = clamp(luma(c) - mapBase(b), -0.18, 0.18);
-            c += vec3(localDelta * uDehaze.y * (1.0 - 0.55 * semanticSkin));
+            c = max((c - vec3(uDehaze.x)) / max(1.0 - uDehaze.x, 0.6), vec3(0.0));
+            float localDelta = clamp(luma(c) - mapBase(b), -0.22, 0.22);
+            c += vec3(localDelta * uDehaze.y);
 
             // Small, scene-aware shadow lift on detected faces/people only. It is gated by darkness
             // and is not a beauty filter: skin texture and original colour remain the source.

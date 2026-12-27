@@ -412,9 +412,10 @@ struct Mos {
   }
 };
 
-void demosaicPixel(const Mos& s, int x, int y, float rgb[3]) {
-  auto M = [&](int dx, int dy) { return s.m(x + dx, y + dy); };
-  const int c = colorAt(s.cfa, x, y);
+// M(dx, dy) returns the (white-balanced, clipped) mosaic sample at offset (dx, dy) from the pixel.
+template <class Sampler>
+void demosaicWith(const Sampler& M, int cfaArr, int x, int y, float rgb[3]) {
+  const int c = colorAt(cfaArr, x, y);
   const float c0 = M(0, 0);
   auto gAtRB = [&]() {
     return (-M(0, -2) + 2 * M(0, -1) - M(-2, 0) + 2 * M(-1, 0) + 4 * c0 + 2 * M(1, 0) - M(2, 0) + 2 * M(0, 1) - M(0, 2)) / 8.f;
@@ -443,7 +444,7 @@ void demosaicPixel(const Mos& s, int x, int y, float rgb[3]) {
     rgb[other] = bound(otherAtRB(), M(-1, -1), M(1, -1), M(-1, 1), M(1, 1));
   } else {
     rgb[1] = c0;
-    if (colorAt(s.cfa, x + 1, y) == 0) {  // red left/right, blue above/below
+    if (colorAt(cfaArr, x + 1, y) == 0) {  // red left/right, blue above/below
       rgb[0] = bound2(horizAtG(), M(-1, 0), M(1, 0));
       rgb[2] = bound2(vertAtG(), M(0, -1), M(0, 1));
     } else {                               // blue left/right, red above/below
@@ -451,6 +452,261 @@ void demosaicPixel(const Mos& s, int x, int y, float rgb[3]) {
       rgb[0] = bound2(vertAtG(), M(0, -1), M(0, 1));
     }
   }
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// Local tone engine: a smooth, edge-aware gain field (in stops) computed on a coarse grid, applied to the linear
+// image as one multiplier per pixel. Because the same gain multiplies R, G and B, colour cannot shift.
+// ---------------------------------------------------------------------------------------------------------------
+inline float lerpf(float a, float b, float t) { return a + (b - a) * t; }
+inline float clampf(float v, float lo, float hi) { return std::min(hi, std::max(lo, v)); }
+
+// Box filter with clamped window (average over the part of the window that lies inside the image).
+void boxFilter(const std::vector<float>& src, int w, int h, int r, std::vector<float>& dst) {
+  dst.assign(src.size(), 0.f);
+  std::vector<double> tmp((size_t)w * h);
+  std::vector<double> pre((size_t)std::max(w, h) + 1);
+  for (int y = 0; y < h; ++y) {
+    pre[0] = 0;
+    for (int x = 0; x < w; ++x) pre[x + 1] = pre[x] + src[(size_t)y * w + x];
+    for (int x = 0; x < w; ++x) {
+      const int lo = std::max(0, x - r), hi = std::min(w - 1, x + r);
+      tmp[(size_t)y * w + x] = (pre[hi + 1] - pre[lo]) / (hi - lo + 1);
+    }
+  }
+  for (int x = 0; x < w; ++x) {
+    pre[0] = 0;
+    for (int y = 0; y < h; ++y) pre[y + 1] = pre[y] + tmp[(size_t)y * w + x];
+    for (int y = 0; y < h; ++y) {
+      const int lo = std::max(0, y - r), hi = std::min(h - 1, y + r);
+      dst[(size_t)y * w + x] = (float)((pre[hi + 1] - pre[lo]) / (hi - lo + 1));
+    }
+  }
+}
+
+// He et al. guided filter: q follows the edges of guide I while smoothing p.
+void guidedFilter(const std::vector<float>& I, const std::vector<float>& pp, int w, int h, int r, float eps,
+                  std::vector<float>& q) {
+  const size_t n = I.size();
+  std::vector<float> mI, mp, mIp, mII, a(n), b(n), ma, mb, t(n);
+  boxFilter(I, w, h, r, mI);
+  boxFilter(pp, w, h, r, mp);
+  for (size_t i = 0; i < n; ++i) t[i] = I[i] * pp[i];
+  boxFilter(t, w, h, r, mIp);
+  for (size_t i = 0; i < n; ++i) t[i] = I[i] * I[i];
+  boxFilter(t, w, h, r, mII);
+  for (size_t i = 0; i < n; ++i) {
+    const float var = mII[i] - mI[i] * mI[i], cov = mIp[i] - mI[i] * mp[i];
+    a[i] = cov / (var + eps);
+    b[i] = mp[i] - a[i] * mI[i];
+  }
+  boxFilter(a, w, h, r, ma);
+  boxFilter(b, w, h, r, mb);
+  q.resize(n);
+  for (size_t i = 0; i < n; ++i) q[i] = ma[i] * I[i] + mb[i];
+}
+
+struct ToneField {
+  int cell = 8, gx = 0, gy = 0;
+  std::vector<float> lg;       // log2 luminance of each cell (what the pixel-level similarity is measured against)
+  std::vector<float> ylin;     // linear luminance of each cell
+  std::vector<float> gainEV;   // smooth gain in stops
+  float cast[3] = {1.f, 1.f, 1.f};  // global colour-guard multipliers for R, G, B
+  float skyFrac = 0.f, personFrac = 0.f, castGreen = 1.f, meanGain = 0.f;
+};
+
+// Distance of a cell from the scene's "up" edge, in cells.
+inline int upDistance(int i, int j, int gx, int gy, int upSide) {
+  switch (upSide) { case 1: return gx - 1 - i; case 2: return gy - 1 - j; case 3: return i; default: return j; }
+}
+
+void buildToneField(const Mos& s, const Params& p, float expo, ToneField& tf) {
+  const int W = s.w, H = s.h;
+  tf.cell = p.quality == 0 ? 16 : 8;
+  const int cell = tf.cell;
+  const int gx = (W + cell - 1) / cell, gy = (H + cell - 1) / cell;
+  tf.gx = gx; tf.gy = gy;
+  const size_t n = (size_t)gx * gy;
+  std::vector<float> R(n), G(n), B(n);
+  parallelFor(gy, std::max(1, p.threads), [&](int j) {
+    for (int i = 0; i < gx; ++i) {
+      double sum[3] = {0, 0, 0}; int cnt[3] = {0, 0, 0};
+      const int y1 = std::min(H, (j + 1) * cell), x1 = std::min(W, (i + 1) * cell);
+      for (int y = j * cell; y < y1; ++y)
+        for (int x = i * cell; x < x1; ++x) {
+          const int c = colorAt(s.cfa, x, y);
+          sum[c] += s.m(x, y); ++cnt[c];
+        }
+      R[(size_t)j * gx + i] = (float)(sum[0] / std::max(1, cnt[0])) * expo;
+      G[(size_t)j * gx + i] = (float)(sum[1] / std::max(1, cnt[1])) * expo;
+      B[(size_t)j * gx + i] = (float)(sum[2] / std::max(1, cnt[2])) * expo;
+    }
+  });
+  tf.ylin.resize(n); tf.lg.resize(n);
+  for (size_t k = 0; k < n; ++k) {
+    tf.ylin[k] = 0.2126f * R[k] + 0.7152f * G[k] + 0.0722f * B[k];
+    tf.lg[k] = std::log2(std::max(tf.ylin[k], 1e-3f));
+  }
+
+  // Colour guard: if the whole image is far from neutral (a green or magenta frame), the white balance is suspect.
+  {
+    double mr = 0, mg = 0, mb = 0; long c = 0;
+    for (size_t k = 0; k < n; ++k)
+      if (tf.ylin[k] > 0.04f && tf.ylin[k] < 0.8f) { mr += R[k]; mg += G[k]; mb += B[k]; ++c; }
+    if (c > 64 && mr > 0 && mb > 0) {
+      const float cast = (float)(mg / std::sqrt(mr * mb));
+      tf.castGreen = cast;
+      if (cast > 1.6f) { const float f = std::min(1.25f, std::pow(cast / 1.6f, 0.5f)); tf.cast[0] = f; tf.cast[2] = f; }
+      else if (cast < 0.6f) { tf.cast[1] = std::min(1.25f, std::pow(0.6f / cast, 0.5f)); }
+    }
+  }
+
+  // Edge-aware base layer and a wide surround (both in stops).
+  std::vector<float> base, surround, tmp;
+  guidedFilter(tf.lg, tf.lg, gx, gy, 3, 0.04f, base);
+  boxFilter(base, gx, gy, 14, tmp); boxFilter(tmp, gx, gy, 14, surround);
+
+  // Sky: bright, smooth, blue or colourless cells connected to the scene's top edge.
+  std::vector<float> sky(n, 0.f);
+  {
+    std::vector<float> grad(n, 0.f);
+    for (int j = 0; j < gy; ++j)
+      for (int i = 0; i < gx; ++i) {
+        const int i0 = std::max(0, i - 1), i1 = std::min(gx - 1, i + 1), j0 = std::max(0, j - 1), j1 = std::min(gy - 1, j + 1);
+        grad[(size_t)j * gx + i] = std::max(std::fabs(tf.lg[(size_t)j * gx + i1] - tf.lg[(size_t)j * gx + i0]),
+                                           std::fabs(tf.lg[(size_t)j1 * gx + i] - tf.lg[(size_t)j0 * gx + i])) * 0.5f;
+      }
+    auto cls = [&](size_t k, bool strict) {
+      const float mx = std::max(R[k], std::max(G[k], B[k])), mn = std::min(R[k], std::min(G[k], B[k]));
+      const float sat = mx > 1e-4f ? (mx - mn) / mx : 0.f;
+      const bool bluish = B[k] >= 0.95f * R[k] && B[k] >= 0.8f * G[k] && sat > 0.08f;
+      const bool colourless = sat < (strict ? 0.22f : 0.30f);
+      return tf.ylin[k] >= (strict ? 0.20f : 0.12f) && grad[k] < (strict ? 0.35f : 0.6f) && (bluish || colourless);
+    };
+    std::vector<int> stack; std::vector<uint8_t> seen(n, 0);
+    for (int j = 0; j < gy; ++j)
+      for (int i = 0; i < gx; ++i)
+        if (upDistance(i, j, gx, gy, p.upSide) < 4 && cls((size_t)j * gx + i, true)) { stack.push_back(j * gx + i); seen[(size_t)j * gx + i] = 1; }
+    size_t count = 0;
+    while (!stack.empty()) {
+      const int k = stack.back(); stack.pop_back();
+      sky[k] = 1.f; ++count;
+      const int i = k % gx, j = k / gx;
+      const int ni[4] = {i - 1, i + 1, i, i}, nj[4] = {j, j, j - 1, j + 1};
+      for (int d = 0; d < 4; ++d)
+        if (ni[d] >= 0 && nj[d] >= 0 && ni[d] < gx && nj[d] < gy) {
+          const size_t kk = (size_t)nj[d] * gx + ni[d];
+          if (!seen[kk] && cls(kk, false)) { seen[kk] = 1; stack.push_back((int)kk); }
+        }
+    }
+    const float frac = (float)count / (float)n;
+    if (frac < 0.015f || frac > 0.75f) std::fill(sky.begin(), sky.end(), 0.f);
+    else {
+      std::vector<float> soft;
+      guidedFilter(tf.lg, sky, gx, gy, 2, 0.02f, soft);
+      for (size_t k = 0; k < n; ++k) sky[k] = clampf(soft[k], 0.f, 1.f);
+      tf.skyFrac = frac;
+    }
+  }
+
+  // People: soft face and body ellipses from the camera's face boxes, snapped to luminance edges.
+  std::vector<float> person(n, 0.f);
+  if (!p.faces.empty()) {
+    const bool vertAxisIsY = (p.upSide == 0 || p.upSide == 2);
+    const float sgn = (p.upSide == 0 || p.upSide == 3) ? 1.f : -1.f;  // +1: "down" is towards larger y (or x)
+    for (size_t f = 0; f + 3 < p.faces.size(); f += 4) {
+      const float x0 = p.faces[f] * gx, y0 = p.faces[f + 1] * gy, x1 = p.faces[f + 2] * gx, y1 = p.faces[f + 3] * gy;
+      const float cx = 0.5f * (x0 + x1), cy = 0.5f * (y0 + y1);
+      const float ex = std::max(1.f, 0.5f * (x1 - x0)), ey = std::max(1.f, 0.5f * (y1 - y0));
+      // Along the scene-vertical axis the face half-height; across it the half-width.
+      const float halfV = vertAxisIsY ? ey : ex, halfH = vertAxisIsY ? ex : ey;
+      const float bodyCx = vertAxisIsY ? cx : cx + sgn * 1.9f * halfV;
+      const float bodyCy = vertAxisIsY ? cy + sgn * 1.9f * halfV : cy;
+      for (int j = 0; j < gy; ++j)
+        for (int i = 0; i < gx; ++i) {
+          const float fx = (i + 0.5f - cx), fy = (j + 0.5f - cy);
+          const float rf = vertAxisIsY ? (fx * fx) / (1.1f * halfH * 1.1f * halfH) + (fy * fy) / (1.15f * halfV * 1.15f * halfV)
+                                       : (fy * fy) / (1.1f * halfH * 1.1f * halfH) + (fx * fx) / (1.15f * halfV * 1.15f * halfV);
+          const float bx = (i + 0.5f - bodyCx), by = (j + 0.5f - bodyCy);
+          const float rb = vertAxisIsY ? (bx * bx) / (1.6f * halfH * 1.6f * halfH) + (by * by) / (1.7f * halfV * 1.7f * halfV)
+                                       : (by * by) / (1.6f * halfH * 1.6f * halfH) + (bx * bx) / (1.7f * halfV * 1.7f * halfV);
+          const float w = std::max(clampf(1.5f - rf, 0.f, 1.f), 0.7f * clampf(1.5f - rb, 0.f, 1.f));
+          float& dst = person[(size_t)j * gx + i];
+          dst = std::max(dst, w);
+        }
+    }
+    std::vector<float> soft;
+    guidedFilter(tf.lg, person, gx, gy, 2, 0.03f, soft);
+    double acc = 0;
+    for (size_t k = 0; k < n; ++k) { person[k] = clampf(soft[k], 0.f, 1.f); acc += person[k]; }
+    tf.personFrac = (float)(acc / n);
+  }
+
+  // Gain in stops per cell. Lifts are partial and capped, so nothing is pushed to an artificial look.
+  const float strength = clampf(p.toneStrength, 0.f, 1.f);
+  const float liftS = 0.30f + 0.70f * clampf(p.shadowLift, 0.f, 1.f);
+  const float key = std::log2(0.20f), skyKey = std::log2(0.55f), faceKey = std::log2(0.30f);
+  tf.gainEV.assign(n, 0.f);
+  double meanG = 0;
+  for (size_t k = 0; k < n; ++k) {
+    const float B0 = base[k];
+    const float shadow = clampf((key - B0) * liftS, 0.f, 1.6f);
+    // A window or lamp much brighter than what surrounds it is pulled down to about one stop above the surround.
+    const float tame = -clampf((B0 - surround[k] - 1.1f) * 0.65f, 0.f, 1.2f);
+    const float overall = -clampf((B0 - (key + 1.6f)) * 0.30f, 0.f, 0.9f);
+    const float gBase = shadow + tame + overall;
+    // Sky keeps its own brightness: no lifting, only gentle compression when it is very bright.
+    const float gSky = clampf((skyKey - B0) * 0.35f, -0.9f, 0.25f) + 0.5f * tame;
+    const float gPerson = clampf((faceKey - B0) * 0.8f, -0.4f, 2.1f);
+    float g = lerpf(gBase, gSky, sky[k]);
+    g = lerpf(g, gPerson, std::min(1.f, 1.3f * person[k]));
+    g = clampf(g * strength, -1.2f, 2.1f);
+    tf.gainEV[k] = g;
+  }
+  // Light smoothing of the gain field itself removes blotches; edge fidelity comes from the pixel-level upsampling.
+  { std::vector<float> sm; boxFilter(tf.gainEV, gx, gy, 1, sm); tf.gainEV.swap(sm); }
+  for (size_t k = 0; k < n; ++k) meanG += tf.gainEV[k];
+  tf.meanGain = (float)(meanG / n);
+}
+
+inline void demosaicPixel(const Mos& s, int x, int y, float rgb[3]) {
+  demosaicWith([&](int dx, int dy) { return s.m(x + dx, y + dy); }, s.cfa, x, y, rgb);
+}
+
+// Fast approximations for the per-pixel gain lookup and the display transfer curve (std::pow per channel
+// dominated the render time).
+inline float fastLog2(float x) {
+  uint32_t bits; std::memcpy(&bits, &x, 4);
+  const float e = (float)((int)((bits >> 23) & 255) - 127);
+  bits = (bits & 0x007FFFFFu) | 0x3F800000u;
+  float m; std::memcpy(&m, &bits, 4);
+  return e + (-0.34484843f * m + 2.02466578f) * m - 0.67487759f;  // max error about 0.005 stops
+}
+struct Tables {
+  static constexpr int kOetf = 4096, kExp = 2048;
+  float oetfLut[kOetf + 2];
+  float expLut[kExp + 2];  // 2^g for g in [-2, 3]
+  Tables() {
+    for (int i = 0; i <= kOetf + 1; ++i) {
+      const float v = std::min(1.f, (float)i / kOetf);
+      oetfLut[i] = v <= 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1.f / 2.4f) - 0.055f;
+    }
+    for (int i = 0; i <= kExp + 1; ++i) expLut[i] = std::exp2(-2.f + 5.f * (float)i / kExp);
+  }
+};
+const Tables& tables() { static const Tables t; return t; }
+inline float fastOetf(float v) {
+  v = std::min(std::max(v, 0.f), 1.f);
+  const Tables& t = tables();
+  const float f = v * Tables::kOetf; const int i = (int)f; const float a = f - i;
+  return t.oetfLut[i] + (t.oetfLut[i + 1] - t.oetfLut[i]) * a;
+}
+inline float fastExp2(float g) {
+  g = std::min(std::max(g, -2.f), 3.f);
+  const Tables& t = tables();
+  const float f = (g + 2.f) * (Tables::kExp / 5.f); const int i = (int)f; const float a = f - i;
+  return t.expLut[i] + (t.expLut[i + 1] - t.expLut[i]) * a;
 }
 
 inline float oetf(float v) {
@@ -470,55 +726,43 @@ Status renderMosaic(const Mosaic& m, const Params& p, uint8_t* rgba, Report* rep
   const float clipLevel = kSat * maxScaleR;
   const float clipWb = clipLevel * std::min(p.wb[0], std::min(p.wb[1], p.wb[2]));
   const Mos s{m.d.data(), W, H, p.cfa, p.wb[0], p.wb[1], p.wb[2], clipWb};
-  // Low-resolution luminance of the merged mosaic drives a smooth shadow-lift gain map (cells of 16x16 sensor pixels).
-  const int cell = 16, gx = (W + cell - 1) / cell, gy = (H + cell - 1) / cell;
-  std::vector<float> base((size_t)gx * gy, 0.f), tmp((size_t)gx * gy, 0.f);
-  for (int j = 0; j < gy; ++j)
-    for (int i = 0; i < gx; ++i) {
-      double acc = 0; int cnt = 0;
-      for (int y = j * cell; y < std::min(H, (j + 1) * cell); ++y)
-        for (int x = i * cell; x < std::min(W, (i + 1) * cell); ++x) {
-          const int c = colorAt(p.cfa, x, y);
-          acc += m.d[(size_t)y * W + x] * p.wb[c] * (c == 1 ? 0.5 : 0.25) * (c == 1 ? 1.0 : 1.0);
-          ++cnt;
-        }
-      // Weights above give G 0.5 per sample but there are two G per four samples: normalise to mean luma.
-      base[(size_t)j * gx + i] = (float)(acc / std::max(1, cnt) * 2.0);
-    }
-  for (int pass = 0; pass < 3; ++pass) {  // wide blur keeps the gain smooth so local contrast is untouched
-    for (int j = 0; j < gy; ++j)
-      for (int i = 0; i < gx; ++i) {
-        float a = 0; int c = 0;
-        for (int dj = -1; dj <= 1; ++dj) for (int di = -1; di <= 1; ++di) {
-          int jj = std::min(std::max(j + dj, 0), gy - 1), ii = std::min(std::max(i + di, 0), gx - 1);
-          a += base[(size_t)jj * gx + ii]; ++c;
-        }
-        tmp[(size_t)j * gx + i] = a / c;
-      }
-    base.swap(tmp);
+  const float expo = std::max(0.05f, p.exposureGain);
+  // Local tone engine: gain field in stops on a coarse grid (see buildToneField).
+  const auto toneStart = Clock::now();
+  ToneField tf;
+  buildToneField(s, p, expo, tf);
+  if (rep) {
+    rep->toneMs = msSince(toneStart);
+    rep->skyFraction = tf.skyFrac; rep->personFraction = tf.personFrac;
+    rep->castGreen = tf.castGreen; rep->meanGainEV = tf.meanGain;
   }
-  const float target = 0.22f, expo = std::max(0.05f, p.exposureGain);
-  const float expn = 0.5f * std::min(std::max(p.shadowLift, 0.f), 1.f);
-  std::vector<float> gain((size_t)gx * gy);
-  for (size_t k = 0; k < gain.size(); ++k) {
-    const float lum = std::max(base[k] * expo, 0.01f);
-    gain[k] = lum < target ? std::min(4.f, std::pow(target / lum, expn)) : 1.f;
-  }
-  auto gainAt = [&](int x, int y) {
-    const float fx = (x + 0.5f) / cell - 0.5f, fy = (y + 0.5f) / cell - 0.5f;
-    int i0 = (int)std::floor(fx), j0 = (int)std::floor(fy);
+  // Pixel-level gain: the four nearest grid gains are blended with weights that fall off with the difference between
+  // the pixel's own luminance and each cell's luminance (joint bilateral upsampling). A bright window frame or a
+  // branch against the sky therefore takes the gain of its own side of the edge, which prevents halos.
+  auto gainEVAt = [&](int x, int y, float lp) {
+    const float fx = (x + 0.5f) / tf.cell - 0.5f, fy = (y + 0.5f) / tf.cell - 0.5f;
+    const int i0 = (int)std::floor(fx), j0 = (int)std::floor(fy);
     const float ax = fx - i0, ay = fy - j0;
-    auto g = [&](int i, int j) { i = std::min(std::max(i, 0), gx - 1); j = std::min(std::max(j, 0), gy - 1); return gain[(size_t)j * gx + i]; };
-    return (1 - ay) * ((1 - ax) * g(i0, j0) + ax * g(i0 + 1, j0)) + ay * ((1 - ax) * g(i0, j0 + 1) + ax * g(i0 + 1, j0 + 1));
+    float sumW = 0.f, sumG = 0.f;
+    for (int dj = 0; dj < 2; ++dj)
+      for (int di = 0; di < 2; ++di) {
+        const int i = std::min(std::max(i0 + di, 0), tf.gx - 1), j = std::min(std::max(j0 + dj, 0), tf.gy - 1);
+        const size_t k = (size_t)j * tf.gx + i;
+        const float spatial = (di ? ax : 1.f - ax) * (dj ? ay : 1.f - ay);
+        const float d = (lp - tf.lg[k]) * 1.1f;
+        const float w = spatial / (1.f + d * d) + 1e-6f;
+        sumW += w; sumG += w * tf.gainEV[k];
+      }
+    return sumG / sumW;
   };
 
   // Black point from the darkest 0.5% of the smoothed cell luminance: lifts a haze or residual pedestal so shadows
   // reach black, but never more than 1% linear (about 11% encoded) so real shadow detail is kept.
   float blackLin = 0.f;
   {
-    std::vector<float> sorted(base);
+    std::vector<float> sorted(tf.ylin);
     std::sort(sorted.begin(), sorted.end());
-    const float p05 = sorted[std::min(sorted.size() - 1, sorted.size() / 200)] * expo;
+    const float p05 = sorted[std::min(sorted.size() - 1, sorted.size() / 200)];
     blackLin = std::min(0.010f, std::max(0.f, p05 * 0.6f));
   }
   constexpr int kMargin = 3;  // rows needed by the 5x5 chroma filter and the 3x3 sharpen
@@ -530,11 +774,26 @@ Status renderMosaic(const Mosaic& m, const Params& p, uint8_t* rgba, Report* rep
     const int rows = r1 - r0;
     static thread_local std::vector<float> buf;
     static thread_local std::vector<float> dn;
+    static thread_local std::vector<float> gbuf;
+    gbuf.resize((size_t)rows * W);
     buf.resize((size_t)rows * W * 3);
     dn.resize((size_t)rows * W * 3);
+    // White-balanced, clipped samples of the strip plus a 2-pixel reflected border, filled once so the demosaic
+    // reads plain array elements instead of re-applying bounds, parity and white balance for every tap.
+    static thread_local std::vector<float> pad;
+    const int PW = W + 4;
+    pad.resize((size_t)(rows + 4) * PW);
+    for (int yy = r0 - 2; yy < r1 + 2; ++yy) {
+      float* dst = &pad[(size_t)(yy - r0 + 2) * PW];
+      for (int xx = -2; xx < W + 2; ++xx) dst[xx + 2] = s.m(xx, yy);
+    }
     for (int y = r0; y < r1; ++y)
       for (int x = 0; x < W; ++x) {
-        float c[3]; demosaicPixel(s, x, y, c);
+        float c[3];
+        {
+          const float* centre = &pad[(size_t)(y - r0 + 2) * PW + (x + 2)];
+          demosaicWith([&](int dx, int dy) { return centre[dy * PW + dx]; }, s.cfa, x, y, c);
+        }
         // Signed arithmetic until after the colour matrix: clamping negative noise before white balance turns the
         // zero-mean noise of the amplified red and blue channels into a positive bias, i.e. a purple cast in shadows.
         // c is already white balanced and clipped at one common level (see Mos::m), so pixels above the clip
@@ -550,11 +809,16 @@ Status renderMosaic(const Mosaic& m, const Params& p, uint8_t* rgba, Report* rep
           const float top = std::max(lin[0], std::max(lin[1], lin[2]));
           for (int k = 0; k < 3; ++k) lin[k] += t * (top - lin[k]);
         }
-        const float g = expo * gainAt(x, y);
+        // Colour guard (only moves for an extreme global cast), then the local gain in stops.
+        lin[0] *= tf.cast[0]; lin[1] *= tf.cast[1]; lin[2] *= tf.cast[2];
+        const float yp = 0.2126f * lin[0] + 0.7152f * lin[1] + 0.0722f * lin[2];
+        const float gEV = gainEVAt(x, y, fastLog2(std::max(yp * expo, 1e-3f)));
+        gbuf[(size_t)(y - r0) * W + x] = gEV;
+        const float g = expo * fastExp2(gEV);
         float* o = &buf[((size_t)(y - r0) * W + x) * 3];
         for (int k = 0; k < 3; ++k) {
           const float adj = std::max(0.f, (lin[k] - blackLin) / (1.f - blackLin));
-          const float v = oetf(adj * g);
+          const float v = fastOetf(adj * g);
           // S-curve in the display domain: more mid contrast, black and white untouched.
           const float sm = v * v * (3.f - 2.f * v);
           o[k] = v + 0.32f * (sm - v);
@@ -564,6 +828,7 @@ Status renderMosaic(const Mosaic& m, const Params& p, uint8_t* rgba, Report* rep
     // colour across edges. Stronger in shadows where chroma noise is worst. Luma and chroma planes are computed
     // once per strip so the 25-tap loop only reads arrays.
     static thread_local std::vector<float> lumaP, cbP, crP;
+    const int rad = p.quality == 0 ? 1 : 2;
     lumaP.resize((size_t)rows * W); cbP.resize((size_t)rows * W); crP.resize((size_t)rows * W);
     for (int y = r0; y < r1; ++y)
       for (int x = 0; x < W; ++x) {
@@ -579,12 +844,12 @@ Status renderMosaic(const Mosaic& m, const Params& p, uint8_t* rgba, Report* rep
         const float y0l = lumaP[ic];
         float sumCb = 0.f, sumCr = 0.f, sumW = 0.f;
         float lo = y0l, hi = y0l;
-        for (int dy = -2; dy <= 2; ++dy) {
+        for (int dy = -rad; dy <= rad; ++dy) {
           const int yy = std::min(std::max(y + dy, r0), r1 - 1);
           const float* ly = &lumaP[(size_t)(yy - r0) * W];
           const float* cby = &cbP[(size_t)(yy - r0) * W];
           const float* cry = &crP[(size_t)(yy - r0) * W];
-          for (int dx = -2; dx <= 2; ++dx) {
+          for (int dx = -rad; dx <= rad; ++dx) {
             const int xx = std::min(std::max(x + dx, 0), W - 1);
             const float dY = ly[xx] - y0l;
             lo = std::min(lo, ly[xx]); hi = std::max(hi, ly[xx]);
@@ -595,12 +860,17 @@ Status renderMosaic(const Mosaic& m, const Params& p, uint8_t* rgba, Report* rep
         // Strong luminance edges (a window frame against the sky) are where Bayer sampling leaves false colour,
         // so chroma there is smoothed fully, in addition to the darkness-driven strength used for shadow noise.
         const float edgeStrength = std::min(1.f, (hi - lo) * 3.f);
-        const float strength = std::max(edgeStrength, std::min(1.f, std::max(0.35f, 1.15f - 1.2f * y0l)));
+        // Noise grows with the gain applied to a region, so denoising follows the gain as well as the darkness.
+        const float gainPos = std::max(0.f, gbuf[ic]);
+        const float gainStrength = std::min(1.f, gainPos * 0.9f);
+        const float strength = std::max(std::max(edgeStrength, gainStrength), std::min(1.f, std::max(0.35f, 1.15f - 1.2f * y0l)));
         // False-colour suppression: a luminance step of more than ~30% inside the 5x5 window cannot be resolved
         // into colour by a Bayer sensor, so chroma fades out there (to 15%) instead of showing purple/orange rims.
         const float keep = std::min(1.f, std::max(0.15f, 1.65f - 2.1f * (hi - lo)));
-        const float cb = (cbP[ic] + strength * (sumCb / sumW - cbP[ic])) * keep;
-        const float cr = (crP[ic] + strength * (sumCr / sumW - crP[ic])) * keep;
+        // Lifted shadows lose a little colour: chroma noise is what remains visible after the lift.
+        const float damp = 1.f - std::min(0.35f, std::max(0.f, gainPos - 0.5f) * 0.25f);
+        const float cb = (cbP[ic] + strength * (sumCb / sumW - cbP[ic])) * keep * damp;
+        const float cr = (crP[ic] + strength * (sumCr / sumW - crP[ic])) * keep * damp;
         float* o = &dn[ic * 3];
         o[0] = y0l + cr;
         o[2] = y0l + cb;
@@ -610,16 +880,31 @@ Status renderMosaic(const Mosaic& m, const Params& p, uint8_t* rgba, Report* rep
       for (int x = 0; x < W; ++x) {
         const float* c = &dn[((size_t)(y - r0) * W + x) * 3];
         float out[3] = {c[0], c[1], c[2]};
+        auto lumaAt = [&](int xx, int yy) {
+          xx = std::min(std::max(xx, 0), W - 1); yy = std::min(std::max(yy, y0), y1 - 1);
+          const float* q = &dn[((size_t)(yy - r0) * W + xx) * 3];
+          return 0.2126f * q[0] + 0.7152f * q[1] + 0.0722f * q[2];
+        };
+        // Luma denoise proportional to the local gain (3x3, edge-aware): lifted shadows carry the visible grain.
+        float nrT = 0.f;
+        if (p.quality > 0) {
+          nrT = std::min(0.55f, std::max(0.f, gbuf[(size_t)(y - r0) * W + x]) * 0.35f);
+          if (nrT > 0.02f) {
+            const float c0 = lumaAt(x, y);
+            float sw = 0.f, sy = 0.f;
+            for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+              const float yv = lumaAt(x + dx, y + dy), d = yv - c0, w = 1.f / (1.f + d * d * 140.f);
+              sw += w; sy += w * yv;
+            }
+            const float dl = nrT * (sy / sw - c0);
+            for (int k = 0; k < 3; ++k) out[k] += dl;
+          }
+        }
         if (sh > 0.f) {
-          auto lumaAt = [&](int xx, int yy) {
-            xx = std::min(std::max(xx, 0), W - 1); yy = std::min(std::max(yy, y0), y1 - 1);
-            const float* q = &dn[((size_t)(yy - r0) * W + xx) * 3];
-            return 0.2126f * q[0] + 0.7152f * q[1] + 0.0722f * q[2];
-          };
           const float centre = lumaAt(x, y);
           const float blur = (4 * centre + 2 * (lumaAt(x - 1, y) + lumaAt(x + 1, y) + lumaAt(x, y - 1) + lumaAt(x, y + 1)) +
                               lumaAt(x - 1, y - 1) + lumaAt(x + 1, y - 1) + lumaAt(x - 1, y + 1) + lumaAt(x + 1, y + 1)) / 16.f;
-          const float delta = std::min(0.06f, std::max(-0.06f, (centre - blur) * sh));
+          const float delta = std::min(0.06f, std::max(-0.06f, (centre - blur) * sh * (1.f - nrT)));
           for (int k = 0; k < 3; ++k) out[k] += delta;
         }
         uint8_t* q = &rgba[((size_t)y * W + x) * 4];

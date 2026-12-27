@@ -4,8 +4,6 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
-import kotlin.math.pow
-import com.titan.optics.ToneParams
 
 /**
  * Multi-exposure fusion into one radiance image, then global tone mapping.
@@ -35,16 +33,7 @@ internal object HdrFusion {
      * @param exposures relative exposure of each frame (measured exposure time times ISO). Any scale.
      * @param ghost enable ghost rejection.
      */
-    fun fuse(
-        frames: List<FloatArray>,
-        exposures: FloatArray,
-        w: Int,
-        h: Int,
-        ghost: Boolean = true,
-        shouldAbort: () -> Boolean = { false },
-        preserveReferenceEdges: Boolean = false,
-        referenceIndex: Int = -1
-    ): Result {
+    fun fuse(frames: List<FloatArray>, exposures: FloatArray, w: Int, h: Int, ghost: Boolean = true): Result {
         require(frames.isNotEmpty() && frames.size == exposures.size)
         require(exposures.all { it > 0f && it.isFinite() })
         val n = frames.size
@@ -62,7 +51,6 @@ internal object HdrFusion {
         val scratch = FloatArray(n)
 
         for (p in 0 until pixels) {
-            if ((p and 2047) == 0 && shouldAbort()) throw HdrException("HDR processing deadline reached")
             val base = p * 3
             var nValid = 0
             for (k in 0 until n) {
@@ -95,10 +83,7 @@ internal object HdrFusion {
 
             var m = 0
             for (k in 0 until n) if (valid[k]) scratch[m++] = radLuma[k]
-            // The interactive JPEG path uses three bracket frames. Avoid a general-purpose
-            // sort for every pixel: median-of-three is allocation-free and materially cheaper
-            // on low/mid-range CPUs (including 4 GB devices).
-            val consensus = if (m == 3) median3(scratch[0], scratch[1], scratch[2]) else median(scratch, m)
+            val consensus = median(scratch, m)
 
             // The median is itself a single sample; its variance enters the tolerance too.
             var km = -1
@@ -111,38 +96,6 @@ internal object HdrFusion {
                 }
             }
             val varMedian = varOf(exposures[km], consensus)
-
-            // Moving silhouettes (e.g. aircraft or birds crossing the Moon) may exist in only
-            // the ambient reference frame. Keep its radiance around sharp local edges instead
-            // of ghost-rejecting the transient. This is a conservative edge heuristic, not a
-            // semantic object segmentation model.
-            if (preserveReferenceEdges && referenceIndex in 0 until n && valid[referenceIndex] && nValid >= 2) {
-                val refLuma = radLuma[referenceIndex]
-                val refLimit = GHOST_K * sqrt(varOf(exposures[referenceIndex], consensus) + varMedian)
-                if (abs(refLuma - consensus) > refLimit) {
-                    val x = p % w
-                    val y = p / w
-                    val ref = frames[referenceIndex]
-                    var lo = Float.POSITIVE_INFINITY
-                    var hi = Float.NEGATIVE_INFINITY
-                    for (dy in -2..2) for (dx in -2..2) {
-                        val nx = (x + dx).coerceIn(0, w - 1)
-                        val ny = (y + dy).coerceIn(0, h - 1)
-                        val q = (ny * w + nx) * 3
-                        val l = ColorMath.lumaEncoded(ref[q], ref[q + 1], ref[q + 2])
-                        if (l < lo) lo = l
-                        if (l > hi) hi = l
-                    }
-                    if (hi - lo >= 0.075f) {
-                        samples++
-                        rejected += (nValid - 1).toLong()
-                        out[base] = rad[referenceIndex * 3]
-                        out[base + 1] = rad[referenceIndex * 3 + 1]
-                        out[base + 2] = rad[referenceIndex * 3 + 2]
-                        continue
-                    }
-                }
-            }
 
             var sumW = 0.0
             var sumR = 0.0
@@ -195,14 +148,6 @@ internal object HdrFusion {
         return n * n + r * r
     }
 
-    private fun median3(a: Float, b: Float, c: Float): Float {
-        return if (a < b) {
-            if (b < c) b else if (a < c) c else a
-        } else {
-            if (a < c) a else if (b < c) c else b
-        }
-    }
-
     private fun median(a: FloatArray, n: Int): Float {
         java.util.Arrays.sort(a, 0, n)
         val mid = n / 2
@@ -244,7 +189,7 @@ internal object HdrFusion {
      * too dark the colour comes from the fused radiance (path B). The blend is smooth. The result is
      * stored as a ratio against the reference so it can be applied at full resolution.
      */
-    fun anchored(radiance: FloatArray, refEncoded: FloatArray, w: Int, h: Int, backlight: ToneParams? = null): Anchored {
+    fun anchored(radiance: FloatArray, refEncoded: FloatArray, w: Int, h: Int): Anchored {
         val n = w * h
         val ratio = FloatArray(n * 3)
         val refLuma = FloatArray(n)
@@ -254,19 +199,7 @@ internal object HdrFusion {
             val rg = radiance[i + 1]
             val rb = radiance[i + 2]
             val l = ColorMath.lumaLinear(rr, rg, rb)
-            var lt = toneCurve(l)
-            // A restrained adaptive shoulder/toe for high-contrast window scenes. The fused
-            // radiance supplies highlight data; this curve only balances the fused result.
-            if (backlight != null && backlight.strength > 0f) {
-                val y = lt.coerceIn(0f, 1f)
-                val lifted = y + backlight.lift * (1f - y) * (1f - y) * (1f - y)
-                val knee = (backlight.knee * backlight.knee).coerceIn(0.20f, 0.75f)
-                val shoulder = if (lifted <= knee) lifted else {
-                    val t = ((lifted - knee) / (1f - knee)).coerceIn(0f, 1f)
-                    knee + (1f - knee) * t.toDouble().pow((1f + backlight.highlight).toDouble()).toFloat()
-                }
-                lt = (y + (shoulder - y) * backlight.strength).coerceIn(0f, 1f)
-            }
+            val lt = toneCurve(l)
 
             val er = refEncoded[i]
             val eg = refEncoded[i + 1]

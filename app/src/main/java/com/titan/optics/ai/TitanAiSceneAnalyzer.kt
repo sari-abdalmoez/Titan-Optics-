@@ -81,7 +81,7 @@ object TitanAiSceneAnalyzer {
         Segmentation.getClient(options)
     }
 
-    fun analyze(context: Context, source: Bitmap, exifOrientation: Int, faceAware: Boolean = true, segmentPerson: Boolean = true, enableHairModel: Boolean = true): Result? {
+    fun analyze(context: Context, source: Bitmap, exifOrientation: Int, faceAware: Boolean = true, segmentPerson: Boolean = true): Result? {
         if (!inferenceBusy.compareAndSet(false, true)) return null
         var analysis: Bitmap? = null
         var inferenceProxy: Bitmap? = null
@@ -154,7 +154,7 @@ object TitanAiSceneAnalyzer {
             // After an inference timeout, ML Kit tasks still own the proxy bitmap until their
             // completion listener runs. Do not start a second synchronous model on that same
             // bitmap while the timeout cleanup may recycle it.
-            val modelHairMask = if (faceAware && enableHairModel && !releaseAfterTasks) runCatching {
+            val modelHairMask = if (faceAware && !releaseAfterTasks) runCatching {
                 HairSegmenter.segment(context.applicationContext, inferenceBitmap, rotation, MASK_W, MASK_H)
             }.onFailure { Log.w(TAG, "Hair model unavailable; using conservative fallback", it) }.getOrNull() else null
             val hairMask = modelHairMask ?: if (faceAware)

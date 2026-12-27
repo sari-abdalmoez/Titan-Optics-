@@ -1,10 +1,8 @@
 package com.titan.optics.hdr
 
-import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
-import com.titan.optics.TitanDeviceProfile
 import java.io.ByteArrayOutputStream
 import java.io.File
 
@@ -14,9 +12,15 @@ object HdrRawPipeline {
     const val MAX_RAW_PIXELS = 16_500_000L
     const val JPEG_QUALITY = 95
 
-    class Result(val jpeg: ByteArray?, val error: String?, val stats: String = "")
+    class Result(
+        val jpeg: ByteArray?, val error: String?, val stats: String = "",
+        val nativeMs: Long = 0, val encodeMs: Long = 0, val megapixels: Double = 0.0
+    )
 
-    fun process(context: Context, files: List<File>, meta: HdrRawFrameWriter.Meta, exposureScales: FloatArray, orientationDegrees: Int, cacheDir: File): Result {
+    fun process(
+        files: List<File>, meta: HdrRawFrameWriter.Meta, exposureScales: FloatArray, orientationDegrees: Int, cacheDir: File,
+        threads: Int, quality: Int, faces: FloatArray
+    ): Result {
         if (!HdrRawNative.available) return Result(null, "native HDR library unavailable")
         if (files.size < 3) return Result(null, "only ${files.size} RAW frames captured")
         if (exposureScales.size != files.size || exposureScales.any { !it.isFinite() || it <= 0f })
@@ -30,15 +34,16 @@ object HdrRawPipeline {
             val allocationStart = System.nanoTime()
             bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val allocationMs = (System.nanoTime() - allocationStart) / 1_000_000
-            val profile = TitanDeviceProfile.get(context)
-            val threads = TitanDeviceProfile.activeRawWorkers(context).coerceIn(1, 3)
-            Log.i(TAG, "start tier=${profile.tier} frames=${files.size} size=${w}x$h threads=$threads " +
+            // threads/quality come from HdrBudget (this phone's measured speed, thermal state, core count).
+            // Which raster edge is "up" in the scene: sensor orientation 90 puts the sensor's left edge at the top.
+            val upSide = when (((orientationDegrees % 360) + 360) % 360) { 90 -> 3; 180 -> 2; 270 -> 1; else -> 0 }
+            Log.i(TAG, "start frames=${files.size} size=${w}x$h threads=$threads quality=$quality faces=${faces.size / 4} upSide=$upSide " +
                 "rawBytes=${files.sumOf { it.length() }} allocationMs=$allocationMs orientation=$orientationDegrees")
             val nativeStart = System.nanoTime()
             val r = HdrRawNative.nativeMerge(
                 files.map { it.absolutePath }.toTypedArray(), meta.width, meta.height, meta.cfa,
                 meta.black, meta.white, meta.wb, meta.ccm, meta.noiseS, meta.noiseO,
-                exposureScales, 0.45f, 0.16f, threads, bitmap
+                exposureScales, 0.45f, 0.16f, threads, upSide, faces, quality, bitmap
             ) ?: return Result(null, "native merge returned no result")
             if (r[0] != 0) return Result(null, "native merge failed (status ${r[0]})")
             val nativeWallMs = (System.nanoTime() - nativeStart) / 1_000_000
@@ -55,7 +60,7 @@ object HdrRawPipeline {
                 "rejected=${r[5] / 10.0}% total=${(System.nanoTime() - totalStart) / 1_000_000}ms " +
                 "jpeg=${bytes.size / 1024}KB ${w}x$h fallbackColor=${meta.usedFallbackColor}"
             Log.i(TAG, stats)
-            return Result(bytes, null, stats)
+            return Result(bytes, null, stats, nativeWallMs, encodeMs, w.toLong() * h / 1e6)
         } catch (e: OutOfMemoryError) {
             Log.e(TAG, "out of memory in RAW HDR", e)
             return Result(null, "out of memory")
