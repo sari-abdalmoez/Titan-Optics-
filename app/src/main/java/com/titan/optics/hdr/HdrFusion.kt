@@ -145,7 +145,10 @@ internal object HdrFusion {
                         continue
                     }
                 }
-                val wk = weight[k].toDouble() * exposures[k]
+                // Read-noise variance after radiance normalisation scales with 1/exposure².
+                // Use inverse-variance exposure weighting so very short, noisy brackets do not
+                // pull the fused result away from the better-SNR frames after ghost rejection.
+                val wk = weight[k].toDouble() * exposures[k] * exposures[k]
                 sumW += wk
                 sumR += wk * rad[k * 3]
                 sumG += wk * rad[k * 3 + 1]
