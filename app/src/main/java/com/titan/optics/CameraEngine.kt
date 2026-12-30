@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.hardware.camera2.CameraAccessException
@@ -35,6 +36,8 @@ import android.view.Surface
 import java.io.File
 import com.titan.optics.hdr.HdrRawFrameWriter
 import com.titan.optics.hdr.RawHdrExposurePlanner
+import com.titan.optics.zoom.FrameStack
+import com.titan.optics.zoom.ZoomSuperRes
 import java.nio.ByteBuffer
 import com.titan.optics.astro.AstroRawFrameWriter
 import kotlin.math.abs
@@ -763,7 +766,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                         return
                     }
                     Log.e("TitanCameraSession", "Configure failed camera=${inf.id} mode=${cfg.mode} outputs=${outputs.size} " +
-                        "preview=${previewDim} photo=${sessionPhotoSize ?: cfg.photo} reader=${readerSize} " +
+                        "preview=${idleInputSize ?: cfg.photo} photo=${sessionPhotoSize ?: cfg.photo} reader=${readerSize} " +
                         "raw=${astroRawSize} focusSize=${focusAnalysisSize} focus=${focusAnalysisReader != null} " +
                         "recording=$recording gpu=$gpuRecording astro=$astroCaptureActive generation=$generation")
                     if (focusAnalysisReader != null && allowFocusAnalysisFallback) {
@@ -1695,7 +1698,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         try {
             photoIo.execute {
                 try {
-                    val stacked = FrameStack.average(frames, SUPER_ZOOM_INPUT_EDGE)
+                    val stacked = FrameStack.average(frames, ZoomSuperRes.SR_INPUT_EDGE)
                     val upscaled = ZoomSuperRes.upscale4x(app, stacked)
                     stacked.recycle()
                     val out = java.io.ByteArrayOutputStream()
@@ -2070,7 +2073,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             }
             // Keep ISO fixed across the Bayer bracket. A per-frame ISO change can alter dynamic
             // black level and the sensor noise profile while the native merge uses one calibration.
-            val plan = HdrRawExposurePlanner.create(
+            val plan = RawHdrExposurePlanner.create(
                 meteredExposureNs = aeT,
                 meteredIso = aeIso,
                 exposureMinNs = expRange.lower,
