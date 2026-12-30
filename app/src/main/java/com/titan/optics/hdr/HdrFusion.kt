@@ -98,26 +98,27 @@ internal object HdrFusion {
                 median(scratch, m)
             }
 
-            // The median is itself a single sample; its variance enters the tolerance too.
-            var km = -1
-            var best = Float.MAX_VALUE
+            // Estimate consensus uncertainty from the median exposure, not the single closest
+            // sample. The closest sample can be the shortest (noisiest) frame and would inflate the
+            // ghost threshold enough to let a moving object contaminate the fusion.
+            var exposureCount = 0
+            for (k in 0 until n) if (valid[k]) scratch[exposureCount++] = exposures[k]
+            val consensusExposure = median(scratch, exposureCount)
+            val varMedian = varOf(consensusExposure, consensus)
+
+            // Use robust per-channel chroma medians rather than borrowing chroma from one noisy
+            // reference frame. This prevents random sensor noise in a clean stack from being counted
+            // as motion while still detecting objects whose colour differs at similar brightness.
+            val chromaRValues = FloatArray(n)
+            val chromaBValues = FloatArray(n)
+            var chromaCount = 0
             for (k in 0 until n) if (valid[k]) {
-                val d = abs(radLuma[k] - consensus)
-                if (d < best) {
-                    best = d
-                    km = k
-                }
+                chromaRValues[chromaCount] = rad[k * 3] - radLuma[k]
+                chromaBValues[chromaCount] = rad[k * 3 + 2] - radLuma[k]
+                chromaCount++
             }
-            val varMedian = varOf(exposures[km], consensus)
-            // Chroma consensus (median hue/sat proxy): a moving object can match the background's
-            // brightness while being a different color (e.g. a red sleeve over a grey wall), which the
-            // luma-only check below would accept and blend in as a color smear/blotch. Guard against that
-            // with a second, independent check on the chroma distance from the median sample.
-            val refR = rad[km * 3]
-            val refG = rad[km * 3 + 1]
-            val refB = rad[km * 3 + 2]
-            val refChromaR = refR - consensus
-            val refChromaB = refB - consensus
+            val refChromaR = median(chromaRValues, chromaCount)
+            val refChromaB = median(chromaBValues, chromaCount)
 
             var sumW = 0.0
             var sumR = 0.0
@@ -138,7 +139,7 @@ internal object HdrFusion {
                         (chromaR - refChromaR) * (chromaR - refChromaR) +
                         (chromaB - refChromaB) * (chromaB - refChromaB)
                     )
-                    val chromaLimit = GHOST_K * (NOISE / exposures[k] + REL_TOL * abs(consensus))
+                    val chromaLimit = GHOST_K * sqrt(varOf(exposures[k], consensus) + varMedian)
                     if (chromaDist > chromaLimit) {
                         rejected++
                         continue
