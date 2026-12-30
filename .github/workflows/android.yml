@@ -49,10 +49,14 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+      # Always package a diagnostic debug APK even when a unit test fails.
+      # The workflow remains failed if tests fail; this does not waive test results.
       - name: Build debug APK
+        if: always() && !cancelled()
         run: gradle --no-daemon --stacktrace :app:assembleDebug
 
       - name: Verify APK
+        if: always() && !cancelled()
         run: |
           BT="$ANDROID_HOME/build-tools/35.0.0"
           apk=app/build/outputs/apk/debug/app-debug.apk
@@ -63,14 +67,16 @@ jobs:
           unzip -l "$apk" | grep -q 'classes.dex'
 
       - name: Check the APK exists and is not empty
+        if: always() && !cancelled()
         run: |
           apk=app/build/outputs/apk/debug/app-debug.apk
           test -s "$apk"
           ls -l "$apk"
 
       - name: Upload APK
+        if: always() && !cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: TitanOptics-APK
           path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+          if-no-files-found: warn
