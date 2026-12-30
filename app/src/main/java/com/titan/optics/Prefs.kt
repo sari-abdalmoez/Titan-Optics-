@@ -132,7 +132,7 @@ class Prefs(context: Context) {
         set(value) { sp.edit().putBoolean("sceneSegmentation", value).apply() }
 
     var nafNetEnabled: Boolean
-        get() = sp.getBoolean("nafNetEnabled", false)
+        get() = sp.getBoolean("nafNetEnabled", true)
         set(value) { sp.edit().putBoolean("nafNetEnabled", value).apply() }
 
     var hevc: Boolean

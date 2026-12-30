@@ -324,6 +324,14 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private var lastRecordingFailure: String? = null
     private var lastRecorderError: String? = null
 
+    // Super-zoom burst state (8x/9x/10x: short burst at reduced optical zoom, stacked, then 4x super-res).
+    // Only touched on the camera thread, same discipline as the HDR burst state below.
+    private var superZoomActive = false
+    private var superZoomToken = 0L
+    private val superZoomFrames = arrayOfNulls<ByteArray>(SUPER_ZOOM_BURST_FRAMES)
+    private var superZoomReceived = 0
+    private val superZoomTimestampIndex = HashMap<Long, Int>()
+
     // HDR burst state. Only touched on the camera thread.
     private var hdrActive = false
     private var hdrExpected = 0
@@ -755,7 +763,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
                         return
                     }
                     Log.e("TitanCameraSession", "Configure failed camera=${inf.id} mode=${cfg.mode} outputs=${outputs.size} " +
-                        "preview=${idleInputSize ?: cfg.photo} photo=${sessionPhotoSize ?: cfg.photo} reader=${readerSize} " +
+                        "preview=${previewDim} photo=${sessionPhotoSize ?: cfg.photo} reader=${readerSize} " +
                         "raw=${astroRawSize} focusSize=${focusAnalysisSize} focus=${focusAnalysisReader != null} " +
                         "recording=$recording gpu=$gpuRecording astro=$astroCaptureActive generation=$generation")
                     if (focusAnalysisReader != null && allowFocusAnalysisFallback) {
@@ -1605,6 +1613,114 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
     }
 
+    /**
+     * Sends a short still burst at a reduced optical/sensor-crop zoom (requestedZoom / 4, since the SR
+     * model is a fixed 4x), instead of asking the HAL for the full 8x/9x/10x digital zoom directly. The
+     * HAL's own digital zoom beyond its optical range is naive pixel duplication/bilinear upscaling;
+     * capturing closer to native resolution and upscaling with a learned model afterwards is the same
+     * approach phone flagships use for "super-res zoom".
+     *
+     * NOT YET BUILD/DEVICE TESTED (see ZoomSuperRes doc comment) — in particular, confirm on the real
+     * Galaxy A06 that CONTROL_ZOOM_RATIO can be set below the UI's current zoom without visibly racing
+     * the preview, since this does not touch the preview's own repeating request.
+     */
+    private fun sendSuperZoomBurst(cam: CameraDevice, inf: CamInfo, s: CameraCaptureSession, token: Long) {
+        superZoomFrames.fill(null)
+        superZoomReceived = 0
+        superZoomTimestampIndex.clear()
+        superZoomToken = token
+        superZoomActive = true
+        val opticalZoom = (cfg.zoom / SUPER_ZOOM_MODEL_FACTOR).coerceIn(inf.zoomMin, inf.zoomMax)
+        try {
+            val requests = (0 until SUPER_ZOOM_BURST_FRAMES).map { index ->
+                val b = buildRequest(cam, inf, CameraDevice.TEMPLATE_STILL_CAPTURE, still = true)
+                b.set(CaptureRequest.CONTROL_ZOOM_RATIO, opticalZoom)
+                b.set(CaptureRequest.JPEG_ORIENTATION, mediaOrientation(inf))
+                b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+                b.setTag(SuperZoomRequestTag(token, index))
+                b.build()
+            }
+            s.captureBurst(requests, superZoomCaptureCallback, bg)
+        } catch (e: CameraAccessException) {
+            superZoomActive = false
+            releaseFailedPhotoCapture("Super-zoom capture failed (reason ${e.reason})")
+            return
+        }
+        bg.postDelayed({
+            if (superZoomActive && superZoomToken == token) {
+                superZoomActive = false
+                releaseFailedPhotoCapture("Super-zoom capture timed out before all frames arrived")
+            }
+        }, SUPER_ZOOM_CAPTURE_TIMEOUT_MS)
+    }
+
+    private data class SuperZoomRequestTag(val token: Long, val index: Int)
+
+    private val superZoomCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            val tag = request.tag as? SuperZoomRequestTag ?: return
+            if (!superZoomActive || tag.token != superZoomToken) return
+            val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+            if (timestamp <= 0L) return
+            superZoomTimestampIndex[timestamp] = tag.index
+        }
+
+        override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+            val tag = request.tag as? SuperZoomRequestTag ?: return
+            if (superZoomActive && tag.token == superZoomToken) {
+                superZoomActive = false
+                releaseFailedPhotoCapture("Super-zoom burst frame ${tag.index + 1} failed")
+            }
+        }
+    }
+
+    /** Called from onPhotoImage once a super-zoom burst JPEG with a matched timestamp arrives. */
+    private fun onSuperZoomImage(timestamp: Long, bytes: ByteArray) {
+        val index = superZoomTimestampIndex.remove(timestamp) ?: return
+        if (index !in superZoomFrames.indices) return
+        superZoomFrames[index] = bytes
+        superZoomReceived++
+        if (superZoomReceived < SUPER_ZOOM_BURST_FRAMES) return
+        superZoomActive = false
+        photoCaptureInProgress = false
+        photoImageReceived = true
+        val token = superZoomToken
+        @Suppress("UNCHECKED_CAST")
+        val frames = superZoomFrames.filterNotNull()
+        superZoomFrames.fill(null)
+        if (frames.size < SUPER_ZOOM_BURST_FRAMES) {
+            releaseFailedPhotoCapture("Super-zoom burst incomplete")
+            return
+        }
+        try {
+            photoIo.execute {
+                try {
+                    val stacked = FrameStack.average(frames, SUPER_ZOOM_INPUT_EDGE)
+                    val upscaled = ZoomSuperRes.upscale4x(app, stacked)
+                    stacked.recycle()
+                    val out = java.io.ByteArrayOutputStream()
+                    upscaled.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                    upscaled.recycle()
+                    // No GlPhotoProcessor pass here on purpose: the point of this path is "fast and no
+                    // extra smoothing"; the SR model is the whole enhancement step.
+                    val uri = media.savePhoto(out.toByteArray())
+                    listener.onPhotoSaved(uri, uri?.let { media.probeImage(it) })
+                } catch (e: Exception) {
+                    Log.e("TitanZoom", "Super-zoom processing failed", e)
+                    listener.onPhotoCaptureError("Super-zoom processing failed: ${e.message ?: e.javaClass.simpleName}")
+                } finally {
+                    bg.post {
+                        photoJobsInFlight = (photoJobsInFlight - 1).coerceAtLeast(0)
+                        if (token == photoCaptureToken) photoImageReceived = false
+                    }
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            photoJobsInFlight = (photoJobsInFlight - 1).coerceAtLeast(0)
+            listener.onPhotoCaptureError("Photo processing queue is full; wait for the previous photo")
+        }
+    }
+
     private fun ensureAstroReader(inf: CamInfo): ImageReader? {
         val size = astroRawSize ?: inf.rawSizes.maxByOrNull { it.area } ?: return null
         val current = astroReader
@@ -1954,7 +2070,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             }
             // Keep ISO fixed across the Bayer bracket. A per-frame ISO change can alter dynamic
             // black level and the sensor noise profile while the native merge uses one calibration.
-            val plan = RawHdrExposurePlanner.create(
+            val plan = HdrRawExposurePlanner.create(
                 meteredExposureNs = aeT,
                 meteredIso = aeIso,
                 exposureMinNs = expRange.lower,
@@ -2097,6 +2213,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             try {
                 pendingPhotoJpegs.clear()
                 activePhotoFrame = null
+                if (cfg.zoom >= SUPER_ZOOM_MIN_RATIO) {
+                    sendSuperZoomBurst(cam, inf, s, token)
+                    return@post
+                }
                 val needsPrecapture = inf.hasFlash && cfg.mode != Mode.VIDEO &&
                     (cfg.flash == FlashMode.AUTO || cfg.flash == FlashMode.ON) &&
                     !(inf.manualSensor && cfg.proIso != null && cfg.proExposureNs != null)
@@ -3002,5 +3122,11 @@ private data class HdrRequestTag(val token: Long, val index: Int)
 private data class HdrFrameMeta(val index: Int, val exposureNs: Long, val iso: Int)
 private const val HDR_TIMEOUT_MS = 45_000L
 private const val PHOTO_CAPTURE_TIMEOUT_MS = 8_000L
+/** Zoom ratio at and above which capturePhoto() uses the super-res burst path instead of the HAL's own digital zoom. */
+private const val SUPER_ZOOM_MIN_RATIO = 8f
+/** The SR model is a fixed 4x; the optical/sensor-crop zoom requested from the HAL covers the rest. */
+private const val SUPER_ZOOM_MODEL_FACTOR = 4f
+private const val SUPER_ZOOM_BURST_FRAMES = 3
+private const val SUPER_ZOOM_CAPTURE_TIMEOUT_MS = 6_000L
 
 private const val PROBE_TAG = "TitanVideoProbe"

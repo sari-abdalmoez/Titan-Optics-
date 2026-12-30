@@ -34,6 +34,7 @@ android {
 
     androidResources {
         noCompress += "tflite"
+        noCompress += "onnx"
     }
 
     externalNativeBuild {
@@ -60,6 +61,9 @@ dependencies {
     // validated .tflite asset is present; otherwise Titan uses its existing spatial GL path.
     implementation("com.google.ai.edge.litert:litert:2.3.0")
     implementation("com.google.ai.edge.litert:litert-gpu:2.3.0")
+
+    // 4xPurePhoto-span.onnx super-resolution model for 9x/10x super-zoom (see zoom/ZoomSuperRes.kt).
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.19.2")
 
     // Bundled ML Kit models: available immediately and run locally without a model download.
     implementation("com.google.mlkit:face-detection:16.1.7")

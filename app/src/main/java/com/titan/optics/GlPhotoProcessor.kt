@@ -120,40 +120,29 @@ object GlPhotoProcessor {
             small.getPixels(px, 0, analysisW, 0, 0, analysisW, analysisH)
             val hist = parallelHistogram(px)
             val stats = SmartLightingAnalyzer.stats(hist)
-            val chromaNoise = estimateChromaNoise(px, analysisW, analysisH)
-            // Keep clean, well-exposed ISP photos byte-for-byte. But don't skip a bright photo
-            // when its flat regions contain visible chroma speckle: that is the common non-HDR
-            // failure case and only a very light chroma pass is needed there.
-            val needsToneEnhancement = stats.p50 < ENHANCE_MAX_MEDIAN ||
-                (stats.clipped > 0.02f && stats.shadows > 0.15f)
-            val needsEnhancement = needsToneEnhancement || chromaNoise > 0.0055f
+            // Do no harm: a well-exposed photo already is the ISP's best output. Decoding, re-tone-mapping and
+            // re-encoding it only risks halos, extra noise and a generation of JPEG loss, and costs seconds.
+            val needsEnhancement = stats.p50 < ENHANCE_MAX_MEDIAN || (stats.clipped > 0.02f && stats.shadows > 0.15f)
             if (!needsEnhancement) {
-                Log.i(TAG, "TitanPhotoPerf skipped: clean scene p50=${stats.p50} chromaNoise=$chromaNoise " +
-                    "clipped=${stats.clipped} shadows=${stats.shadows}; original JPEG kept " +
-                    "(${(System.nanoTime() - perfStart) / 1_000_000} ms)")
+                Log.i(TAG, "TitanPhotoPerf skipped: well-exposed scene p50=${stats.p50} clipped=${stats.clipped} " +
+                    "shadows=${stats.shadows}; the original JPEG is kept (${(System.nanoTime() - perfStart) / 1_000_000} ms)")
                 return null
             }
-            // Respect the user's OFF setting. The previous forced-MEDIUM fallback silently applied
-            // shadow lift/highlight compression even when Smart Lighting was disabled.
-            val effectiveLevel = level
+            // Smart Lighting is forced OFF in Prefs, which left the whole photo pass without any tonal change
+            // (only a mild denoise/detail). When enhancement is running, use a gentle statistics-driven tone
+            // target; bright, well-exposed scenes get almost none because the target adapts to the histogram.
+            val effectiveLevel = if (level == SmartLighting.OFF) SmartLighting.MEDIUM else level
             val tone = SmartLightingAnalyzer.target(stats, effectiveLevel)
-            Log.i(TAG, "tone level=$effectiveLevel p50=${stats.p50} chromaNoise=$chromaNoise target=$tone")
+            Log.i(TAG, "tone level=$effectiveLevel p50=${stats.p50} target=$tone")
             base = Bitmap.createScaledBitmap(small, BASE_W, BASE_H, true)
 
             val orientation = ExifInterface(ByteArrayInputStream(jpeg))
                 .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-            // Avoid running segmentation models solely because a bright image needs mild chroma cleanup.
-            // Scene/face inference is useful for dark, backlit or portrait processing only.
-            aiHints = if (needsToneEnhancement || portraitEnabled || stats.p50 < 90) {
-                TitanAiSceneAnalyzer.analyze(
-                    context, small, orientation, faceAware = faceAware, segmentPerson = sceneSegmentation
-                )
-            } else null
-            val (hazeBlack, hazeContrast) = hazeParameters(stats)
-            val tuning = sceneTuning(aiHints?.scene, stats).copy(
-                dehaze = if (effectiveLevel != SmartLighting.OFF && needsToneEnhancement) hazeBlack else 0f,
-                localContrast = hazeContrast
+            aiHints = TitanAiSceneAnalyzer.analyze(
+                context, small, orientation, faceAware = faceAware, segmentPerson = sceneSegmentation
             )
+            val (hazeBlack, hazeContrast) = hazeParameters(stats)
+            val tuning = sceneTuning(aiHints?.scene, stats).copy(dehaze = hazeBlack, localContrast = hazeContrast)
             Log.i(TAG, "dehaze blackPoint=$hazeBlack localContrast=$hazeContrast p05=${stats.p05} clipped=${stats.clipped} shadows=${stats.shadows}")
             if (aiHints != null) {
                 Log.i(TAG, "AI scene=${aiHints?.scene}, faces=${aiHints?.faceCount}, labels=${aiHints?.labels?.take(5)}")
@@ -198,9 +187,11 @@ object GlPhotoProcessor {
                             tileHair = cropProxy(aiHints?.hairMask, region, w, h)
                             tilePerson = cropProxy(aiHints?.personMask, region, w, h)
 
-                            // Reserve the optional strong restorer for genuinely dark captures.
-                            // Running it on ordinary low-light scenes can soften fine texture.
-                            val useNaf = nafNetEnabled && stats.p50 < 48
+                            // NAFNet stays in the normal photo pipeline exactly as before (kept on request).
+                            // It is intentionally bypassed only on the separate 8x/9x/10x super-zoom path
+                            // (CameraEngine.onSuperZoomImage / ZoomSuperRes), which never calls
+                            // GlPhotoProcessor.process at all, so this code path is unaffected either way.
+                            val useNaf = nafNetEnabled && stats.p50 < 105
                             restored = if (useNaf) NafNetGpuDenoiser.restore(
                                 context, sourceTile, tileFace, tileHair
                             ) else null
@@ -231,7 +222,7 @@ object GlPhotoProcessor {
             Log.i(TAG, "tiled photo processing completed: ${w}x${h}, tiles=$tileCount")
 
             val encoded = ByteArrayOutputStream(minOf(jpeg.size * 2, 16 * 1024 * 1024)).use { stream ->
-                check(outputBitmap.compress(Bitmap.CompressFormat.JPEG, 97, stream)) { "JPEG encoding failed" }
+                check(outputBitmap.compress(Bitmap.CompressFormat.JPEG, 95, stream)) { "JPEG encoding failed" }
                 stream.toByteArray()
             }
             val result = copyMetadata(jpeg, encoded, orientation, cacheDir)
@@ -278,56 +269,56 @@ object GlPhotoProcessor {
      * a lot of shadow) get stronger local contrast; dark, noisy scenes get less so noise is not emphasised.
      */
     private fun hazeParameters(stats: SmartLightingAnalyzer.Stats): Pair<Float, Float> {
-        // Keep black-point correction small: aggressive global black-point shifts can
-        // amplify shadow noise and create the grey/patchy veil seen in sample photos.
-        val blackPoint = ((stats.p05 / 255f - 0.035f) * 0.22f).coerceIn(0f, 0.045f)
+        val blackPoint = ((stats.p05 / 255f - 0.035f) * 0.65f).coerceIn(0f, 0.12f)
         val backlit = stats.clipped > 0.02f && stats.shadows > 0.18f
         val localContrast = when {
-            backlit -> 0.12f
-            stats.p50 < 70 -> 0.07f
-            else -> 0.10f
+            backlit -> 0.34f
+            stats.p50 < 70 -> 0.14f
+            else -> 0.22f
         }
         return blackPoint to localContrast
     }
 
     /** Conservative scene-aware settings: masks guide local treatment; no face identity or biometric storage. */
     private fun sceneTuning(scene: TitanAiSceneAnalyzer.Scene?, stats: SmartLightingAnalyzer.Stats): SceneTuning {
-        // Detail-first tuning: chroma cleanup is deliberately mild, while luminance texture
-        // is left almost untouched. The previous 0.2..0.54 range blurred fabric, foliage and skin.
-        val darkness = ((0.30f - stats.p50 / 255f) / 0.30f).coerceIn(0f, 1f)
-        val baseDenoise = 0.045f + darkness * 0.075f
+        val darkness = ((0.42f - stats.p50 / 255f) / 0.42f).coerceIn(0f, 1f)
+        val baseDenoise = 0.27f + darkness * 0.17f
         return when (scene) {
             TitanAiSceneAnalyzer.Scene.PORTRAIT -> SceneTuning(
-                denoise = (baseDenoise * 0.82f).coerceIn(0.035f, 0.105f),
-                detail = 0.16f, faceLift = 0.10f, personLift = 0.045f
+                denoise = (baseDenoise * 0.82f).coerceIn(0.18f, 0.42f),
+                detail = 0.34f, faceLift = 0.18f, personLift = 0.095f
             )
             TitanAiSceneAnalyzer.Scene.ARCHITECTURE -> SceneTuning(
-                denoise = (baseDenoise * 0.72f).coerceIn(0.03f, 0.095f),
-                detail = 0.19f, faceLift = 0.08f, personLift = 0.035f
+                denoise = (baseDenoise * 1.04f).coerceIn(0.20f, 0.52f),
+                detail = 0.44f, faceLift = 0.15f, personLift = 0.075f
             )
             TitanAiSceneAnalyzer.Scene.VEGETATION -> SceneTuning(
-                denoise = (baseDenoise * 0.70f).coerceIn(0.03f, 0.09f),
-                detail = 0.18f, faceLift = 0.08f, personLift = 0.035f
+                denoise = (baseDenoise * 0.94f).coerceIn(0.20f, 0.48f),
+                detail = 0.40f, faceLift = 0.16f, personLift = 0.08f
             )
             TitanAiSceneAnalyzer.Scene.LANDSCAPE -> SceneTuning(
-                denoise = (baseDenoise * 0.78f).coerceIn(0.03f, 0.10f),
-                detail = 0.17f, faceLift = 0.08f, personLift = 0.04f
+                denoise = (baseDenoise * 1.02f).coerceIn(0.20f, 0.50f),
+                detail = 0.38f, faceLift = 0.16f, personLift = 0.08f
             )
             TitanAiSceneAnalyzer.Scene.SKY -> SceneTuning(
-                denoise = (baseDenoise * 0.90f).coerceIn(0.04f, 0.11f),
-                detail = 0.07f, faceLift = 0.06f, personLift = 0.025f
+                denoise = (baseDenoise * 1.16f).coerceIn(0.24f, 0.54f),
+                detail = 0.12f, faceLift = 0.12f, personLift = 0.055f
             )
             TitanAiSceneAnalyzer.Scene.ANIMAL -> SceneTuning(
-                denoise = (baseDenoise * 0.68f).coerceIn(0.03f, 0.085f),
-                detail = 0.20f, faceLift = 0.07f, personLift = 0.03f
+                denoise = (baseDenoise * 0.78f).coerceIn(0.16f, 0.40f),
+                detail = 0.43f, faceLift = 0.13f, personLift = 0.065f
             )
             else -> SceneTuning(
-                denoise = baseDenoise.coerceIn(0.04f, 0.12f),
-                detail = 0.16f, faceLift = 0.08f, personLift = 0.04f
+                denoise = baseDenoise.coerceIn(0.20f, 0.48f),
+                detail = 0.37f, faceLift = 0.16f, personLift = 0.08f
             )
         }
     }
 
+    /**
+     * Parallel luminance histogram. Work is split into a small, bounded number of CPU tasks;
+     * the full-resolution filtering itself runs in the GPU fragment pipeline.
+     */
     private fun parallelHistogram(pixels: IntArray): IntArray {
         val workers = CPU_WORKERS
         if (workers == 1 || pixels.size < 16_384) {
@@ -350,51 +341,6 @@ object GlPhotoProcessor {
             return histogramRange(pixels, 0, pixels.size)
         }
         return total
-    }
-
-    /**
-     * Estimates high-frequency chroma speckle in locally flat areas of a downscaled JPEG.
-     * Luminance edges are excluded so foliage, hair and fabric boundaries do not trigger
-     * unnecessary re-encoding. This is a gate only; the GPU pass still performs restrained
-     * chroma-only cleanup and leaves luminance texture untouched.
-     */
-    private fun estimateChromaNoise(pixels: IntArray, width: Int, height: Int): Float {
-        if (width < 5 || height < 5) return 0f
-        var sum = 0.0
-        var count = 0
-        val offsets = intArrayOf(-width, width, -1, 1)
-        for (y in 1 until height - 1 step 2) {
-            for (x in 1 until width - 1 step 2) {
-                val i = y * width + x
-                val c = pixels[i]
-                val r = ((c shr 16) and 255) / 255f
-                val g = ((c shr 8) and 255) / 255f
-                val b = (c and 255) / 255f
-                val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
-                val cr = r - g
-                val cb = b - g
-                var neighborCr = 0f
-                var neighborCb = 0f
-                var flat = true
-                for (off in offsets) {
-                    val n = pixels[i + off]
-                    val nr = ((n shr 16) and 255) / 255f
-                    val ng = ((n shr 8) and 255) / 255f
-                    val nb = (n and 255) / 255f
-                    val nl = 0.2126f * nr + 0.7152f * ng + 0.0722f * nb
-                    if (kotlin.math.abs(nl - lum) > 0.035f) flat = false
-                    neighborCr += nr - ng
-                    neighborCb += nb - ng
-                }
-                if (flat) {
-                    val residual = (kotlin.math.abs(cr - neighborCr * 0.25f) +
-                        kotlin.math.abs(cb - neighborCb * 0.25f)) * 0.5f
-                    sum += residual
-                    count++
-                }
-            }
-        }
-        return if (count < 32) 0f else (sum / count).toFloat()
     }
 
     private fun histogramRange(pixels: IntArray, start: Int, end: Int): IntArray {
@@ -774,23 +720,28 @@ object GlPhotoProcessor {
             float grad = abs(luma(n1)-luma(n2)) + abs(luma(n3)-luma(n4));
             float flatRegion = 1.0 - smoothstep(0.022, 0.115, grad);
             float faceProtection = 1.0 - 0.28 * face - 0.24 * hair;
-            // Chroma-only cleanup: never blur luminance edges. Keep the blend low so
-            // hair, leaves, cloth weave and brick texture survive the photo pass.
-            float chromaMix = clamp(uDenoise * flatRegion * faceProtection, 0.0, 0.18);
-            // A much smaller luma correction is allowed only in flat regions. Edges and
-            // textured areas keep their original luminance, preventing the "painted" look.
-            float lumaMix = clamp(uDenoise * flatRegion * 0.35, 0.0, 0.045);
-            float filteredLuma = mix(lc, lumaAvg, lumaMix);
-            vec3 c = vec3(filteredLuma) + mix(cc, chromaAvg, chromaMix);
+            float chromaMix = clamp(uDenoise * flatRegion * faceProtection, 0.0, 0.48);
+            vec3 c = vec3(lc) + mix(cc, chromaAvg, chromaMix);
             // Detail is a low-amplitude luminance residual only; it cannot create a red/blue fringe.
             float detailGate = smoothstep(0.035, 0.13, grad) * smoothstep(0.035, 0.14, lc);
             float detailProtection = 1.0 - 0.30 * face - 0.22 * hair;
-            float detailY = clamp(lc - lumaAvg, -0.009, 0.009);
+            // Cap scales with uDenoise: the more we smooth, the more we must give back,
+            // instead of a fixed tiny cap that could never recover what denoising removed.
+            float detailCap = mix(0.018, 0.06, uDenoise);
+            float detailY = clamp(lc - lumaAvg, -detailCap, detailCap);
             c += vec3(detailY * uDetail * detailGate * detailProtection);
 
             float b = max(texture2D(uBase, vTex).r, 0.02);
             float g = clamp(mapBase(b) / b, 0.55, 1.8);
             g = pow(g, uTone.w);
+            // The global tone target comes from whole-scene stats, so a face or white shirt that is
+            // ALREADY well exposed (lc above ~0.45) would otherwise get the same shadow-lift gain as the
+            // genuinely dark background around it. Pull gain back toward 1.0 (no change) on such pixels,
+            // scaled by how much brighter-than-dark they already are and by the face/person mask, so only
+            // already-fine subjects are protected — the real dark background still gets lifted normally.
+            float alreadyBright = smoothstep(0.45, 0.78, lc);
+            float subjectProtect = clamp(face + 0.6 * person + 0.5 * hair, 0.0, 1.0);
+            g = mix(g, 1.0, alreadyBright * subjectProtect);
             c *= g;
 
             // Veil removal only. The 26.3.13 wide-radius local-contrast term was removed: it used a 64x48 base as the

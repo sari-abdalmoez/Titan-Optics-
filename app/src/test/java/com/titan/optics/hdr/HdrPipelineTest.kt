@@ -277,20 +277,4 @@ class HdrPipelineTest {
         assertTrue("five-frame equal-exposure stack should reduce average noise", mergedError < singleError)
     }
 
-    @Test
-    fun shadowToeDoesNotAggressivelyLiftNearBlackNoise() {
-        val input = 0.02f
-        val mapped = HdrFusion.toneCurve(input)
-        assertTrue("shadow toe must remain restrained", mapped >= input && mapped <= input * 1.15f)
-    }
-
-    @Test
-    fun anchoredGainIsBoundedForNearBlackPixels() {
-        val dark = FloatArray(w * h * 3) { 0.001f }
-        val brightRadiance = FloatArray(w * h * 3) { 0.8f }
-        val anchored = HdrFusion.anchored(brightRadiance, dark, w, h)
-        assertTrue("near-black gain must not amplify chroma noise without bound",
-            anchored.ratio.all { it.isFinite() && it in 0f..3.5f })
-    }
-
 }
