@@ -18,7 +18,7 @@ internal object HdrFusion {
     const val SAT = 0.97f          // encoded value treated as clipped
     const val NOISE = 0.002f       // linear read-noise sigma of one frame
     const val GHOST_K = 3f
-    const val REL_TOL = 0.02f
+    const val REL_TOL = 0.05f
 
     class Result(
         /** Linear radiance, interleaved RGB, at exposure 1. */
@@ -83,7 +83,20 @@ internal object HdrFusion {
 
             var m = 0
             for (k in 0 until n) if (valid[k]) scratch[m++] = radLuma[k]
-            val consensus = median(scratch, m)
+            // With exactly two usable exposures, the arithmetic median falls halfway between them.
+            // If one contains a moving highlight, that midpoint represents neither scene state and can
+            // reject both samples. Anchor the two-sample consensus to the shorter exposure (more headroom);
+            // the normal noise-aware test below still keeps the longer exposure when they agree.
+            val consensus = if (m == 2) {
+                var first = -1
+                var second = -1
+                for (k in 0 until n) if (valid[k]) {
+                    if (first < 0) first = k else second = k
+                }
+                radLuma[if (exposures[first] <= exposures[second]) first else second]
+            } else {
+                median(scratch, m)
+            }
 
             // The median is itself a single sample; its variance enters the tolerance too.
             var km = -1
