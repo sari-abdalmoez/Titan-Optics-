@@ -162,8 +162,9 @@ internal object HdrFusion {
     // highlights below clipping, and a toe lifts shadows.
 
     private const val KNEE = 0.35f
-    private const val TOE_AMOUNT = 1.2f
-    private const val TOE_WIDTH = 0.04f
+    // A restrained toe avoids lifting JPEG shadow noise into visible grey patches.
+    private const val TOE_AMOUNT = 0.18f
+    private const val TOE_WIDTH = 0.035f
 
     fun toneCurve(l: Float): Float {
         val lifted = l * (1f + TOE_AMOUNT * kotlin.math.exp(-l / TOE_WIDTH))
@@ -214,10 +215,12 @@ internal object HdrFusion {
             val gainA = lt / maxOf(lref, 1e-6f)
             val gainB = lt / maxOf(l, 1e-9f)
             val wA = smoothstep(0.02f, 0.08f, encLuma) * (1f - smoothstep(0.80f, 0.95f, encLuma))
-            ratio[i] = (wA * lr * gainA + (1f - wA) * rr * gainB).coerceIn(0f, 1f) / maxOf(lr, 1e-3f)
-            ratio[i + 1] = (wA * lg * gainA + (1f - wA) * rg * gainB).coerceIn(0f, 1f) / maxOf(lg, 1e-3f)
-            ratio[i + 2] = (wA * lb * gainA + (1f - wA) * rb * gainB).coerceIn(0f, 1f) / maxOf(lb, 1e-3f)
-            for (c in 0 until 3) ratio[i + c] = ratio[i + c].coerceIn(0f, 6f)
+            // Avoid extreme per-channel gain in near-black JPEG pixels. Such gain magnifies
+            // chroma noise and creates coloured blotches; do not invent shadow detail.
+            ratio[i] = (wA * lr * gainA + (1f - wA) * rr * gainB).coerceIn(0f, 1f) / maxOf(lr, 0.003f)
+            ratio[i + 1] = (wA * lg * gainA + (1f - wA) * rg * gainB).coerceIn(0f, 1f) / maxOf(lg, 0.003f)
+            ratio[i + 2] = (wA * lb * gainA + (1f - wA) * rb * gainB).coerceIn(0f, 1f) / maxOf(lb, 0.003f)
+            for (c in 0 until 3) ratio[i + c] = ratio[i + c].coerceIn(0f, 3.5f)
         }
         return Anchored(ratio, refLuma)
     }
