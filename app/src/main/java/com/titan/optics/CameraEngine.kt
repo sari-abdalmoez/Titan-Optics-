@@ -1164,7 +1164,9 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
         val edgePref = when {
             videoish -> intArrayOf(CameraMetadata.EDGE_MODE_OFF, CameraMetadata.EDGE_MODE_FAST)
-            else -> intArrayOf(CameraMetadata.EDGE_MODE_OFF, CameraMetadata.EDGE_MODE_FAST, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+            // Stills use the ISP's own edge enhancement (the stock camera does). Preferring OFF here, as before,
+            // returned a visibly softer JPEG than the stock camera and left the later pass nothing to build on.
+            else -> intArrayOf(CameraMetadata.EDGE_MODE_HIGH_QUALITY, CameraMetadata.EDGE_MODE_FAST, CameraMetadata.EDGE_MODE_OFF)
         }
         Selection.pickMode(inf.edgeModes, *edgePref)?.let {
             set(CaptureRequest.EDGE_MODE, it)

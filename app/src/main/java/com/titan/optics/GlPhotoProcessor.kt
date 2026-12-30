@@ -48,6 +48,8 @@ object GlPhotoProcessor {
         Thread(runnable, "titan-photo-cpu").apply { isDaemon = true }
     }
     private const val ANALYSIS_EDGE = 1024
+    /** Scenes whose median luma (0..255) is above this, and that are not backlit, keep the ISP JPEG untouched. */
+    private const val ENHANCE_MAX_MEDIAN = 90
     private const val BASE_W = 64
     private const val BASE_H = 48
     private const val STRIP_ROWS = 128
@@ -72,6 +74,7 @@ object GlPhotoProcessor {
     }
 
     private fun processOrThrow(context: Context, jpeg: ByteArray, level: Int, grade: GradeParams, cacheDir: File, faceAware: Boolean, sceneSegmentation: Boolean, nafNetEnabled: Boolean, portraitEnabled: Boolean): ByteArray? {
+        val perfStart = System.nanoTime()
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
         val w = bounds.outWidth
@@ -117,6 +120,14 @@ object GlPhotoProcessor {
             small.getPixels(px, 0, analysisW, 0, 0, analysisW, analysisH)
             val hist = parallelHistogram(px)
             val stats = SmartLightingAnalyzer.stats(hist)
+            // Do no harm: a well-exposed photo already is the ISP's best output. Decoding, re-tone-mapping and
+            // re-encoding it only risks halos, extra noise and a generation of JPEG loss, and costs seconds.
+            val needsEnhancement = stats.p50 < ENHANCE_MAX_MEDIAN || (stats.clipped > 0.02f && stats.shadows > 0.15f)
+            if (!needsEnhancement) {
+                Log.i(TAG, "TitanPhotoPerf skipped: well-exposed scene p50=${stats.p50} clipped=${stats.clipped} " +
+                    "shadows=${stats.shadows}; the original JPEG is kept (${(System.nanoTime() - perfStart) / 1_000_000} ms)")
+                return null
+            }
             // Smart Lighting is forced OFF in Prefs, which left the whole photo pass without any tonal change
             // (only a mild denoise/detail). When enhancement is running, use a gentle statistics-driven tone
             // target; bright, well-exposed scenes get almost none because the target adapts to the histogram.
@@ -207,10 +218,13 @@ object GlPhotoProcessor {
             Log.i(TAG, "tiled photo processing completed: ${w}x${h}, tiles=$tileCount")
 
             val encoded = ByteArrayOutputStream(minOf(jpeg.size * 2, 16 * 1024 * 1024)).use { stream ->
-                check(outputBitmap.compress(Bitmap.CompressFormat.JPEG, 94, stream)) { "JPEG encoding failed" }
+                check(outputBitmap.compress(Bitmap.CompressFormat.JPEG, 95, stream)) { "JPEG encoding failed" }
                 stream.toByteArray()
             }
-            return copyOrientation(encoded, orientation, cacheDir)
+            val result = copyMetadata(jpeg, encoded, orientation, cacheDir)
+            Log.i(TAG, "TitanPhotoPerf enhanced: ${w}x$h total=${(System.nanoTime() - perfStart) / 1_000_000} ms " +
+                "in=${jpeg.size / 1024}KB out=${result.size / 1024}KB p50=${stats.p50}")
+            return result
         } finally {
             try { decoder?.recycle() } catch (_: Exception) { }
             aiHints?.faceMask?.takeIf { !it.isRecycled }?.recycle()
@@ -337,8 +351,39 @@ object GlPhotoProcessor {
         return hist
     }
 
-    private fun copyOrientation(imageBytes: ByteArray, orientation: Int, cacheDir: File): ByteArray {
-        if (orientation == ExifInterface.ORIENTATION_NORMAL || orientation == ExifInterface.ORIENTATION_UNDEFINED) return imageBytes
+    /** Capture metadata worth keeping on the re-encoded JPEG (time, camera, exposure, GPS) plus the orientation. */
+    private val COPIED_EXIF_TAGS = arrayOf(
+        ExifInterface.TAG_DATETIME, ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_DATETIME_DIGITIZED,
+        ExifInterface.TAG_SUBSEC_TIME, ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, ExifInterface.TAG_MAKE, ExifInterface.TAG_MODEL,
+        ExifInterface.TAG_F_NUMBER, ExifInterface.TAG_EXPOSURE_TIME, ExifInterface.TAG_ISO_SPEED_RATINGS,
+        ExifInterface.TAG_FOCAL_LENGTH, ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, ExifInterface.TAG_WHITE_BALANCE,
+        ExifInterface.TAG_FLASH, ExifInterface.TAG_EXPOSURE_BIAS_VALUE, ExifInterface.TAG_GPS_LATITUDE,
+        ExifInterface.TAG_GPS_LATITUDE_REF, ExifInterface.TAG_GPS_LONGITUDE, ExifInterface.TAG_GPS_LONGITUDE_REF,
+        ExifInterface.TAG_GPS_ALTITUDE, ExifInterface.TAG_GPS_ALTITUDE_REF, ExifInterface.TAG_GPS_TIMESTAMP,
+        ExifInterface.TAG_GPS_DATESTAMP
+    )
+
+    private fun copyMetadata(source: ByteArray, imageBytes: ByteArray, orientation: Int, cacheDir: File): ByteArray {
+        val file = File.createTempFile("gl_", ".jpg", cacheDir)
+        return try {
+            file.writeBytes(imageBytes)
+            val dst = ExifInterface(file.absolutePath)
+            val src = ExifInterface(ByteArrayInputStream(source))
+            for (tag in COPIED_EXIF_TAGS) src.getAttribute(tag)?.let { dst.setAttribute(tag, it) }
+            if (orientation != ExifInterface.ORIENTATION_NORMAL && orientation != ExifInterface.ORIENTATION_UNDEFINED) {
+                dst.setAttribute(ExifInterface.TAG_ORIENTATION, orientation.toString())
+            }
+            dst.saveAttributes()
+            file.readBytes()
+        } catch (e: IOException) {
+            if (orientation == ExifInterface.ORIENTATION_NORMAL || orientation == ExifInterface.ORIENTATION_UNDEFINED) imageBytes
+            else copyOrientationOnly(imageBytes, orientation, cacheDir)
+        } finally {
+            file.delete()
+        }
+    }
+
+    private fun copyOrientationOnly(imageBytes: ByteArray, orientation: Int, cacheDir: File): ByteArray {
         val file = File.createTempFile("gl_", ".jpg", cacheDir)
         return try {
             file.writeBytes(imageBytes)
@@ -684,10 +729,9 @@ object GlPhotoProcessor {
             g = pow(g, uTone.w);
             c *= g;
 
-            // Veil removal, then local contrast around the tone-mapped local mean (luma only, so hue is kept).
+            // Veil removal only. The 26.3.13 wide-radius local-contrast term was removed: it used a 64x48 base as the
+            // local mean (a very wide unsharp mask) for no measured benefit.
             c = max((c - vec3(uDehaze.x)) / max(1.0 - uDehaze.x, 0.6), vec3(0.0));
-            float localDelta = clamp(luma(c) - mapBase(b), -0.22, 0.22);
-            c += vec3(localDelta * uDehaze.y);
 
             // Small, scene-aware shadow lift on detected faces/people only. It is gated by darkness
             // and is not a beauty filter: skin texture and original colour remain the source.

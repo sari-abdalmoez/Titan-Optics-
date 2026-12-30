@@ -408,11 +408,15 @@ class SelectionTest {
 
     @Test
     fun mediaOrientationMatchesFrontAndBackCameraConventions() {
+        // Android documentation: back = (sensor + device) % 360, front = (sensor - device + 360) % 360.
         assertEquals(90, Selection.mediaOrientation(90, false, 0))
-        assertEquals(0, Selection.mediaOrientation(90, false, 90))
+        assertEquals(180, Selection.mediaOrientation(90, false, 90))
+        assertEquals(0, Selection.mediaOrientation(90, false, 270))
         assertEquals(270, Selection.mediaOrientation(270, true, 0))
-        assertEquals(0, Selection.mediaOrientation(270, true, 90))
-        assertEquals(180, Selection.mediaOrientation(90, false, 270))
+        assertEquals(180, Selection.mediaOrientation(270, true, 90))
+        assertEquals(0, Selection.mediaOrientation(270, true, 270))
+        // Portrait photos are unchanged by the fix; landscape ones turn by 180 degrees.
+        assertEquals(Selection.mediaOrientation(90, false, 0), 90)
     }
 
     @Test

@@ -17,11 +17,16 @@ object Selection {
 
     fun photoRatio(ratio169: Boolean): Double = if (ratio169) RATIO_16_9 else RATIO_4_3
 
-    /** Android JPEG/MediaRecorder orientation hint: back = sensor - device, front = sensor + device. */
+    /**
+     * JPEG / MediaRecorder orientation, exactly as in the Android documentation (Camera.Parameters.setRotation and
+     * CameraCharacteristics.SENSOR_ORIENTATION) with [deviceRotation] taken from OrientationEventListener:
+     * back camera = sensor + device, front camera = sensor - device. The previous code used the opposite sign for
+     * both cameras, which is correct only in portrait (device = 0) and turns every landscape photo upside down.
+     */
     fun mediaOrientation(sensorOrientation: Int, isFront: Boolean, deviceRotation: Int): Int {
         val sensor = ((sensorOrientation % 360) + 360) % 360
         val device = ((deviceRotation % 360) + 360) % 360
-        return ((sensor + if (isFront) device else -device) % 360 + 360) % 360
+        return ((sensor + if (isFront) -device else device) % 360 + 360) % 360
     }
 
     /**
