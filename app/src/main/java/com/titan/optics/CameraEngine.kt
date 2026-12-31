@@ -331,9 +331,11 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     // Only touched on the camera thread, same discipline as the HDR burst state below.
     private var superZoomActive = false
     private var superZoomToken = 0L
+    private var superZoomCropFactor = SUPER_ZOOM_MODEL_FACTOR
     private val superZoomFrames = arrayOfNulls<ByteArray>(SUPER_ZOOM_BURST_FRAMES)
     private var superZoomReceived = 0
     private val superZoomTimestampIndex = HashMap<Long, Int>()
+    private val superZoomPendingImages = LinkedHashMap<Long, ByteArray>()
 
     // HDR burst state. Only touched on the camera thread.
     private var hdrActive = false
@@ -1480,6 +1482,10 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         activePhotoFrame = null
         activePhotoSequenceId = -1
         pendingPhotoJpegs.clear()
+        superZoomActive = false
+        superZoomFrames.fill(null)
+        superZoomTimestampIndex.clear()
+        superZoomPendingImages.clear()
         photoCaptureInProgress = false
         photoImageReceived = false
         photoCaptureToken++
@@ -1489,7 +1495,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
 
     private fun onPhotoImage(reader: ImageReader) {
         val inHdr = hdrActive || hdrDraining()
-        val image: Image = (if (inHdr) reader.acquireNextImage() else reader.acquireLatestImage()) ?: return
+        val image: Image = (if (inHdr || superZoomActive) reader.acquireNextImage() else reader.acquireLatestImage()) ?: return
         val imageTimestamp = image.timestamp
         val bytes = try {
             val buffer = image.planes[0].buffer
@@ -1529,6 +1535,16 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         }
         if (!photoCaptureInProgress) {
             Log.w("TitanPhoto", "Discarded JPEG without an active shutter request")
+            return
+        }
+        if (superZoomActive) {
+            if (superZoomTimestampIndex.containsKey(imageTimestamp)) {
+                onSuperZoomImage(imageTimestamp, bytes)
+            } else if (superZoomPendingImages.size < SUPER_ZOOM_BURST_FRAMES) {
+                superZoomPendingImages[imageTimestamp] = bytes
+            } else {
+                releaseFailedPhotoCapture("Super-zoom burst returned too many unmatched images")
+            }
             return
         }
         val expected = activePhotoFrame
@@ -1617,11 +1633,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     }
 
     /**
-     * Sends a short still burst at a reduced optical/sensor-crop zoom (requestedZoom / 4, since the SR
-     * model is a fixed 4x), instead of asking the HAL for the full 8x/9x/10x digital zoom directly. The
-     * HAL's own digital zoom beyond its optical range is naive pixel duplication/bilinear upscaling;
-     * capturing closer to native resolution and upscaling with a learned model afterwards is the same
-     * approach phone flagships use for "super-res zoom".
+     * Captures at a reduced sensor-crop zoom, then center-crops the remaining zoom before 4x SR. Merely
+     * enlarging the reduced-zoom frame would increase its pixel dimensions without changing its field of view.
      *
      * NOT YET BUILD/DEVICE TESTED (see ZoomSuperRes doc comment) — in particular, confirm on the real
      * Galaxy A06 that CONTROL_ZOOM_RATIO can be set below the UI's current zoom without visibly racing
@@ -1631,9 +1644,13 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         superZoomFrames.fill(null)
         superZoomReceived = 0
         superZoomTimestampIndex.clear()
+        superZoomPendingImages.clear()
         superZoomToken = token
         superZoomActive = true
         val opticalZoom = (cfg.zoom / SUPER_ZOOM_MODEL_FACTOR).coerceIn(inf.zoomMin, inf.zoomMax)
+        superZoomCropFactor = (cfg.zoom / opticalZoom).coerceAtLeast(1f)
+        Log.i("TitanZoom", "capture requested=${cfg.zoom}x optical=${opticalZoom}x " +
+            "digitalCrop=${superZoomCropFactor}x model=${SUPER_ZOOM_MODEL_FACTOR}x")
         try {
             val requests = (0 until SUPER_ZOOM_BURST_FRAMES).map { index ->
                 val b = buildRequest(cam, inf, CameraDevice.TEMPLATE_STILL_CAPTURE, still = true)
@@ -1666,6 +1683,8 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
             val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
             if (timestamp <= 0L) return
             superZoomTimestampIndex[timestamp] = tag.index
+            val earlyImage = superZoomPendingImages.remove(timestamp)
+            if (earlyImage != null) onSuperZoomImage(timestamp, earlyImage)
         }
 
         override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
@@ -1681,6 +1700,7 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
     private fun onSuperZoomImage(timestamp: Long, bytes: ByteArray) {
         val index = superZoomTimestampIndex.remove(timestamp) ?: return
         if (index !in superZoomFrames.indices) return
+        if (superZoomFrames[index] != null) return
         superZoomFrames[index] = bytes
         superZoomReceived++
         if (superZoomReceived < SUPER_ZOOM_BURST_FRAMES) return
@@ -1688,30 +1708,64 @@ class CameraEngine(private val app: Context, private val listener: Listener) {
         photoCaptureInProgress = false
         photoImageReceived = true
         val token = superZoomToken
-        @Suppress("UNCHECKED_CAST")
+        val cropFactor = superZoomCropFactor
         val frames = superZoomFrames.filterNotNull()
         superZoomFrames.fill(null)
+        superZoomTimestampIndex.clear()
+        superZoomPendingImages.clear()
         if (frames.size < SUPER_ZOOM_BURST_FRAMES) {
             releaseFailedPhotoCapture("Super-zoom burst incomplete")
             return
         }
         try {
             photoIo.execute {
+                var stacked: Bitmap? = null
+                var upscaled: Bitmap? = null
                 try {
-                    val stacked = FrameStack.average(frames, ZoomSuperRes.SR_INPUT_EDGE)
-                    val upscaled = ZoomSuperRes.upscale4x(app, stacked)
-                    stacked.recycle()
-                    val out = java.io.ByteArrayOutputStream()
-                    upscaled.compress(Bitmap.CompressFormat.JPEG, 95, out)
-                    upscaled.recycle()
-                    // No GlPhotoProcessor pass here on purpose: the point of this path is "fast and no
-                    // extra smoothing"; the SR model is the whole enhancement step.
-                    val uri = media.savePhoto(out.toByteArray())
+                    val stackBitmap = FrameStack.average(frames, ZoomSuperRes.SR_INPUT_EDGE, cropFactor)
+                    stacked = stackBitmap
+                    val fallback = java.io.ByteArrayOutputStream().also {
+                        check(stackBitmap.compress(Bitmap.CompressFormat.JPEG, 95, it)) {
+                            "Could not encode the captured zoom image"
+                        }
+                    }.toByteArray()
+                    try {
+                        upscaled = ZoomSuperRes.upscale4x(app, stackBitmap)
+                    } catch (e: OutOfMemoryError) {
+                        Log.e("TitanZoom", "Super-resolution ran out of memory; saving the captured zoom image", e)
+                    } catch (e: Exception) {
+                        Log.e("TitanZoom", "Super-resolution failed; saving the captured zoom image", e)
+                    } catch (e: LinkageError) {
+                        Log.e("TitanZoom", "Super-resolution runtime unavailable; saving the captured zoom image", e)
+                    }
+                    val processed = upscaled
+                    val enhanced = try {
+                        processed?.let {
+                            java.io.ByteArrayOutputStream().also { output ->
+                                check(it.compress(Bitmap.CompressFormat.JPEG, 95, output)) {
+                                    "Could not encode the super-resolution image"
+                                }
+                            }.toByteArray()
+                        }
+                    } catch (e: OutOfMemoryError) {
+                        Log.e("TitanZoom", "Could not encode the super-resolution image; saving the captured zoom image", e)
+                        null
+                    } catch (e: Exception) {
+                        Log.e("TitanZoom", "Could not encode the super-resolution image; saving the captured zoom image", e)
+                        null
+                    }
+                    // The centered digital crop applies the remaining zoom even if ONNX inference fails.
+                    val uri = media.savePhoto(enhanced ?: fallback) ?: if (enhanced != null) media.savePhoto(fallback) else null
                     listener.onPhotoSaved(uri, uri?.let { media.probeImage(it) })
                 } catch (e: Exception) {
                     Log.e("TitanZoom", "Super-zoom processing failed", e)
                     listener.onPhotoCaptureError("Super-zoom processing failed: ${e.message ?: e.javaClass.simpleName}")
+                } catch (e: OutOfMemoryError) {
+                    Log.e("TitanZoom", "Super-zoom processing ran out of memory", e)
+                    listener.onPhotoCaptureError("Not enough memory to process the zoomed photo")
                 } finally {
+                    upscaled?.takeIf { !it.isRecycled }?.recycle()
+                    stacked?.takeIf { !it.isRecycled }?.recycle()
                     bg.post {
                         photoJobsInFlight = (photoJobsInFlight - 1).coerceAtLeast(0)
                         if (token == photoCaptureToken) photoImageReceived = false

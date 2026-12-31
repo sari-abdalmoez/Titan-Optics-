@@ -2,13 +2,15 @@ package com.titan.optics.zoom
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.Rect
 import com.titan.optics.hdr.Align
 import com.titan.optics.hdr.ColorMath
 import com.titan.optics.hdr.Plane
 import kotlin.math.roundToInt
 
 /**
- * Averages a short burst of JPEG frames (after coarse translation alignment) into one bitmap.
+ * Optionally center-crops and averages a short burst of JPEG frames (after coarse translation alignment).
  *
  * This replaces NAFNet as the noise-reduction step for the super-zoom path: a classical multi-frame
  * average is cheap (no model load, no per-pixel neural inference) and, unlike a learned single-frame
@@ -28,10 +30,12 @@ internal object FrameStack {
      * @param targetLongEdge frames are decoded directly at this bound, since the super-res model caps
      *        its own input size anyway (see ZoomSuperRes.SR_INPUT_EDGE) — decoding larger would only be
      *        thrown away, costing time this path is specifically meant not to spend.
+     * @param centerCropFactor remaining field-of-view zoom to apply before downscaling for the model.
      */
-    fun average(jpegs: List<ByteArray>, targetLongEdge: Int): Bitmap {
+    fun average(jpegs: List<ByteArray>, targetLongEdge: Int, centerCropFactor: Float = 1f): Bitmap {
         require(jpegs.isNotEmpty())
-        val frames = jpegs.map { decodeWorking(it, targetLongEdge) }
+        require(centerCropFactor.isFinite() && centerCropFactor >= 1f)
+        val frames = jpegs.map { decodeWorking(it, targetLongEdge, centerCropFactor) }
         val w = frames[0].w
         val h = frames[0].h
         if (frames.any { it.w != w || it.h != h }) {
@@ -81,15 +85,36 @@ internal object FrameStack {
         return out
     }
 
-    private fun decodeWorking(jpeg: ByteArray, edge: Int): Frame {
+    private fun decodeWorking(jpeg: ByteArray, edge: Int, centerCropFactor: Float): Frame {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) error("Super-zoom frame could not be decoded")
+        val cropW = (bounds.outWidth / centerCropFactor).roundToInt().coerceIn(1, bounds.outWidth)
+        val cropH = (bounds.outHeight / centerCropFactor).roundToInt().coerceIn(1, bounds.outHeight)
+        val crop = Rect(
+            (bounds.outWidth - cropW) / 2,
+            (bounds.outHeight - cropH) / 2,
+            (bounds.outWidth + cropW) / 2,
+            (bounds.outHeight + cropH) / 2
+        )
         var sample = 1
-        val longEdge = maxOf(bounds.outWidth, bounds.outHeight)
+        val longEdge = maxOf(crop.width(), crop.height())
         while (longEdge / (sample * 2) >= edge) sample *= 2
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.ARGB_8888 }
-        var bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts)
-            ?: error("Super-zoom frame could not be decoded")
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        var bmp = if (centerCropFactor > 1f) {
+            val decoder = BitmapRegionDecoder.newInstance(jpeg, 0, jpeg.size, false)
+                ?: error("Super-zoom frame decoder could not be created")
+            try {
+                decoder.decodeRegion(crop, opts)
+            } finally {
+                decoder.recycle()
+            }
+        } else {
+            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts)
+        } ?: error("Super-zoom frame could not be decoded")
         val bitmapEdge = maxOf(bmp.width, bmp.height)
         if (bitmapEdge > edge) {
             val s = edge.toFloat() / bitmapEdge

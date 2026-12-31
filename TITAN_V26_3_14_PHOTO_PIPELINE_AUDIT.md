@@ -28,6 +28,11 @@ Not built and not run on a device (no Android SDK, no phone, no GCam here). Stat
 - **AI models**: LiteRT NAFNet is configured for the GPU accelerator only (no CPU fallback), so on a phone without a usable LiteRT GPU delegate it is skipped; I did not and cannot verify inference here. ML Kit models are fetched by Google Play services. No model was added.
 - **White-balance cast on the selfie**: the ISP's AWB is used as-is; nothing in Titan's request overrides it.
 
+## Follow-up in v26.3.15
+- NAFNet keeps its existing weights. Its patch-composition buffers are reused instead of allocated for every inference, and the log now reports patch count and total model time for device benchmarking.
+- The SplitterNet weights were not adopted: the upstream release is CC BY-NC-SA 4.0 and cannot be bundled in this commercial app without separate permission.
+- When front-camera RAW HDR is unavailable, manual HDR still intentionally falls back to a single full-resolution image; the UI warns that HDR was not used rather than generating the lower-quality JPEG bracket.
+
 ## Not done (needs a phone, GCam and the same scene)
 The side-by-side benchmark (SSIM/PSNR/LPIPS/MTF/Delta E), real timing of every stage on a Galaxy A06, build logs and ABI testing, face-aware noise reduction improvements beyond the existing shader, and any claim about matching GCam.
 

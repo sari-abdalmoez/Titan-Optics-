@@ -49,11 +49,15 @@ object NafNetGpuDenoiser {
         val state = getRuntime(context) ?: return null
         var result: Bitmap? = null
         try {
+            val inferenceStartNs = System.nanoTime()
+            var inferenceCount = 0
             result = source.copy(Bitmap.Config.ARGB_8888, true) ?: return null
             val weights = ShortArray(source.width * source.height)
             val input = FloatArray(3 * TILE * TILE)
             val tilePixels = IntArray(TILE * TILE)
             val restoredPixels = IntArray(TILE * TILE)
+            val previousPixels = IntArray(TILE * TILE)
+            val currentPixels = IntArray(TILE * TILE)
             val faceMaskPixels = faceMask?.let { IntArray(it.width * it.height).also { px -> it.getPixels(px, 0, it.width, 0, 0, it.width, it.height) } }
             val hairMaskPixels = hairMask?.let { IntArray(it.width * it.height).also { px -> it.getPixels(px, 0, it.width, 0, 0, it.width, it.height) } }
             val xs = tileStarts(source.width)
@@ -81,6 +85,7 @@ object NafNetGpuDenoiser {
                         }
                         state.inputs[0].writeFloat(input)
                         state.model.run(state.inputs, state.outputs)
+                        inferenceCount++
                         val output = state.outputs[0].readFloat()
                         if (output.size != input.size) throw IllegalStateException("Unexpected NAFNet output tensor")
                         for (i in restoredPixels.indices) {
@@ -107,10 +112,8 @@ object NafNetGpuDenoiser {
                                 if (it !== restoredTile) restoredTile.recycle()
                             }
                         try {
-                            val previous = IntArray(cropW * cropH)
-                            val current = IntArray(cropW * cropH)
-                            result.getPixels(previous, 0, cropW, x, y, cropW, cropH)
-                            fitted.getPixels(current, 0, cropW, 0, 0, cropW, cropH)
+                            result.getPixels(previousPixels, 0, cropW, x, y, cropW, cropH)
+                            fitted.getPixels(currentPixels, 0, cropW, 0, 0, cropW, cropH)
                             for (py in 0 until cropH) {
                                 val wy = edgeWeight(py, cropH, y > 0, y + cropH < source.height)
                                 for (px in 0 until cropW) {
@@ -119,13 +122,13 @@ object NafNetGpuDenoiser {
                                     val newWeight = (wy * edgeWeight(px, cropW, x > 0, x + cropW < source.width) * 255f)
                                         .roundToInt().coerceAtLeast(1)
                                     val at = py * cropW + px
-                                    current[at] = if (oldWeight == 0) current[at] else {
-                                        blend(previous[at], current[at], oldWeight, newWeight)
+                                    currentPixels[at] = if (oldWeight == 0) currentPixels[at] else {
+                                        blend(previousPixels[at], currentPixels[at], oldWeight, newWeight)
                                     }
                                     weights[global] = min(65535, oldWeight + newWeight).toShort()
                                 }
                             }
-                            result.setPixels(current, 0, cropW, x, y, cropW, cropH)
+                            result.setPixels(currentPixels, 0, cropW, x, y, cropW, cropH)
                         } finally {
                             if (!fitted.isRecycled) fitted.recycle()
                         }
@@ -135,7 +138,8 @@ object NafNetGpuDenoiser {
                     }
                 }
             }
-            Log.i(TAG, "NAFNet spatial restoration completed for ${source.width}x${source.height}")
+            Log.i(TAG, "NAFNet spatial restoration completed for ${source.width}x${source.height}: " +
+                "$inferenceCount patches in ${(System.nanoTime() - inferenceStartNs) / 1_000_000L}ms")
             return result
         } catch (e: OutOfMemoryError) {
             Log.w(TAG, "NAFNet skipped by memory pressure; using classic spatial filters")
