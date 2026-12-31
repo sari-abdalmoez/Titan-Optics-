@@ -94,6 +94,27 @@ internal object HdrFusion {
                     if (first < 0) first = k else second = k
                 }
                 radLuma[if (exposures[first] <= exposures[second]) first else second]
+            } else if (m == 3) {
+                // For a three-bracket stack, anchor ghost detection to the middle exposure.
+                // The shortest bracket has the largest read-noise after radiance normalisation,
+                // so a noisy extreme must not become the median consensus and reject the cleaner
+                // middle frame. The middle exposure is also less likely to be clipped than the
+                // longest bracket.
+                var middle = -1
+                for (k in 0 until n) if (valid[k]) {
+                    if (middle < 0 || exposures[k] > exposures[middle]) middle = k
+                }
+                // Select the valid exposure closest to the median exposure value.
+                var minDistance = Float.POSITIVE_INFINITY
+                var selected = middle
+                for (k in 0 until n) if (valid[k]) {
+                    val distance = kotlin.math.abs(exposures[k] - exposures[middle])
+                    if (distance < minDistance) {
+                        minDistance = distance
+                        selected = k
+                    }
+                }
+                radLuma[selected]
             } else {
                 median(scratch, m)
             }
