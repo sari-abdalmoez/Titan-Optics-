@@ -100,15 +100,17 @@ internal object HdrFusion {
                 // so a noisy extreme must not become the median consensus and reject the cleaner
                 // middle frame. The middle exposure is also less likely to be clipped than the
                 // longest bracket.
-                var middle = -1
-                for (k in 0 until n) if (valid[k]) {
-                    if (middle < 0 || exposures[k] > exposures[middle]) middle = k
-                }
-                // Select the valid exposure closest to the median exposure value.
+                // Sort the valid exposure values and anchor to their actual median.
+                // Do not use the longest exposure here: that would make a moving highlight
+                // the consensus and reject the clean, shorter brackets instead.
+                var exposureCount = 0
+                for (k in 0 until n) if (valid[k]) scratch[exposureCount++] = exposures[k]
+                java.util.Arrays.sort(scratch, 0, exposureCount)
+                val medianExposure = scratch[exposureCount / 2]
+                var selected = -1
                 var minDistance = Float.POSITIVE_INFINITY
-                var selected = middle
                 for (k in 0 until n) if (valid[k]) {
-                    val distance = kotlin.math.abs(exposures[k] - exposures[middle])
+                    val distance = kotlin.math.abs(exposures[k] - medianExposure)
                     if (distance < minDistance) {
                         minDistance = distance
                         selected = k
